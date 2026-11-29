@@ -173,7 +173,7 @@ test('PreCompact binds actual admitted original source and feedback remains visi
     assert.equal(source.messages.length, source.messageRefs.length);
     assert.ok(source.messages.some(message => message.role === 'tool' && message.content.includes('Observed')));
     assert.ok(source.messageRefs.every(ref => !source.retainedMessageRefs.includes(ref)));
-    assert.equal(source.sourceMessageCount, 3);
+    assert.equal(source.sourceMessageCount, 4);
     return hookResult(request, 'ok', { action: 'continue', additionalContext: ['Keep the exact evidence scope'], updatedArguments: null });
   } };
   run.ports.model.generate = async request => {

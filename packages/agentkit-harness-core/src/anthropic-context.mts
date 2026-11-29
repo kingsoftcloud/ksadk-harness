@@ -27,7 +27,7 @@ export function stageOperatorGuidance(snapshot: RunSnapshot, config: RunConfigur
   const key = digest({ runId: snapshot.runId, goalRevision: snapshot.goalRevision,
     modelCall: snapshot.usage.modelCalls, profile: config.profile.compatibilityDigest, content });
   const latest = [...snapshot.messages].reverse().find(message => message.kind === JOURNAL);
-  if (latest?.operatorGuidance?.key === key) return null;
+  if (latest?.operatorGuidance?.contentDigest === digest(content)) return null;
   const messages = copy(snapshot.messages);
   if (!messages.length || messages.at(-1)?.role === 'assistant') messages.push({ role: 'user',
     kind: 'host_request_boundary', content: 'Host execution state update.' });

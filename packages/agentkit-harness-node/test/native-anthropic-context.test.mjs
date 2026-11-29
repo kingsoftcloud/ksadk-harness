@@ -151,7 +151,8 @@ test('Anthropic projection HTTP/kernel: journaled prefixes and stable catalog su
     const receipts = req.messages.flatMap(message => Array.isArray(message.content) ? message.content : []).filter(block => block.type === 'tool_result');
     assert.ok(receipts.every(block => block.tool_use_id === 'provider-id'));
   }
-  assert.equal(completed.messages.filter(message => message.kind === 'host_request_guidance').length, 3);
+  // The second call consumed budget, but only entering finalization changed the controls.
+  assert.equal(completed.messages.filter(message => message.kind === 'host_request_guidance').length, 2);
   assert.equal(completed.abandonedReplayDigests.length, 0);
   assert.notEqual(completed.messages.filter(message => message.toolCalls?.length)[1].toolCalls[0].callId, 'provider-id');
 });

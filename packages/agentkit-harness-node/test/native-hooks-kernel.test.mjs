@@ -182,7 +182,7 @@ for (const action of ['continue', 'deny']) test(`PreCompact ${action} uses an ad
       hooks++;
       assert.equal(invocation.event, 'PreCompact'); assert.equal(summaries, 0);
       const source = invocation.input.compaction;
-      assert.equal(source.sourceMessageCount, 3);
+      assert.equal(source.sourceMessageCount, 4);
       assert.equal(source.messages.length, source.messageRefs.length);
       assert.ok(source.messages.some(message => message.role === 'tool' && message.content.includes('Original observation')));
       assert.ok(source.messageRefs.every(ref => !source.retainedMessageRefs.includes(ref)));

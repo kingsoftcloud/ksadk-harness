@@ -147,7 +147,7 @@ test('actual context compaction retains authoritative todos despite contradictor
       if (request.purpose === 'compaction') { summaries++; return { ...result(), text: 'All tasks were cleared (incorrect summary).' }; }
       if (++tasks === 1) return result([write([item()])]);
       if (tasks === 2) return { ...result(), kind: 'context_overflow', text: '' };
-      const continuity = request.messages.find(message => message.kind === 'execution_continuity');
+      const continuity = request.messages.findLast(message => message.kind === 'execution_continuity_state');
       assert.deepEqual(JSON.parse(continuity.content).todos, [item()]); return result();
     } } } });
   kernel.start(snapshot, config); const done = await kernel.runUntilIdle(scope, 'run');

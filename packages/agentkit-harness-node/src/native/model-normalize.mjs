@@ -90,7 +90,8 @@ function validateToolCall(call) {
 // Parse the OpenAI chat usage envelope. Both primary counters must be present;
 // an incomplete report stays unknown, never fabricated zero usage. All supplied
 // fields are validated even in a partial report. Optional subdivisions are
-// retained by source meaning: prompt_tokens_details.cached_tokens ->
+// retained by source meaning: prompt_tokens_details.cached_tokens (or
+// DeepSeek's prompt_cache_hit_tokens when the standard field is absent) ->
 // cachedInputTokens, completion_tokens_details.reasoning_tokens -> reasoningTokens.
 export function parseOpenAIUsage(value) {
   if (value == null) return null;
@@ -109,7 +110,9 @@ export function parseOpenAIUsage(value) {
     throw new ProtocolError('invalid usage details', 'usage_invalid');
   }
   const cached = details && Object.hasOwn(details, 'cached_tokens')
-    ? toNonNegInt(details.cached_tokens, 'cached_tokens') : undefined;
+    ? toNonNegInt(details.cached_tokens, 'cached_tokens')
+    : Object.hasOwn(value, 'prompt_cache_hit_tokens')
+      ? toNonNegInt(value.prompt_cache_hit_tokens, 'prompt_cache_hit_tokens') : undefined;
   const reasoning = completionDetails && Object.hasOwn(completionDetails, 'reasoning_tokens')
     ? toNonNegInt(completionDetails.reasoning_tokens, 'reasoning_tokens') : undefined;
   if (!Object.hasOwn(value, 'prompt_tokens') || !Object.hasOwn(value, 'completion_tokens')) return null;

@@ -116,7 +116,7 @@ test('the model sees a short TodoWrite receipt while the canonical transcript re
   assert.deepEqual(receipt.oldTodos, []);
   assert.deepEqual(JSON.parse(view.find(message => message.callId === 'done').content),
     { status: 'updated', summary: receipt.summary });
-  assert.deepEqual(JSON.parse(view.find(message => message.kind === 'execution_continuity').content).todos, [todo]);
+  assert.deepEqual(JSON.parse(view.findLast(message => message.kind === 'execution_continuity_state').content).todos, [todo]);
 });
 
 test('directory budgeting retains all names when descriptions do not fit, and reports any actual omission', () => {

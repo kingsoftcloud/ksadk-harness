@@ -1070,7 +1070,8 @@ test('image-capable independent service admits bounded current-turn media and pr
   }
   assert.equal(terminal, true);
   assert.equal(requests.length, 1);
-  const user = requests[0].messages.findLast(message => message.role === 'user');
+  const user = requests[0].messages.find(message => message.role === 'user'
+    && Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   assert.deepEqual(user.content, [{ type: 'text', text: 'Describe the current image.' },
     { type: 'image_url', image_url: { url, detail: 'auto' } }]);
 });

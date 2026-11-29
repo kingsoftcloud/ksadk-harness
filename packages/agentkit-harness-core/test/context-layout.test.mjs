@@ -72,12 +72,13 @@ test('the real Kernel dispatch sees the same ordered view that its counter admit
     context:{tokens:{tokenizerId:'layout-counter',tokenizerDigest:'layout/v1',countText:async request=>Math.ceil(request.text.length/4),
       countRequest:async request=>{counted.push(structuredClone(request.messages));return count(request.messages,request.tools);}}},
     model:{generate:async request=>{
-      assert.equal(request.messages.at(-1).kind,'execution_continuity');validateContextMessages(request.messages);
+      assert.ok(request.messages.some(message => message.kind === 'execution_continuity_state'));
+      validateContextMessages(request.messages);
       assert.ok(counted.some(messages=>canonical(messages)===canonical(request.messages)));
       return ++models===1?{kind:'tool_calls',text:'',toolCalls:[call('read')],usage:emptyUsage()}
         :{kind:'final_candidate',text:'Actual observation received.',toolCalls:[],usage:emptyUsage()};
     }},tools:{execute:async()=>({status:'ok',content:'Actual observation'})}}});
   kernel.start(snapshot,config);const result=await kernel.runUntilIdle(scope,'run');
   assert.equal(result.phase,'completed');assert.equal(models,2);
-  assert.equal(result.messages.some(message=>message.kind==='execution_continuity'),false,'Derived current state is not appended to canonical history');
+  assert.equal(result.messages.filter(message => message.kind === 'execution_continuity_state').length, 1);
 });

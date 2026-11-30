@@ -101,14 +101,46 @@ test('StarFlow GLM thinking fix preserves saved policies and other model routes'
     assert.deepEqual(apply('glm-5.3-flash', admit('glm-5.3-flash'), purpose),
       apply('glm-5.3-flash', previous, purpose));
   }
-  for (const model of ['glm-5.2', 'deepseek-v4-flash', 'kimi-k2.7-code']) {
+  for (const model of ['glm-5.2', 'deepseek-v4-flash', 'deepseek-v4.1-flash']) {
     assert.deepEqual(admit(model), previous);
   }
-  for (const rule of ['strict-openai', 'zai']) {
-    assert.deepEqual(admit('glm-5.3', rule), { ...previous, rule });
+  for (const purpose of ['task', 'compaction']) {
+    assert.deepEqual(apply('kimi-k2.7-code', admit('kimi-k2.7-code'), purpose),
+      apply('kimi-k2.7-code', previous, purpose));
   }
+  assert.deepEqual(admit('glm-5.3', 'strict-openai'), { ...previous, rule: 'strict-openai' });
   for (const protocol of ['openai-responses', 'anthropic-messages']) {
     assert.deepEqual(admit('glm-5.3', 'kspmas-gateway', protocol), previous);
+  }
+});
+
+test('unverified Chat models keep provider thinking defaults on StarFlow and Z.ai', () => {
+  for (const baseUrl of ['https://kspmas.ksyun.com/v1', 'https://open.bigmodel.cn/api/paas/v4']) {
+    for (const model of ['glm-5.4', 'glm-5.4-flash', 'future-model']) {
+      const binding = { protocol: 'openai-chat', model, baseUrl, apiKey: 'fake' };
+      const current = admitProviderCompatibilityPolicy(undefined, binding);
+      assert.equal(current.contract, 'provider-compat/v7');
+      const build = (purpose, tools, policy = current, thinkingMode) => JSON.parse(buildNativeModelRequest(binding, {
+        purpose,
+        beforeFirstTool: true,
+        messages: [{ role: 'user', content: 'task' }],
+        tools,
+        profile: { maxOutputTokens: 2048, providerReplayMode: 'none', providerCompatibilityPolicy: policy,
+          ...(thinkingMode && { thinkingMode }) },
+      }).body);
+      const tools = [{ name: 'read_workspace_file', parameters: { type: 'object' } }];
+      const task = build('task', tools);
+      assert.equal(task.thinking, undefined);
+      assert.equal(task.reasoning_effort, undefined);
+      assert.equal(build('task', []).thinking, undefined);
+      assert.equal(build('compaction', []).thinking, undefined);
+      assert.deepEqual(build('task', tools, current, 'enabled').thinking, { type: 'enabled' });
+      assert.deepEqual(build('task', tools, current, 'disabled').thinking, { type: 'disabled' });
+
+      const previous = { ...current, contract: 'provider-compat/v5' };
+      assert.deepEqual(build('task', tools, previous).thinking, { type: 'disabled' });
+      assert.deepEqual(build('compaction', [], previous).thinking, { type: 'disabled' });
+    }
   }
 });
 

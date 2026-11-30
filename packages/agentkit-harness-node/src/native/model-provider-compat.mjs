@@ -8,6 +8,11 @@ const strict = new Set(['openai', 'strict-openai', 'cerebras', 'groq']);
 const requiredAuto = new Set(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-mythos-5-1']);
 const mandatory = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5']);
 const gatewayMandatoryGlm = new Set(['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx']);
+// Retain the established optimization only on model routes with coverage for it.
+const automaticThinkingOffModels = new Map([
+  ['kspmas-gateway', new Set(['glm-5.2', 'deepseek-v4-flash', 'deepseek-v4.1-flash'])],
+  ['zai', new Set(['glm-5.2', 'glm-5.3-flash'])],
+]);
 const ranks = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 5 };
 const normalized = model => String(model ?? '').trim().toLowerCase().replaceAll('_', '-');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -47,21 +52,29 @@ export function applyAnthropicThinking(payload, profile, binding) {
 
 export function admitProviderCompatibilityPolicy(override, binding) {
   const { rule } = admitInlineReasoningPolicy(override);
-  const needsThinkingGuard = binding?.protocol === 'openai-chat'
-    && gatewayMandatoryGlm.has(String(binding.model ?? '').trim().toLowerCase())
-    && resolveCompatibilityRule(rule, binding) === 'kspmas-gateway';
-  return { contract: needsThinkingGuard ? 'provider-compat/v6' : 'provider-compat/v5', rule };
+  if (binding?.protocol === 'openai-chat') {
+    const provider = resolveCompatibilityRule(rule, binding);
+    const name = String(binding.model ?? '').trim().toLowerCase();
+    if (provider === 'kspmas-gateway' && gatewayMandatoryGlm.has(name))
+      return { contract: 'provider-compat/v6', rule };
+    const models = automaticThinkingOffModels.get(provider);
+    // Freeze the safer default at admission. Recovered runs retain their
+    // versioned projection, even when the provider catalog changes.
+    if (models && !models.has(name)) return { contract: 'provider-compat/v7', rule };
+  }
+  return { contract: 'provider-compat/v5', rule };
 }
 
 export function resolveProviderCompatibility(policy, binding) {
   if (!policy) return null;
-  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6'].indexOf(policy.contract) + 1;
+  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7'].indexOf(policy.contract) + 1;
   if (!version) throw new ProtocolError('invalid_provider_compatibility_policy');
   const rule = resolveCompatibilityRule(policy.rule, binding);
   const name = String(binding.model ?? '').trim().toLowerCase();
   const kimi = ['kspmas-gateway', 'moonshot'].includes(rule)
     && ['kimi-k2.7-code', 'kimi-k2.7-code-highspeed'].includes(name);
   const modern = version >= 3;
+  const automaticThinkingOff = version < 7;
   const gatewayFlash = rule === 'kspmas-gateway' && name === 'glm-5.3-flash';
   const gatewayMandatoryThinking = version >= 6 && rule === 'kspmas-gateway' && gatewayMandatoryGlm.has(name);
   const reasoningRequired = gatewayMandatoryThinking || modern && gatewayFlash;
@@ -76,12 +89,12 @@ export function resolveProviderCompatibility(policy, binding) {
     // the provider's default high reasoning and consume its whole output cap.
     // Freeze this purpose-specific default only on new admissions; mandatory
     // thinking models and explicit caller choices remain authoritative.
-    compactionThinkingOff: version >= 4 && rule === 'kspmas-gateway' && !kimi,
+    compactionThinkingOff: version >= 4 && automaticThinkingOff && rule === 'kspmas-gateway' && !kimi,
     // Only the observed provider/model dialects may seal without [DONE].
     finishOnEof: modern && ['permissive', 'kspmas-gateway'].includes(rule)
       && ['minimax-m3', 'minimax-m2.5'].includes(name),
-    supportsEffort: !kimi, toolThinkingOff: ['zai', 'kspmas-gateway'].includes(rule) && !kimi,
-    thinkingBudget: rule === 'zai' && !kimi && !disabledEfforts ? 32000 : null,
+    supportsEffort: !kimi, toolThinkingOff: automaticThinkingOff && ['zai', 'kspmas-gateway'].includes(rule) && !kimi,
+    thinkingBudget: automaticThinkingOff && rule === 'zai' && !kimi && !disabledEfforts ? 32000 : null,
     disabledEfforts, requiredAuto: kimi || requiredAuto.has(name),
     echo: kimi || ['deepseek', 'mimo'].includes(rule) ? 'preserve' : strict.has(rule) ? 'strip' : 'thinking',
     hints: kimi ? ['kimi-k2.7-code'] : { moonshot: ['kimi'], deepseek: ['deepseek'],

@@ -1075,3 +1075,67 @@ test('image-capable independent service admits bounded current-turn media and pr
   assert.deepEqual(user.content, [{ type: 'text', text: 'Describe the current image.' },
     { type: 'image_url', image_url: { url, detail: 'auto' } }]);
 });
+
+test('Studio session roles add built-ins, stay private to their session and survive a worker restart', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-session-child-roles-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace);
+  const token = 'studio-session-roles-fixture-token';
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const custom = [{ name: 'reviewer', instructions: 'Review evidence.', tools: ['read_workspace_file'], concurrentSafe: true }];
+  const catalogs = [];
+  let service, origin, id = 0;
+  t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true }); });
+  async function start(studioChildRoles = true) {
+    service = createEngineService({ token, startup: { studioChildRoles, workspace, stateDir, scope, approval: 'deny',
+      model: { name: 'fixture', baseUrl: 'https://example.test/v1', apiKeyEnv: 'TEST_KEY' } },
+    env: { TEST_KEY: 'fixture-value' }, fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      const role = body.tools?.find(tool => tool.function?.name === 'native_delegate')?.function.parameters.properties.role;
+      catalogs.push(role?.enum ?? []);
+      const frame = { id: 'fixture', choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 16, completion_tokens: 2 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    await new Promise(resolve => service.server.listen(0, '127.0.0.1', resolve));
+    origin = 'http://127.0.0.1:' + service.server.address().port;
+  }
+  const rpc = async (session, method, params) => {
+    const response = await fetch(origin + '/v1/sessions/' + session + '/rpc', {
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: String(++id), method, params }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const initialize = (session, extra) => rpc(session, 'initialize', {
+    protocolVersions: ['agentkit.engine/v1'], services: { approvals: true, durableApprovals: true }, ...extra,
+  });
+  async function run(session, runId, expected) {
+    const before = catalogs.length;
+    const response = await rpc(session, 'run/start', { runId, objective: 'Write a short status.' });
+    assert.equal(response.error, undefined);
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const { result } = await rpc(session, 'run/status', { runId });
+      if (result.terminal) break;
+      await sleep(25);
+    }
+    assert.deepEqual(catalogs[before], expected);
+  }
+
+  await start();
+  await initialize('custom', { host: { observeOnly: true } });
+  const hello = await initialize('custom', { childRoles: custom });
+  assert.equal(hello.result.capabilities.sessionChildRoles, 'agentkit.session-child-roles/v1');
+  assert.match((await initialize('custom', { childRoles: [{ ...custom[0], name: 'different' }] })).error.message, /roles_changed/);
+  await run('custom', 'custom-run', ['explore', 'general', 'reviewer']);
+  await initialize('ordinary');
+  await run('ordinary', 'ordinary-run', ['explore', 'general']);
+  await service.close();
+  service = undefined;
+
+  await start();
+  await initialize('custom');
+  await run('custom', 'after-restart', ['explore', 'general', 'reviewer']);
+});

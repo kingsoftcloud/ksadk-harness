@@ -103,10 +103,19 @@ export const engineBaseInstructions = () => Object.freeze({ revision: ENGINE_BAS
 /** Render the complete system prompt for a new Run. `hostInstructions` is the
  * Host's already rendered contribution (persona, business rules, admitted tool
  * notes); it is placed verbatim in its slot and never replaces the base. */
-export function renderEngineInstructions({ hostInstructions = '' } = {}) {
+export function renderEngineInstructions({ hostInstructions = '', delegation = false } = {}) {
   invariant(typeof hostInstructions === 'string', 'engine_instructions_invalid');
-  return hostInstructions.length === 0 ? ENGINE_BASE_INSTRUCTIONS
-    : `${ENGINE_BASE_INSTRUCTIONS}\n\n${HOST_SLOT_OPEN}\n${hostInstructions}\n${HOST_SLOT_CLOSE}`;
+  const base = delegation ? [
+    '# Delegation',
+    'For a substantial task with independent deliverables, start one background task with native_start_child before the first large implementation.',
+    'For example, split off testing or a self-contained module as a separate work item while you implement the rest.',
+    'Use explore for focused read-only investigation, and general for isolated implementation or verification.',
+    'Give each child a concrete outcome and file scope. Collect and review its result, apply useful changes through the child merge tool, and verify the integrated result yourself.',
+    'For simple or tightly coupled tasks, work directly.',
+    '',
+    ENGINE_BASE_INSTRUCTIONS,
+  ].join('\n') : ENGINE_BASE_INSTRUCTIONS;
+  return hostInstructions.length === 0 ? base : `${base}\n\n${HOST_SLOT_OPEN}\n${hostInstructions}\n${HOST_SLOT_CLOSE}`;
 }
 
 /** The Host contribution a stored engine-rendered prompt was admitted with.

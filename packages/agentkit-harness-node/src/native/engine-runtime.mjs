@@ -32,6 +32,7 @@ import { nativeToolModelGuidance } from './tool-guidance.mjs';
 import { createNativeWebTools } from './web-tools.mjs';
 import { engineWebConfig } from './engine-web-config.mjs';
 import { createNativeChildren, nativeChildRoles } from './children.mjs';
+import { NATIVE_CHILD_WORKSPACE_TOOLS, NATIVE_CHILD_COMMAND_TOOLS } from './child-workspace-tools.mjs';
 import { nativeChildToolDefinitions } from './child-tools.mjs';
 import { nativeChildReaderDefinitions } from './child-readers.mjs';
 import { nativeChildMergeDefinition } from './child-merge.mjs';
@@ -208,13 +209,32 @@ export function admitHostTools(tools, reserved, durableApprovals = false, hostRe
   });
 }
 
+function builtInChildRoles(workspaceTools, commandTools) {
+  const available = workspaceTools.filter(tool => NATIVE_CHILD_WORKSPACE_TOOLS.includes(tool.name));
+  const commands = commandTools.filter(tool => NATIVE_CHILD_COMMAND_TOOLS.includes(tool.name));
+  const [explore, general] = nativeChildRoles({ subAgents: [{
+    name: 'explore',
+    description: 'Read-only exploration of files, code, and test evidence. Use for targeted research without editing.',
+    instructions: 'Inspect the workspace with read-only tools. Return evidence with file paths and exact next steps.',
+    tools: available.filter(tool => tool.readOnly).map(tool => tool.name),
+    concurrentSafe: true, inheritSkills: false,
+  }, {
+    name: 'general',
+    description: 'Carry out a self-contained implementation or verification in an isolated workspace.',
+    instructions: 'Implement and verify the assigned work within the specified files. Report changes and how you checked them.',
+    tools: [...available, ...commands].filter(tool => !/rewind|checkpoint|delete/.test(tool.name)).map(tool => tool.name),
+    inheritSkills: false,
+  }] }, { childAllocationPolicy: 'parent-shared/v1' });
+  return [explore, general];
+}
+
 /** Build one engine bound to a workspace and a session. `authorize(request)`
  * resolves to 'allow' or 'deny' for every mutating or command tool call.
  * `callHostTool({ runId, callId, name, arguments, signal })` executes a host
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, runStore, onStream } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, defaultChildRoles = false, runStore, onStream } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
@@ -222,7 +242,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const windows = process.platform === 'win32';
   if (windows) privateDirectory(realpathSync(stateDir));
   const description = admitEngineModel(model);
-  const roles = nativeChildRoles({ subAgents });
+  const customRoles = nativeChildRoles({ subAgents });
   const supportsImages = description.input.includes('image');
   const store = runStore ?? new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const approvalEvidence = request => store.toolApprovalEvidence?.(request.scope, request.runId, request.call.callId)
@@ -355,6 +375,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });
   const lifetime = new AbortController();
   const childDefinitions = [];
+  const roles = defaultChildRoles ? [...builtInChildRoles(workspace.definitions, commands?.definitions ?? [])
+    .filter(role => !customRoles.some(custom => custom.name === role.name)), ...customRoles] : customRoles;
   let children;
   if (roles.length) {
     try {
@@ -371,7 +393,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           return parentTool ? [parentTool.hostApprovalRequired
             ? { ...tool, approvalPolicy: DURABLE_APPROVAL, hostApprovalRequired: true } : tool] : [];
         }),
-        artifactPolicy: 'runtime-artifacts/v1', artifactFactory: childScope =>
+        artifactPolicy: 'runtime-artifacts/v1',
+        ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}), artifactFactory: childScope =>
           createNativeArtifactStore({ directory: join(stateDir, 'artifacts'), scope: childScope }),
         resolveModel: async id => {
           invariant(id === null || id === 'engine', 'engine_child_model_unbound');
@@ -399,7 +422,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         },
         verificationFactory: async () => undefined });
       const timeout = Math.max(120000, ...roles.map(role => role.timeoutSeconds * 1000 + 5000));
-      childDefinitions.push(...nativeChildToolDefinitions(roles.map(role => role.name), timeout), ...nativeChildReaderDefinitions());
+      childDefinitions.push(...nativeChildToolDefinitions(roles.map(role => role.name), timeout, defaultChildRoles
+        ? { descriptions: roles.map(role => role.description || role.instructions.slice(0, 200)) } : undefined), ...nativeChildReaderDefinitions());
       if (roles.some(role => role.tools.some(name => childTools.some(tool => tool.name === name && !tool.readOnly)))) {
         const definition = { ...nativeChildMergeDefinition(), approvalPolicy: DURABLE_APPROVAL };
         childDefinitions.push(definition);
@@ -444,7 +468,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const searchable = builtins.some(tool => tool.discovery) || hosted.some(tool => tool.discovery);
     const runtimeTools = [...builtins, ...hosted, ...(searchable ? toolDiscoveryDefinitions() : []), ...todoToolDefinitions(searchable),
       ...presetTools, ...childControls];
-    const instructions = renderEngineInstructions({ hostInstructions });
+    const instructions = renderEngineInstructions({ hostInstructions,
+      delegation: defaultChildRoles && childControls.some(tool => ['native_start_child', 'native_delegate'].includes(tool.name)) });
     // The engine already inherits its own journal for subsequent Runs.
     const importedConversation = store.sessionHead(scope, sessionId) ? undefined : conversation;
     const task = renderEngineObjective(objective, importedConversation);
@@ -487,7 +512,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
       contextPolicy: { ...context.policy, continuityProjection: 'decision-input/v1', commandOutputProjection: 'receipt-preview/v1' },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
-      ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1' } : {}),
+      ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',
+        ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}) } : {}),
       ...(searchable ? { toolDiscoveryPolicy: 'local-tool-search/v1' } : {}), instructions });
     const identity = { scope, runId, sessionId, turnId: scopedCallbacks ? runId : 'turn-1',
       buildId: `engine-preset-${preset.preset}-${preset.revision}`,

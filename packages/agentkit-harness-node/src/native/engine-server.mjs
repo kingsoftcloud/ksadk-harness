@@ -23,11 +23,12 @@
 // only; diagnostics go to stderr.
 import { parseArgs } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import * as readline from 'node:readline';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDenialReason, isNativeError, TOOL_RECEIPT_OBSERVATION_CONTRACT,
+import { canonical, currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDenialReason, isNativeError, TOOL_RECEIPT_OBSERVATION_CONTRACT,
   validateModelFailure } from '@kingsoftcloud/agentkit-harness-core';
 import { publicErrorMessage } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { createEngineRuntime, engineApprovalSubject, ENGINE_APPROVAL_CONTRACT, ENGINE_EXECUTION_POLICY,
@@ -40,6 +41,7 @@ import { ENGINE_HOST_EFFECT, RECEIPT_WAIT_MS, hostReceiptReply, hostReceiptSourc
 import { ENGINE_COMMAND_VERIFIER, ENGINE_VERIFICATION } from './engine-verification.mjs';
 import { nativeTodoPlan } from './activity-status.mjs';
 import { nativeModelStopMessage } from './native-terminal-failure.mjs';
+import { nativeChildRoles } from './children.mjs';
 import { createDisplayWakeup } from './engine-display-wakeup.mjs';
 export { ENGINE_VIEW_CONTRACT };
 
@@ -241,6 +243,21 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
     displayWakeup.notify(runId);
   }
   let host = null, runtime = null, runtimePromise, closing = false;
+  const studioChildRoles = detachOnShutdown && startup.studioChildRoles === true;
+  const rolePath = studioChildRoles ? join(startup.stateDir, 'studio-child-roles.json') : null;
+  let assignedRoles, pendingRoles, initialization = Promise.resolve();
+  function storedChildRoles() {
+    try { return JSON.parse(readFileSync(rolePath, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+  }
+  function pinChildRoles(roles) {
+    const temp = rolePath + '.' + randomUUID();
+    try {
+      writeFileSync(temp, JSON.stringify(roles), { mode: 0o600, flag: 'wx' });
+      renameSync(temp, rolePath);
+    } finally { rmSync(temp, { force: true }); }
+  }
+
   const viewRef = viewStore ? viewStore.archive(engineView()) : null;
 
   const callHost = (method, params, timeoutMs, signal) => new Promise((resolve, reject) => {
@@ -386,6 +403,27 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
     async initialize(params) {
       const offered = Array.isArray(params?.protocolVersions) ? params.protocolVersions : [];
       if (!offered.includes(ENGINE_PROTOCOL)) throw rpcError(ERRORS.params, 'no common protocol version', { supported: [ENGINE_PROTOCOL] });
+      const observeOnly = params.host?.observeOnly === true;
+      let roles, pin = false;
+      if (params.childRoles !== undefined && (!studioChildRoles || observeOnly))
+        throw rpcError(ERRORS.params, 'session_child_roles_unavailable');
+      if (studioChildRoles) {
+        assignedRoles ??= storedChildRoles();
+        const selected = params.childRoles === undefined ? undefined : nativeChildRoles({ subAgents: params.childRoles });
+        if (assignedRoles !== undefined && selected !== undefined && canonical(selected) !== canonical(assignedRoles))
+          throw rpcError(ERRORS.params, 'session_child_roles_changed');
+        roles = assignedRoles ?? selected ?? nativeChildRoles({ subAgents: startup.subAgents });
+        pin = !observeOnly && assignedRoles === undefined;
+        // A cold observation can have loaded the ledger before the first task attaches.
+        if (runtimePromise && canonical(roles) !== canonical(pendingRoles)) {
+          if (!pin || active.size) throw rpcError(ERRORS.params, 'session_child_roles_changed');
+          const previous = runtime;
+          runtime = null;
+          runtimePromise = null;
+          await previous?.close();
+        }
+        pendingRoles = roles;
+      }
       // A history reader can open a cold session without replacing the
       // callbacks and approval authority of a concurrent execution owner.
       if (params.host?.observeOnly !== true || !host) host = { name: text(params.host?.name) ? params.host.name : 'unknown',
@@ -400,10 +438,15 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
       runtimePromise ??= createEngineRuntime({ workspaceRoot: startup.workspace, stateDir: startup.stateDir, sessionId: startup.sessionId,
         scope: startup.scope, authorize, callHostTool, callHostContext, callHostHook, callHostVerification, callHostReceipt, fetchImpl, sourceEnv: env,
         commandSandbox: startup.commandSandbox, onStream: captureModelDisplay,
-        subAgents: detachOnShutdown ? startup.subAgents : undefined,
+        subAgents: studioChildRoles ? roles : detachOnShutdown ? startup.subAgents : undefined,
+        defaultChildRoles: studioChildRoles,
         model: { ...startup.model, apiKey: async () => env[startup.model.apiKeyEnv] ?? '' } })
         .catch(error => { runtimePromise = null; throw error; });
       runtime = await runtimePromise;
+      if (pin) {
+        pinChildRoles(roles);
+        assignedRoles = roles;
+      }
       return { protocolVersion: ENGINE_PROTOCOL, engine: { name: '@kingsoftcloud/agentkit-harness-node', version: packageVersion(), ...runtime.info() },
         capabilities: { methods: detachOnShutdown ? [...METHODS, DURABLE_APPROVAL_METHOD,
           ...(host.services.toolEffects ? [HOST_OBSERVATIONS_METHOD] : [])] : METHODS,
@@ -411,6 +454,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           approvals: host.services.durableApprovals ? 'durable' : host.services.approvals ? 'host' : startup.approval,
           hostTools: host.services.tools, toolPolicy: ENGINE_TOOL_POLICY, executionPolicy: ENGINE_EXECUTION_POLICY,
           ...(detachOnShutdown ? { scopedHostRequests: true } : {}),
+          ...(studioChildRoles ? { sessionChildRoles: 'agentkit.session-child-roles/v1' } : {}),
           ...(host.services.context ? { hostContext: ENGINE_CONTEXT } : {}),
           ...(host.services.hooks ? { hostHooks: ENGINE_HOOKS } : {}),
           ...(host.services.verification ? { hostVerification: ENGINE_VERIFICATION, workspaceCommandVerification: ENGINE_COMMAND_VERIFIER } : {}),
@@ -615,7 +659,14 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
       try {
         if (!Object.hasOwn(handlers, frame.method)) throw rpcError(ERRORS.method, 'Method not found');
         if (frame.method !== 'initialize' && !runtime) throw rpcError(ERRORS.notInitialized, 'initialize first');
-        reply({ result: await handlers[frame.method](frame.params ?? {}) });
+        const invoke = () => handlers[frame.method](frame.params ?? {});
+        if (frame.method === 'initialize') {
+          const result = initialization.then(invoke);
+          initialization = result.catch(() => {});
+          reply({ result: await result });
+        } else {
+          reply({ result: await invoke() });
+        }
       } catch (error) {
         reply({ error: error.rpc ?? { code: isNativeError(error) ? ERRORS.params : ERRORS.internalError,
           message: isNativeError(error) ? error.code : publicErrorMessage(error) } });
@@ -652,6 +703,7 @@ export function engineStartupFromArgs(argv, env) {
   }
   return { workspace: need(values.workspace, '--workspace'), stateDir: need(values['state-dir'], '--state-dir'),
     subAgents,
+    ...(env.AGENTKIT_ENGINE_STUDIO_CHILD_ROLES === '1' ? { studioChildRoles: true } : {}),
     sessionId: values.session ?? 'engine-session', approval, approvalTimeoutMs: number('AGENTKIT_ENGINE_APPROVAL_TIMEOUT_MS') ?? 600000,
     scope: { tenantId: values.tenant ?? 'local', workspaceId: 'local', userId: values.user ?? 'local-user', agentId: values.agent ?? 'engine' },
     ...(env.AGENTKIT_ENGINE_DESKTOP_WORKSPACE_SANDBOX === '1' && process.platform === 'darwin'

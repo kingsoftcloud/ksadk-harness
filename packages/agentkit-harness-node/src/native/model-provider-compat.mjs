@@ -62,12 +62,12 @@ export function admitProviderCompatibilityPolicy(override, binding) {
     // versioned projection, even when the provider catalog changes.
     if (models && !models.has(name)) return { contract: 'provider-compat/v7', rule };
   }
-  return { contract: 'provider-compat/v5', rule };
+  return { contract: binding?.protocol === 'anthropic-messages' && binding.reasoningEffort ? 'provider-compat/v8' : 'provider-compat/v5', rule };
 }
 
 export function resolveProviderCompatibility(policy, binding) {
   if (!policy) return null;
-  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7'].indexOf(policy.contract) + 1;
+  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8'].indexOf(policy.contract) + 1;
   if (!version) throw new ProtocolError('invalid_provider_compatibility_policy');
   const rule = resolveCompatibilityRule(policy.rule, binding);
   const name = String(binding.model ?? '').trim().toLowerCase();

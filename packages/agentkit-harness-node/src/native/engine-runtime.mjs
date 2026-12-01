@@ -367,7 +367,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     maxOutputTokens: description.maxOutputTokens, contextWindow: description.contextWindow,
     requestTimeoutMs: description.requestTimeoutMs, providerReplayMode: 'reasoning_content',
     providerCompatibilityPolicy: admitProviderCompatibilityPolicy(providerRule, {
-      protocol: description.protocol, model: description.modelName, baseUrl: description.baseUrl,
+      protocol: description.protocol, model: description.modelName, baseUrl: description.baseUrl, reasoningEffort: description.reasoningEffort,
     }) };
   const modelSurface = bindNativeModelSurface({ environment: execution.executionEnvironment(executionOptions), description });
   const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async () => ({ protocol: description.protocol, baseUrl: description.baseUrl,

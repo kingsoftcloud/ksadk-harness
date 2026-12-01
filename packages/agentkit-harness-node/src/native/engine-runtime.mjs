@@ -367,7 +367,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     maxOutputTokens: description.maxOutputTokens, contextWindow: description.contextWindow,
     requestTimeoutMs: description.requestTimeoutMs, providerReplayMode: 'reasoning_content',
     providerCompatibilityPolicy: admitProviderCompatibilityPolicy(providerRule, {
-      protocol: description.protocol, model: description.modelName, baseUrl: description.baseUrl,
+      protocol: description.protocol, model: description.modelName, baseUrl: description.baseUrl, reasoningEffort: description.reasoningEffort,
     }) };
   const modelSurface = bindNativeModelSurface({ environment: execution.executionEnvironment(executionOptions), description });
   const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async () => ({ protocol: description.protocol, baseUrl: description.baseUrl,
@@ -398,7 +398,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           createNativeArtifactStore({ directory: join(stateDir, 'artifacts'), scope: childScope }),
         resolveModel: async id => {
           invariant(id === null || id === 'engine', 'engine_child_model_unbound');
-          return { profile, supportsImages, model: modelPort, context: context.port, contextPolicy: context.policy,
+          return { profile, supportsImages, model: modelPort, context: context.port,
+            contextPolicy: { ...context.policy, taskOutputBudget: 'remaining-context/v1' },
             modelRecoveryPolicy: nativeModelRecoveryPolicy(description) };
         },
         bindTools({ scope: childScope, sessionId: childSession, workspaceRoot: childRoot = root, executionResource }) {
@@ -510,7 +511,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         effectTimeoutMs: Math.max(120000, description.requestTimeoutMs + 10000, hooks.timeoutMs + 1000,
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
-      contextPolicy: { ...context.policy, continuityProjection: 'decision-input/v1', commandOutputProjection: 'receipt-preview/v1' },
+      contextPolicy: { ...context.policy, taskOutputBudget: 'remaining-context/v1',
+        continuityProjection: 'decision-input/v1', commandOutputProjection: 'receipt-preview/v1' },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
       ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',
         ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}) } : {}),

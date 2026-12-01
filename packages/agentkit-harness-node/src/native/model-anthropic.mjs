@@ -105,6 +105,13 @@ export function buildAnthropicRequest(binding, request) {
     payload[key] = value;
   }
 
+  // A selected effort is a Messages API output setting. Older Run policies
+  // retain their original request bytes on recovery.
+  if (profile.providerCompatibilityPolicy?.contract === 'provider-compat/v8'
+    && ['low', 'medium', 'high', 'xhigh', 'max'].includes(profile.reasoningEffort)) {
+    payload.output_config = { ...payload.output_config, effort: profile.reasoningEffort };
+  }
+
   // Advertise tools: during a finalization-only turn the kernel has already
   // stripped normal workspace tools, but the adapter filters defensively and
   // keeps the internal submit_final_output tool so the model can submit its

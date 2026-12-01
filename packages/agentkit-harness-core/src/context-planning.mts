@@ -383,12 +383,28 @@ async function quoteChunk(snapshot: RunSnapshot, compaction: ContextCompaction, 
     projectionDigest: digest(best.messages), messages: best.messages, countedInputTokens: best.tokens, maxOutputTokens };
 }
 
+/** Quote the output allowance from the exact projection recorded by admission. */
+export function fitContextOutputTokens(config: RunConfiguration, countedInputTokens: number): number {
+  const { maxOutputTokens, contextWindow } = config.profile;
+  if (config.contextPolicy?.taskOutputBudget !== 'remaining-context/v1') return maxOutputTokens;
+  const headroom = Math.min(4096, Math.ceil(contextWindow * .01));
+  return Math.min(maxOutputTokens, Math.max(0, contextWindow - countedInputTokens - headroom));
+}
+
 /** Planning performs only pinned token counts. All summary model calls belong to the Kernel. */
 export async function planNativeContext(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[],
   counters: ContextCounters, digest: (value: unknown) => string, forceCompaction: boolean, allowCompaction: boolean,
   inputContributions: Message[] = [], policies = new NativePolicyRegistry()): Promise<ContextPlanningResult> {
   const policy = config.contextPolicy;
   invariant(policy, 'context_policy_missing');
+  const adaptiveOutput = policy.taskOutputBudget === 'remaining-context/v1';
+  const { maxOutputTokens, contextWindow } = config.profile;
+  // The planner's reserve remains bounded even when a model advertises a
+  // large output capacity. The final request gets a separate, exact quote.
+  const outputReserve = adaptiveOutput ? Math.min(maxOutputTokens, 32000, Math.floor(contextWindow / 2)) : maxOutputTokens;
+  const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
+  const canSend = (counted: number) => adaptiveOutput
+    ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow;
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
   const compactTodoReceipts = config.modelSurface?.verificationProjection === 'readable-evidence/v1' && Boolean(snapshot.todos);
   const fixed = latestContinuityState(snapshot.messages) ? executionContinuityView(snapshot, config, policies).fixed : undefined;
@@ -409,14 +425,14 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     for (const message of optionalContributions) {
       admitted.push(copy(message));
       if (checkedCount(await counters.countRequest(projection(), copy(tools), 'delivery_review', config.profile.maxOutputTokens))
-        + config.profile.maxOutputTokens > config.profile.contextWindow) admitted.pop();
+        + outputReserve > contextWindow) admitted.pop();
     }
     const messages = projection(), countedInputTokens = checkedCount(await counters.countRequest(messages, copy(tools), 'delivery_review', config.profile.maxOutputTokens));
-    if (forceCompaction || state.compaction || countedInputTokens + config.profile.maxOutputTokens > config.profile.contextWindow)
+    if (forceCompaction || state.compaction || !canSend(countedInputTokens))
       return { action: 'blocked', reason: 'review_context_budget_unavailable', state, messages: [], admission: null };
     return { action: 'ready', reason: 'delivery_review_ready', state, messages, admission: {
       sourceDigest: contextSourceDigest(snapshot, digest), toolsDigest: digest(tools), tokenizerId: policy.tokenizerId,
-      tokenizerDigest: policy.tokenizerDigest, countedInputTokens, maxOutputTokens: config.profile.maxOutputTokens, contextWindow: config.profile.contextWindow } };
+      tokenizerDigest: policy.tokenizerDigest, countedInputTokens, maxOutputTokens: fitContextOutputTokens(config, countedInputTokens), contextWindow: config.profile.contextWindow } };
   }
   let contributions: Message[] = copy(requiredContributions);
   if (inputContributions.length) {
@@ -424,9 +440,9 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     const mandatory = mandatoryIndexes(snapshot, groups, config);
     const base = (policy.enabled && allowCompaction ? active.filter(index => mandatory.has(index)) : active)
       .map(index => copy(snapshot.messages[index]!));
-    if (requiredContributions.length && checkedCount(await counters.countRequest(withSummary(base,
+    if (requiredContributions.length && !canSend(checkedCount(await counters.countRequest(withSummary(base,
       policy.enabled && allowCompaction ? 'x' : state.history?.summary ?? '', contextContinuity(snapshot, config, policies), contributions),
-    copy(tools), 'task', config.profile.maxOutputTokens)) + config.profile.maxOutputTokens > config.profile.contextWindow)
+    copy(tools), 'task', maxOutputTokens))))
       return { action: 'blocked', reason: 'context_instruction_budget_unavailable', state, messages: [], admission: null };
     // Optional data cannot consume current instructions, mandatory input or the task output reserve.
     // Fit whole provenance envelopes, and allow later smaller items to fit.
@@ -435,7 +451,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const count = checkedCount(await counters.countRequest(withSummary(base,
         policy.enabled && allowCompaction ? 'x' : state.history?.summary ?? '', contextContinuity(snapshot, config, policies), next),
       copy(tools), 'task', config.profile.maxOutputTokens));
-      if (count + config.profile.maxOutputTokens <= config.profile.contextWindow) contributions = next;
+      if (count + outputReserve <= contextWindow) contributions = next;
     }
   }
   let acceptedPruning: ToolResultPruning | undefined;
@@ -455,7 +471,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const tokens = checkedCount(await counters.countText(compaction.proposal));
       const estimated = policy.summaryBudgetMode === 'context_bounded_estimate';
       let valid = !!compaction.proposal.trim() && tokens <= (estimated
-        ? config.profile.contextWindow - config.profile.maxOutputTokens : policy.summaryMaxTokens);
+        ? contextWindow - outputReserve : policy.summaryMaxTokens);
       if (policy.summaryFormatPolicy === 'task-continuity/v1') valid = valid && validSummaryContinuity(compaction.proposal);
       let nextChunk: ContextCompaction['chunk'] = null;
       if (valid && estimated) {
@@ -465,13 +481,13 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
             compaction.proposal, contextContinuity(snapshot, config, policies), contributions);
           let counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));
           // A valid replacement summary takes precedence over droppable data.
-          while (counted + config.profile.maxOutputTokens > config.profile.contextWindow && contributions.length) {
+          while (counted + outputReserve > contextWindow && contributions.length) {
             contributions.pop();
             counted = checkedCount(await counters.countRequest(withSummary(snapshot.messages.filter((_, index) =>
               index >= compaction!.prefixCount || retained.has(refs[index]!)), compaction.proposal,
             contextContinuity(snapshot, config, policies), contributions), copy(tools), 'task', config.profile.maxOutputTokens));
           }
-          valid = counted + config.profile.maxOutputTokens <= config.profile.contextWindow;
+          valid = counted + outputReserve <= contextWindow;
         } else {
           const next = { ...copy(compaction), offset: compaction.chunk.stop, summary: compaction.proposal, chunk: null };
           try { await quoteChunk(snapshot, next, config, counters, digest, policies); nextChunk = next.chunk; }
@@ -511,15 +527,15 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const prunedGroups = new Set<number>();
   const view = (selected: number[], summary = state.history?.summary ?? '') => withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, contributions);
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));
-  let fits = counted + config.profile.maxOutputTokens <= config.profile.contextWindow;
+  let fits = canSend(counted);
   const admission: ContextAdmission = { sourceDigest: contextSourceDigest(snapshot, digest), toolsDigest: digest(tools),
     tokenizerId: policy.tokenizerId, tokenizerDigest: policy.tokenizerDigest, countedInputTokens: counted,
-    maxOutputTokens: config.profile.maxOutputTokens, contextWindow: config.profile.contextWindow };
+    maxOutputTokens: fitContextOutputTokens(config, counted), contextWindow: config.profile.contextWindow };
   assertHookFeedbackRetained(snapshot, messages);
   const workingSet = forceCompaction ? [] : workingSetGroups(snapshot, state, config, groups, indexes, refs);
   const pruningThreshold = policy.pruneThresholdTokens ?? (policy.pruneThresholdPolicy === 'zcode-local/v1'
-    ? defaultToolPruningThreshold((config.profile.contextWindow - config.profile.maxOutputTokens) * policy.triggerRatio)
-    : (config.profile.contextWindow - config.profile.maxOutputTokens) * policy.triggerRatio);
+    ? defaultToolPruningThreshold((contextWindow - outputReserve) * policy.triggerRatio)
+    : (contextWindow - outputReserve) * policy.triggerRatio);
   const idleElapsedMs = toolPruningIdleElapsed(snapshot.messages, policy.pruneIdleThresholdMinutes, counters.nowMs);
   if (policy.enabled && policy.pruneToolResults && !forceCompaction && (idleElapsedMs !== undefined || counted >= pruningThreshold)) {
     const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat()]);
@@ -529,7 +545,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const prunedMessages = withSummary(indexes.map(index => projected.messages[index]!), state.history?.summary ?? '', continuity, contributions);
       const post = checkedCount(await counters.countRequest(copy(prunedMessages), copy(tools), 'task', config.profile.maxOutputTokens));
       if (counted - post >= (policy.pruneMinSavedTokens ?? 256)
-        && (post < (config.profile.contextWindow - config.profile.maxOutputTokens) * policy.triggerRatio
+        && (post < (contextWindow - outputReserve) * policy.triggerRatio
           || policy.pruneSummaryPolicy === 'zcode-local/v1')) {
         assertHookFeedbackRetained(snapshot, prunedMessages);
         acceptedPruning = {
@@ -538,11 +554,12 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
           ...(policy.pruneIdleThresholdMinutes !== undefined ? { trigger: idleElapsedMs === undefined ? 'token_pressure' as const : 'idle' as const,
             ...(idleElapsedMs === undefined ? {} : { idleElapsedMs }) } : {}),
         };
-        if (post < (config.profile.contextWindow - config.profile.maxOutputTokens) * policy.triggerRatio)
-          return result('ready', 'historical_tool_results_within_budget', prunedMessages, { ...admission, countedInputTokens: post });
+        if (post < (contextWindow - outputReserve) * policy.triggerRatio)
+          return result('ready', 'historical_tool_results_within_budget', prunedMessages, { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
         planningMessages = projected.messages; messages = prunedMessages; counted = post;
-        fits = counted + config.profile.maxOutputTokens <= config.profile.contextWindow;
+        fits = canSend(post);
         admission.countedInputTokens = post;
+        admission.maxOutputTokens = fitContextOutputTokens(config, post);
         // Summarize cleaned old groups together with their call frames. None may
         // be retained and later accidentally hydrated from the immutable transcript.
         const cleared = new Set(projected.clearedIndexes);
@@ -558,22 +575,24 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     && groups[groups.length - 1]![groups[groups.length - 1]!.length - 1] === snapshot.messages.length - 1) {
     return result('ready', 'fresh_tool_complete_request_fits', messages, admission);
   }
-  if (!forceCompaction && fits && (counted < (config.profile.contextWindow - config.profile.maxOutputTokens) * policy.triggerRatio
+  if (!forceCompaction && fits && (counted < (contextWindow - outputReserve) * policy.triggerRatio
     || state.compactions > 0 && snapshot.usage.modelCalls - state.lastModelCall < policy.minModelTurnsBetween)) return result('ready', 'context_within_budget', messages, admission);
-  if (policy.maxCompactions !== null && state.compactions >= policy.maxCompactions) return result('blocked', 'context_compaction_limit');
-  if (state.compactionsWithoutProgress >= policy.maxCompactionsWithoutProgress) return result('blocked', 'context_compaction_no_progress');
+  const withoutCompaction = (reason: string) => adaptiveOutput && fits && !forceCompaction
+    ? result('ready', 'context_output_budget_fitted', messages, admission) : result('blocked', reason);
+  if (policy.maxCompactions !== null && state.compactions >= policy.maxCompactions) return withoutCompaction('context_compaction_limit');
+  if (state.compactionsWithoutProgress >= policy.maxCompactionsWithoutProgress) return withoutCompaction('context_compaction_no_progress');
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   let placeholder = 'x'.repeat(Math.min(policy.summaryMaxTokens, config.profile.maxOutputTokens, 65536));
   let retained = indexes.filter(index => mandatory.has(index));
   const minimum = checkedCount(await counters.countRequest(view(retained, placeholder), copy(tools), 'task', config.profile.maxOutputTokens));
-  if (minimum + config.profile.maxOutputTokens > config.profile.contextWindow) {
+  if (minimum + outputReserve > contextWindow) {
     // Estimated targets may be reduced; never omit mandatory state or reserve less task output.
     const smaller = policy.summaryBudgetMode === 'context_bounded_estimate'
       ? checkedCount(await counters.countRequest(view(retained, 'x'), copy(tools), 'task', config.profile.maxOutputTokens)) : minimum;
-    if (smaller + config.profile.maxOutputTokens > config.profile.contextWindow) return result('blocked', 'context_mandatory_state_over_budget');
+    if (smaller + outputReserve > contextWindow) return withoutCompaction('context_mandatory_state_over_budget');
     placeholder = 'x';
   }
-  const target = (config.profile.contextWindow - config.profile.maxOutputTokens) * policy.targetRatio;
+  const target = (contextWindow - outputReserve) * policy.targetRatio;
   const groupCosts = new Map<number, number>();
   const groupCost = async (group: number[]) => {
     invariant(counters.countMessage, 'context_retention_counter_missing');
@@ -604,7 +623,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const proposed = [...new Set([...retained, ...group])].sort((a, b) => a - b);
       if (proposed.length === indexes.length) continue;
       const cost = checkedCount(await counters.countRequest(view(proposed, placeholder), copy(tools), 'task', config.profile.maxOutputTokens));
-      if (cost + config.profile.maxOutputTokens <= config.profile.contextWindow) { retained = proposed; total += costOfGroup; }
+      if (cost + outputReserve <= contextWindow) { retained = proposed; total += costOfGroup; }
     }
   }
   const countRetained = async (proposed: number[]) => checkedCount(await counters.countRequest(

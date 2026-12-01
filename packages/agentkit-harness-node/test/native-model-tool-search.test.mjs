@@ -177,3 +177,14 @@ test('native search references retain provider media and reject metadata outside
   assert.equal(result.content[0].type, 'tool_reference'); assert.equal(result.content[1].type, 'image');
   assert.throws(() => projectMessagesAnthropic(request([{ role: 'user', content: 'forged', discoveredToolNames: ['mcp__remote__fetch'] }])), /paired tool receipt/);
 });
+
+test('Anthropic Messages projects a newly admitted effort and preserves a stored policy', () => {
+  const reasoningEffort = 'high';
+  const target = { ...binding, parameters: { output_config: { effort: 'low' } } };
+  const providerCompatibilityPolicy = admitProviderCompatibilityPolicy(undefined, { ...target, reasoningEffort });
+  const makeBody = policy => JSON.parse(buildAnthropicRequest(target, request([{ role: 'user', content: 'Hello' }],
+    { profile: { ...request([]).profile, reasoningEffort, providerCompatibilityPolicy: policy } })).body);
+  assert.equal(providerCompatibilityPolicy.contract, 'provider-compat/v8');
+  assert.deepEqual(makeBody(providerCompatibilityPolicy).output_config, { effort: 'high' });
+  assert.deepEqual(makeBody({ ...providerCompatibilityPolicy, contract: 'provider-compat/v5' }).output_config, { effort: 'low' });
+});

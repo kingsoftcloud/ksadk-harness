@@ -16,7 +16,7 @@ import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
 import { prepareChildLifecycle, unsettledChildren } from './child-runtime.mjs';
 import { toolResourceUsage, toolUsageIncomplete } from './tool-resource-usage.mjs';
-import { completeContinuation, outputRecoveryMode, reasoningStall, reasoningStallRetryTokens, restartContinuation } from './output-recovery.mjs';
+import { completeContinuation, outputRecoveryMode, reasoningOnlyCutoff, reasoningStall, reasoningStallRetryTokens, restartContinuation } from './output-recovery.mjs';
 import { responseBoundaryRecovery, responseContinuationPending, responseScopedOutputRestarts } from './response-continuation.mjs';
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
@@ -398,8 +398,13 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   // errors, malformed calls and context-overflow retries keep this input debt.
   if (snapshot.hookState && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind)
     && (result.toolCalls.length > 0 || result.text.trim())) base.hookState = { ...currentHookState(snapshot), feedback: [] };
+  const adaptiveRecovery = config.outputRecoveryPolicy === 'response-boundary/v6';
+  const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
+  const emptyCutoff = result.kind === 'output_limit' && result.outputBoundary === 'no-visible-output/v1'
+    && !result.text.trim() && !result.toolCalls.length;
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
-    || config.outputRecoveryPolicy === 'response-boundary/v5' && result.failureDiagnostic?.code === 'reasoning_repetition';
+    || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
+    || adaptiveRecovery && (reasoningOnlyCutoff(result) || snapshot.reasoningStallRetry && emptyCutoff);
   // Keep the narrowed retry through transport errors and context preparation.
   // A sealed cutoff with text or an unfinished tool call uses the ordinary budget again.
   if (snapshot.reasoningStallRetry && (result.kind === 'tool_calls' || result.kind === 'final_candidate'
@@ -497,7 +502,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     }
     case 'output_limit': {
       const resumable = config.outputRestartPolicy === 'per-response/v2';
-      const boundedRecovery = config.outputRecoveryPolicy === 'response-boundary/v4' || config.outputRecoveryPolicy === 'response-boundary/v5';
+      const boundedRecovery = config.outputRecoveryPolicy === 'response-boundary/v4' || repetitionRecovery;
       // Honor stricter caller limits. The experimental retry spends the same
       // continuation allowance as the ordinary retry.
       const continuationLimit = boundedRecovery ? Math.min(config.profile.maxContinuations, 2) : config.profile.maxContinuations;
@@ -523,8 +528,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           messages: result.text ? continuation().messages : snapshot.messages }
         : { phase: 'finalizing', outcome: 'unverified', reason: 'continuation_budget_exhausted' };
       if (stalled) {
+        const attemptedBudget = adaptiveRecovery
+          ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
         if (snapshot.reasoningStallRetry || snapshot.continuations >= continuationLimit
-          || reasoningStallRetryTokens(config.profile.maxOutputTokens) >= config.profile.maxOutputTokens)
+          || reasoningStallRetryTokens(attemptedBudget) >= attemptedBudget)
           return { ...base, ...exhausted(), messages: snapshot.messages };
         const suffix = responseContinuationPending(snapshot, config);
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1,

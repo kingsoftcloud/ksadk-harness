@@ -162,7 +162,8 @@ for (const { policy, cap, framing } of [
   assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
 });
 
-test('sealed Messages thinking without a billed split gets one short retry, even across a distinct HTTP 429', async t => {
+for (const [policy, afterCutoff] of [['response-boundary/v7', [4096, 4096]], ['response-boundary/v8', [8192, 8192, 8192]]])
+test(`sealed Messages thinking without a billed split, interleaved with a distinct HTTP 429 (${policy})`, async t => {
   const budgets = [];
   const outcomes = [];
   let writes = 0;
@@ -176,7 +177,7 @@ test('sealed Messages thinking without a billed split gets one short retry, even
     if (attempt === 1) return Response.json({ ...message, stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 4 },
       content: [{ type: 'tool_use', id: 'committed-write', name: 'write', input: {} }] });
     if (attempt === 3) return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
-    if (attempt === 5) return Response.json({ ...message, stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 7 },
+    if (attempt === 3 + afterCutoff.length) return Response.json({ ...message, stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 7 },
       content: [{ type: 'text', text: 'Finished from the original state.' }] });
     const frames = [
       { type: 'message_start', message: { ...message, content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
@@ -190,7 +191,7 @@ test('sealed Messages thinking without a billed split gets one short retry, even
       { headers: { 'content-type': 'text/event-stream' } });
   } });
   const run = setup(t, { sqlite: true, options: {
-    outputRecoveryPolicy: 'response-boundary/v7', outputRestartPolicy: 'per-response/v2',
+    outputRecoveryPolicy: policy, outputRestartPolicy: 'per-response/v2',
     tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
     profile: { ...fixture().config.profile, providerFamily: 'anthropic-messages', maxOutputTokens: 8192, retryInitialDelayMs: 0 },
   }, model: async request => {
@@ -201,7 +202,7 @@ test('sealed Messages thinking without a billed split gets one short retry, even
   const paused = await run.kernel().runUntilIdle(scope, 'run');
   assert.equal(paused.phase, 'paused');
   assert.equal(paused.reason, 'output_budget_exhausted');
-  assert.deepEqual(budgets, [8192, 8192, 4096, 4096]);
+  assert.deepEqual(budgets, [8192, 8192, ...afterCutoff]);
   assert.equal(outcomes[1].usage.reasoningTokens, undefined);
   assert.equal(outcomes[1].reasoningOutputObserved, 'provider-thinking/v1');
   assert.equal(reasoningOnlyCutoff(outcomes[1], false), false, 'old policies keep the original evidence requirement');
@@ -216,7 +217,7 @@ test('sealed Messages thinking without a billed split gets one short retry, even
   assert.equal(finished.finalText, 'Finished from the original state.');
   assert.equal(writes, 1);
   assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
-  assert.deepEqual(budgets, [8192, 8192, 4096, 4096, 8192]);
+  assert.deepEqual(budgets, [8192, 8192, ...afterCutoff, 8192]);
 });
 
 for (const boundary of ['tool-call/v1', 'assistant-text/v1']) test(`v4 restores the explicit cap after productive cutoff: ${boundary}`, async t => {
@@ -689,4 +690,30 @@ for (const sqlite of [false, true]) test(`${sqlite ? 'sqlite' : 'memory'}: retir
   const saved = store.commit(scope, 'run', lease, 4, before.revision, batch);
   assert.deepEqual(saved.messages.slice(0, 3), before.messages.slice(0, 3));
   assert.equal(store.load(scope, 'run').receipts.length, 1); assert.equal(saved.outputRestarts, 1);
+});
+
+test('Responses reasoning truncation keeps the full budget and can recover on the second continuation', async t => {
+  const budgets = [];
+  const port = createNativeModelPort({ resolveProfile: async () => ({
+    protocol: 'openai-responses', baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'fixture',
+  }), fetchImpl: async (_url, { body }) => {
+    const { max_output_tokens: budget } = JSON.parse(body);
+    const attempt = budgets.push(budget);
+    return Response.json({ id: 'resp-' + attempt, object: 'response', model: 'fixture',
+      ...(attempt <= 2 ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+        output: [{ type: 'reasoning', id: 'reasoning-' + attempt, summary: [{ type: 'summary_text', text: 'Planning' }] }],
+        usage: { input_tokens: 5, output_tokens: budget, output_tokens_details: { reasoning_tokens: budget } } }
+        : { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [
+          { type: 'output_text', text: 'Finished.' },
+        ] }], usage: { input_tokens: 6, output_tokens: 2 } }) });
+  } });
+  const run = setup(t, { options: { outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+    profile: { ...fixture().config.profile, providerFamily: 'openai-responses', maxOutputTokens: 8192 },
+  }, model: request => port.generate(request, () => {}) });
+  const result = await run.kernel().runUntilIdle(scope, 'run');
+  assert.deepEqual(budgets, [8192, 8192, 8192]);
+  assert.equal(result.phase, 'completed', result.reason);
+  assert.equal(result.finalText, 'Finished.');
+  assert.equal(result.messages.filter(message => ['output_limit_reasoning_observation', 'response_continuation_feedback']
+    .includes(message.kind)).length, 1);
 });

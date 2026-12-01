@@ -409,8 +409,19 @@ export class NativeKernel {
           continue;
         }
         if (!wallExpired && snapshot.retryNotBefore > this.now()) {
-          if (!waitForRetry) return snapshot;
           const wallRemaining = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
+          const providerWaiting = snapshot.phase === 'compacting'
+            ? (snapshot.contextState?.compaction?.providerErrors ?? 0) > 0 : snapshot.providerErrors > 0;
+          if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
+            && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining) {
+            this.commit(snapshot, lease, transition(snapshot, { phase: 'paused', resumePhase: snapshot.phase,
+              reason: 'provider_unavailable', providerRetryNotBefore: snapshot.retryNotBefore },
+              [{ kind: 'model.retry_exhausted', payload: { reason: 'provider_unavailable', retryAt: snapshot.retryNotBefore,
+                boundary: 'wall_budget', ...(snapshot.diagnostics.lastModelFailure
+                  ? { failure: snapshot.diagnostics.lastModelFailure } : {}) } }]));
+            continue;
+          }
+          if (!waitForRetry) return snapshot;
           // Locally submitted controls wake the wait immediately. The bounded
           // poll also notices control rows enqueued by a different worker.
           await this.waitAtRetryBoundary(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),

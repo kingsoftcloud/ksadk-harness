@@ -144,7 +144,8 @@ export function projectEngineEvent(event, requiredVerification = false, thinking
         ...(payload.gateway ? { gateway: payload.gateway } : {}) };
     }
     case 'model.retry_exhausted': return { ...base, category: 'model', reason: 'provider_unavailable',
-      modelError: nativeModelStopMessage('provider_unavailable') };
+      modelError: nativeModelStopMessage('provider_unavailable', payload.failure),
+      ...(Number.isSafeInteger(Math.ceil(payload.retryAt)) ? { retryAt: Math.ceil(payload.retryAt) } : {}) };
     case 'run.started': return { ...base, category: 'run', title: 'started' };
     case 'run.paused': return { ...base, category: 'run', title: 'paused', reason: payload.reason,
       ...modelStopFields(payload.reason) };

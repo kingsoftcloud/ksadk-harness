@@ -175,7 +175,7 @@ test('a host completes a file-writing task through the protocol alone, approving
 });
 
 for (const [preset, expectedBudgets] of [
-  [undefined, [32000, 8192]],
+  [undefined, [32000, 32000, 32000]],
   ['experimental-reasoning-stall', [32000, 8192]],
 ]) test(`the engine pauses at the output limit and resumes the original Run (${preset ?? 'default'})`, async t => {
   const reasoningCutoff = count => [

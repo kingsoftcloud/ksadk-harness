@@ -8,6 +8,9 @@ const RETRYABLE_ERROR_CODES = new Set([
   'api_error', 'service_unavailable_error', 'server_is_overloaded', 'timeout_error',
   'MODEL_PROVIDER_RATE_LIMIT', 'MODEL_PROVIDER_UNAVAILABLE',
 ]);
+const QUOTA_ERROR_CODES = new Set(['insufficient_quota', 'billing_error', 'MODEL_PROVIDER_QUOTA_EXHAUSTED']);
+export const isProviderQuotaError = error => QUOTA_ERROR_CODES.has(error?.code) || QUOTA_ERROR_CODES.has(error?.type);
+
 const TERMINAL_ERROR_CODES = new Set([
   'invalid_request_error', 'invalid_api_key', 'authentication_error',
   'permission_error', 'not_found_error', 'request_too_large', 'billing_error',

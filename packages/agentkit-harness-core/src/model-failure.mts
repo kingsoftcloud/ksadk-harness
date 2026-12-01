@@ -3,7 +3,7 @@ import { invariant } from './values.mjs';
 /** Observational only: these facts never authorize retries or tool execution. */
 export const MODEL_FAILURE_CODES = [
   'host_binding', 'request_invalid', 'http_authentication', 'http_permission', 'http_client',
-  'http_server', 'http_rate_limit', 'http_timeout', 'protocol_invalid', 'json_invalid',
+  'http_server', 'http_rate_limit', 'http_quota_exhausted', 'http_timeout', 'protocol_invalid', 'json_invalid',
   'envelope_invalid', 'provider_error', 'identity_conflict', 'usage_invalid', 'usage_conflict',
   'choice_invalid', 'delta_invalid', 'termination_conflict', 'framing_invalid', 'body_limit',
   'stream_frame_limit', 'stream_output_limit', 'tool_argument_limit',
@@ -122,7 +122,7 @@ export function validateModelFailure(value: ModelFailureDiagnostic | undefined):
   invariant(!value.code.startsWith('http_') || value.phase === 'http-error' && value.httpStatus !== undefined
     && (value.code === 'http_authentication' ? value.httpStatus === 401
       : value.code === 'http_permission' ? value.httpStatus === 403
-        : value.code === 'http_rate_limit' ? value.httpStatus === 429
+        : ['http_rate_limit', 'http_quota_exhausted'].includes(value.code) ? value.httpStatus === 429
           : value.code === 'http_timeout' ? value.httpStatus === 408
             : value.code === 'http_server' ? value.httpStatus >= 500
               : value.httpStatus >= 300 && value.httpStatus < 500

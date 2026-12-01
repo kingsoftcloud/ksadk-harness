@@ -136,7 +136,7 @@ export function createNativeChildHistory({ scope, store, liveTasks = () => [], l
       delivery: control?.delivery ?? (binding.deliveryMode === 'foreground'
         && !(parent.snapshot.promotedChildRunIds ?? []).includes(snapshot.runId) ? 'foreground' : 'background'),
       canPromote: control?.canPromote === true, canCancel: control?.canCancel === true, canSendInput: control?.canSendInput === true,
-      ...(child.configuration.outputRestartPolicy === 'per-response/v2' || child.configuration.providerRecoveryPolicy === 'provider-recovery/v2'
+      ...(child.configuration.outputRestartPolicy === 'per-response/v2' || ['provider-recovery/v2', 'provider-recovery/v3'].includes(child.configuration.providerRecoveryPolicy ?? '')
         || control?.canResume !== undefined ? { canResume: control?.canResume === true } : {}),
       goalRevision: snapshot.goalRevision,
       lastControl,

@@ -337,7 +337,7 @@ export interface RunConfiguration {
   stopHookContinuationLimit: number; delegationDepth: number;
   modelRecoveryPolicy: 'manual' | 'pure-inference/v1';
   guidancePolicy?: 'boundary-guide/v1' | null;
-  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | null;
+  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | 'response-boundary/v8' | null;
   /** Restart allowance belongs to one interrupted response chain. v2 pauses
    * exhausted chains for explicit resume instead of terminating the Run.
    * Legacy Runs retain their frozen accounting and exhaustion behavior. */
@@ -346,7 +346,7 @@ export interface RunConfiguration {
    * non-grant. Children retain the outcome without duplicating that pause. */
   approvalOutcomePolicy?: 'owner-outcome/v1';
   /** v2 counts consecutive provider failures and pauses (resumable) instead of failing when they run out. */
-  providerRecoveryPolicy?: 'provider-recovery/v2' | null;
+  providerRecoveryPolicy?: 'provider-recovery/v2' | 'provider-recovery/v3' | null;
   /** v2 admits a ten-inference diagnostic allowance unless explicitly configured.
    * Frozen v1 configurations retain their original unbounded/default semantics. */
   toolErrorRecoveryPolicy?: 'diagnose-before-repeat/v1' | 'diagnose-before-repeat/v2' | null;

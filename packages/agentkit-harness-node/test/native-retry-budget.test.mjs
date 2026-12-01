@@ -153,3 +153,41 @@ test('cancelling a persisted provider wait does not dispatch another HTTP reques
   assert.equal(done.reason, 'user_canceled');
   assert.equal(fixture.requests.length, 1);
 });
+
+test('a Retry-After outside the remaining wall budget pauses immediately and persists the next retry time', async t => {
+  const fixture = await setup(t, attempt => attempt === 1 ? { status: 429, headers: { 'retry-after': '30' } }
+    : { body: { id: 'ok', choices: [{ index: 0, message: { role: 'assistant', content: 'Done' }, finish_reason: 'stop' }] } },
+  { maxWallMs: 1000 });
+  const config = configure({ ...fixture.config, providerRecoveryPolicy: 'provider-recovery/v3' });
+  let { store, kernel } = fixture.open();
+  kernel.start(identity, config);
+  const paused = await fixture.step(kernel);
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.reason, 'provider_unavailable');
+  assert.equal(paused.retryNotBefore, 40_000);
+  const exhausted = store.load(identity.scope, identity.runId).events.find(event => event.kind === 'model.retry_exhausted');
+  assert.equal(projectEngineEvent(exhausted).retryAt, 40_000);
+  assert.match(projectEngineEvent(exhausted).modelError, /429/);
+  store.close();
+  ({ kernel } = fixture.open());
+  fixture.advance(30_000);
+  kernel.submit(identity.scope, identity.runId, { commandId: 'resume-after-retry-time', kind: 'resume', payload: {} });
+  const done = await fixture.step(kernel);
+  assert.equal(done.phase, 'completed', done.reason);
+  assert.equal(fixture.requests.length, 2);
+});
+
+test('a structured quota exhaustion carried as HTTP 429 does not trigger retries', async t => {
+  const fixture = await setup(t, () => ({ status: 429, headers: { 'retry-after': '3' },
+    body: { error: { code: 'insufficient_quota', type: 'rate_limit_error', message: 'private info' } } }));
+  const { store, kernel } = fixture.open();
+  kernel.start(identity, configure({ ...fixture.config, providerRecoveryPolicy: 'provider-recovery/v3' }));
+  const done = await fixture.step(kernel);
+  assert.equal(done.phase, 'failed');
+  assert.equal(done.reason, 'provider_terminal_error');
+  assert.equal(fixture.requests.length, 1);
+  const events = store.load(identity.scope, identity.runId).events;
+  assert.ok(!events.some(event => event.kind === 'model.retry_scheduled'));
+  assert.match(projectEngineEvent(events.at(-1)).modelError, /额度/);
+  assert.doesNotMatch(JSON.stringify(events), /private info/);
+});

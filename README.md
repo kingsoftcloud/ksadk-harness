@@ -101,6 +101,12 @@ Studio 安装三个 npm 包，在 Host 中绑定模型、工作区、工具、�
 
 升级时应一起校验包版本、事件契约和产物摘要。不能只改本仓库源码，就认为已经运行中的 Studio 安装包会自动更新。
 
+### Harness 上下文摘要
+
+Harness 在压缩旧历史时对较长的成功工具输出保留首尾预览和原始回执引用。近期操作、失败回执和持续上下文会保留。摘要预算按摘要路由的模型额度与剩余窗口计算。任务推理仍沿用原会话的模型和思考设置。
+
+独立 Harness 引擎默认用会话模型写摘要。嵌入宿主可以在 `createEngineRuntime` 中传入 `summaryModel`（与 `model` 同结构）或指定 `summaryReasoningEffort`。通过命令行启动引擎时可设置 `AGENTKIT_ENGINE_SUMMARY_MODEL_NAME` 和 `AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT`。另一个模型端点可以配置 `AGENTKIT_ENGINE_SUMMARY_MODEL_PROTOCOL`、`AGENTKIT_ENGINE_SUMMARY_MODEL_BASE_URL`、`AGENTKIT_ENGINE_SUMMARY_MODEL_CONTEXT_WINDOW`、`AGENTKIT_ENGINE_SUMMARY_MODEL_MAX_OUTPUT_TOKENS` 和 `AGENTKIT_ENGINE_SUMMARY_MODEL_IMAGES`（支持图片时设为 `1`）。为新端点配置独立凭证 `AGENTKIT_ENGINE_SUMMARY_MODEL_API_KEY`，也可用 `AGENTKIT_ENGINE_SUMMARY_MODEL_API_KEY_ENV` 指向宿主已经配置的凭证环境变量。只为该工作区允许发送历史的端点设置摘要模型。
+
 ### ksadk-python 或其他语言宿主
 
 Python 可以通过 Node 子进程调用同一个运行时。Node 包提供 `agentkit-native-rpc`，以 **JSON-RPC 2.0 over NDJSON** 在标准输入／输出通信；这不是 SSE 或 HTTP 服务。

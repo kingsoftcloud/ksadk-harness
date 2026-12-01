@@ -4,13 +4,13 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, statSyn
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareEffect } from '@kingsoftcloud/agentkit-harness-core';
+import { canonical, initialSnapshot, prepareEffect } from '@kingsoftcloud/agentkit-harness-core';
 import { SqliteRunStore } from '../src/native/sqlite-store.mjs';
 import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { createEngineService, parseEngineSessionFrame } from '../src/native/engine-service.mjs';
-import { projectEngineEvent, serveEngine } from '../src/native/engine-server.mjs';
+import { engineStartupFromArgs, projectEngineEvent, serveEngine } from '../src/native/engine-server.mjs';
 import { connectEngine } from '../src/native/engine-client.mjs';
 import { createEngineViewStore } from '../src/native/engine-view-store.mjs';
 import { ENGINE_CONTEXT } from '../src/native/engine-context.mjs';
@@ -1138,4 +1138,76 @@ test('Studio session roles add built-ins, stay private to their session and surv
   await start();
   await initialize('custom');
   await run('custom', 'after-restart', ['explore', 'general', 'reviewer']);
+});
+
+test('compaction uses its admitted provider and budget while task requests use the primary binding', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-summary-model-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace);
+  mkdirSync(stateDir, { mode: 0o700 });
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
+  const requests = [];
+  const summary = JSON.stringify({ objective: ['Continue setup'], constraints: [], completed: ['Read fixture'],
+    pending: ['Finish task'], evidence: [], failures: [], artifacts: [], nextSteps: [] });
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
+    model: { name: 'primary', baseUrl: 'https://primary.example.test/v1', contextWindow: 24000, maxOutputTokens: 2048,
+      reasoningEffort: 'high', apiKey: async () => 'primary-fixture' },
+    summaryModel: { name: 'summarizer', protocol: 'anthropic-messages', baseUrl: 'https://summary.example.test/v1',
+      contextWindow: 128000, maxOutputTokens: 16000, apiKey: async () => 'summary-fixture' },
+    summaryReasoningEffort: 'low',
+    authorize: async () => assert.fail('History must never execute old tools'),
+    fetchImpl: async (url, options) => {
+      const payload = JSON.parse(options.body), headers = new Headers(options.headers);
+      requests.push({ url: String(url), payload, authorization: headers.get('authorization'), key: headers.get('x-api-key') });
+      if (payload.model === 'summarizer')
+        return Response.json({ type: 'message', role: 'assistant', id: 'summary', model: 'summarizer',
+          content: [{ type: 'text', text: summary }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 30 } });
+      return Response.json({ id: 'primary', object: 'chat.completion', model: 'primary',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Task complete.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 4 } });
+    } });
+  t.after(async () => { await runtime.close(); store.close(); await rm(root, { recursive: true, force: true }); });
+  const { identity, configuration } = runtime.prepareRun({ runId: 'summary-run', objective: 'Complete the fixture.' });
+  const snapshot = initialSnapshot(identity, configuration, createHash('sha256').update(canonical(configuration)).digest('hex'));
+  const oldContent = `FIRST_OBSERVATION\n${'discardable historical detail '.repeat(300)}\nLAST_OBSERVATION`;
+  for (let index = 0; index < 24; index++) {
+    const callId = `read-${index}`, name = 'read_workspace_file';
+    snapshot.messages.push(
+      { role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: { path: `fixture-${index}.txt` } }] },
+      { role: 'tool', callId, name, toolOutcome: 'ok', content: oldContent },
+    );
+  }
+  store.create(configuration, snapshot);
+  await runtime.run(identity.runId);
+  const compacted = requests.find(request => request.payload.model === 'summarizer');
+  const task = requests.find(request => request.payload.model === 'primary');
+  assert.ok(compacted && task, requests.map(request => request.payload.model).join(','));
+  assert.match(compacted.url, /^https:\/\/summary\.example\.test\/v1\/messages$/);
+  assert.equal(compacted.key, 'summary-fixture');
+  assert.equal(compacted.authorization, null);
+  assert.equal(compacted.payload.max_tokens, 16000);
+  assert.equal(compacted.payload.output_config.effort, 'low');
+  const compactionInput = JSON.stringify(compacted.payload.messages);
+  assert.match(compactionInput, /historical_tool_result_preview/);
+  assert.match(compactionInput, /FIRST_OBSERVATION/);
+  assert.match(compactionInput, /LAST_OBSERVATION/);
+  assert.match(task.url, /^https:\/\/primary\.example\.test\/v1\/chat\/completions$/);
+  assert.equal(task.authorization, 'Bearer primary-fixture');
+  assert.equal(task.payload.reasoning_effort, 'high');
+  assert.ok(task.payload.max_tokens <= 2048);
+  assert.equal(store.load(scope, identity.runId).snapshot.messages.find(message => message.callId === 'read-0').content, oldContent);
+});
+
+test('explicit summary endpoint uses its own credential reference', () => {
+  const primary = { AGENTKIT_ENGINE_MODEL_NAME: 'primary', AGENTKIT_ENGINE_MODEL_BASE_URL: 'https://primary.example.test/v1',
+    AGENTKIT_ENGINE_MODEL_API_KEY_ENV: 'PRIMARY_KEY' };
+  const args = ['--workspace', '.', '--state-dir', '.state'];
+  assert.equal(engineStartupFromArgs(args, primary).summaryModel, undefined);
+  const same = engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_SUMMARY_MODEL_NAME: 'summary' });
+  assert.equal(same.summaryModel.apiKeyEnv, 'PRIMARY_KEY');
+  const different = engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_SUMMARY_MODEL_NAME: 'summary',
+    AGENTKIT_ENGINE_SUMMARY_MODEL_BASE_URL: 'https://summary.example.test/v1', AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT: 'low' });
+  assert.equal(different.summaryModel.apiKeyEnv, 'AGENTKIT_ENGINE_SUMMARY_MODEL_API_KEY');
+  assert.equal(different.summaryReasoningEffort, 'low');
 });

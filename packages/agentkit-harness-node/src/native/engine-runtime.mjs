@@ -16,8 +16,9 @@ import { SqliteRunStore } from './sqlite-store.mjs';
 import { createNativeModelPort, nativeModelRecoveryPolicy } from './model-port.mjs';
 import { admitChatUsagePolicy } from './model-chat-usage.mjs';
 import { validateMediaBlock } from './model-media.mjs';
-import { admitProviderCompatibilityPolicy } from './model-provider-compat.mjs';
+import { admitProviderCompatibilityPolicy, resolveProviderCompatibility } from './model-provider-compat.mjs';
 import { isProviderCompatibilityRule } from './model-inline-reasoning.mjs';
+import { createNativeContextPort } from './context-counter.mjs';
 import { bindNativeContext, nativeContextDefaults } from './context-profile.mjs';
 import { privateDirectory } from './local-command-state.mjs';
 import { createEngineDeliveryJournal, engineDeliveryEvidence } from './engine-delivery-evidence.mjs';
@@ -232,7 +233,7 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * resolves to 'allow' or 'deny' for every mutating or command tool call.
  * `callHostTool({ runId, callId, name, arguments, signal })` executes a host
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
-export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, authorize, callHostTool,
+export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
   fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, defaultChildRoles = false, runStore, onStream } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
@@ -242,6 +243,10 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const windows = process.platform === 'win32';
   if (windows) privateDirectory(realpathSync(stateDir));
   const description = admitEngineModel(model);
+  const summaryDescription = summaryModel ? admitEngineModel(summaryModel) : description;
+  invariant(!description.input.includes('image') || summaryDescription.input.includes('image'), 'engine_summary_model_images_unsupported');
+  invariant(summaryReasoningEffort === undefined || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(summaryReasoningEffort),
+    'engine_summary_reasoning_effort_invalid');
   const customRoles = nativeChildRoles({ subAgents });
   const supportsImages = description.input.includes('image');
   const store = runStore ?? new SqliteRunStore(join(stateDir, 'runs.sqlite'));
@@ -370,8 +375,45 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       protocol: description.protocol, model: description.modelName, baseUrl: description.baseUrl, reasoningEffort: description.reasoningEffort,
     }) };
   const modelSurface = bindNativeModelSurface({ environment: execution.executionEnvironment(executionOptions), description });
-  const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async () => ({ protocol: description.protocol, baseUrl: description.baseUrl,
-    apiKey: await model.apiKey(), model: description.modelName, parameters: description.parameters }) });
+  const summaryBinding = { protocol: summaryDescription.protocol, baseUrl: summaryDescription.baseUrl,
+    model: summaryDescription.modelName, parameters: summaryDescription.parameters };
+  const summaryRule = engineProviderCompatibilityRule(summaryDescription);
+  const inferredCompatibility = resolveProviderCompatibility(admitProviderCompatibilityPolicy(summaryRule, summaryBinding), summaryBinding);
+  // Required-reasoning routes already negotiate low for compaction. Keep an
+  // explicit host override authoritative and leave unknown provider defaults alone.
+  const supportsLowSummaryEffort = (inferredCompatibility.reasoningRequired && inferredCompatibility.supportsEffort)
+    || (summaryBinding.protocol === 'anthropic-messages' && new URL(summaryBinding.baseUrl).hostname === 'api.deepseek.com'
+      && summaryDescription.reasoningEffort !== undefined && !['none', 'minimal'].includes(summaryDescription.reasoningEffort));
+  const summaryEffort = summaryReasoningEffort ?? (summaryModel ? summaryDescription.reasoningEffort : undefined)
+    ?? (supportsLowSummaryEffort ? 'low' : summaryDescription.reasoningEffort);
+  const summaryCompatibility = admitProviderCompatibilityPolicy(summaryRule ?? inferredCompatibility.rule,
+    { ...summaryBinding, reasoningEffort: summaryEffort });
+  // Record the effective provider dialect with the route so a restarted Run
+  // can authenticate both the counter and the dispatch binding.
+  const summaryDigest = digest({ description: summaryDescription, effort: summaryEffort ?? null, compatibility: summaryCompatibility });
+  const summaryUsage = admitChatUsagePolicy(summaryDescription.protocol);
+  const summaryProfile = { profileId: 'engine-summary', profileVersion: summaryDigest, compatibilityDigest: summaryDigest,
+    providerFamily: summaryDescription.protocol, supportsImages: summaryDescription.input.includes('image'),
+    contextWindow: summaryDescription.contextWindow, maxOutputTokens: summaryDescription.maxOutputTokens,
+    requestTimeoutMs: summaryDescription.requestTimeoutMs, providerCompatibilityPolicy: summaryCompatibility,
+    ...(summaryEffort === undefined ? {} : { reasoningEffort: summaryEffort }),
+    ...(summaryUsage ? { chatUsagePolicy: summaryUsage } : {}) };
+  const summaryCounter = createNativeContextPort(summaryBinding).tokens;
+  function useSummary(request) {
+    if (request.profile.profileId !== summaryProfile.profileId) return false;
+    invariant(request.purpose === 'compaction' && request.profile.compatibilityDigest === summaryDigest,
+      'engine_summary_model_binding_changed');
+    return true;
+  }
+  const contextPort = { ...context.port, tokens: { ...context.port.tokens,
+    countRequest: request => (useSummary(request) ? summaryCounter : context.port.tokens).countRequest(request) } };
+  const contextPolicy = { ...context.policy, taskOutputBudget: 'remaining-context/v1',
+    summaryRequestBudget: 'remaining-context/v1', summaryInputPolicy: 'tool-result-preview/v1', summaryProfile,
+    summaryOutputCeiling: summaryProfile.maxOutputTokens };
+  const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => useSummary(request)
+    ? { ...summaryBinding, apiKey: await (summaryModel ?? model).apiKey() }
+    : { protocol: description.protocol, baseUrl: description.baseUrl, apiKey: await model.apiKey(),
+      model: description.modelName, parameters: description.parameters } });
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });
   const lifetime = new AbortController();
   const childDefinitions = [];
@@ -398,8 +440,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           createNativeArtifactStore({ directory: join(stateDir, 'artifacts'), scope: childScope }),
         resolveModel: async id => {
           invariant(id === null || id === 'engine', 'engine_child_model_unbound');
-          return { profile, supportsImages, model: modelPort, context: context.port,
-            contextPolicy: { ...context.policy, taskOutputBudget: 'remaining-context/v1' },
+          return { profile, supportsImages, model: modelPort, context: contextPort,
+            contextPolicy,
             modelRecoveryPolicy: nativeModelRecoveryPolicy(description) };
         },
         bindTools({ scope: childScope, sessionId: childSession, workspaceRoot: childRoot = root, executionResource }) {
@@ -438,7 +480,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     } catch (error) { if (!runStore) store.close(); throw error; }
   }
   const ports = { model: modelPort, tools, workspace,
-    context: engineContextPort(context.port, callHostContext),
+    context: engineContextPort(contextPort, callHostContext),
     verification: engineVerificationPort(store, callHostVerification, digest,
       request => workspace.capture(request).revision),
     hooks: engineHookPort(callHostHook, request => {
@@ -508,10 +550,10 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         ...(executionPolicy === undefined ? {} : { executionPolicy }),
         preset: { preset: preset.preset, revision: preset.revision } }),
       limits: { ...preset.limits, ...limits,
-        effectTimeoutMs: Math.max(120000, description.requestTimeoutMs + 10000, hooks.timeoutMs + 1000,
+        effectTimeoutMs: Math.max(120000, description.requestTimeoutMs + 10000, summaryProfile.requestTimeoutMs + 10000, hooks.timeoutMs + 1000,
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
-      contextPolicy: { ...context.policy, taskOutputBudget: 'remaining-context/v1',
+      contextPolicy: { ...contextPolicy,
         continuityProjection: 'decision-input/v1', commandOutputProjection: 'receipt-preview/v1' },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
       ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',

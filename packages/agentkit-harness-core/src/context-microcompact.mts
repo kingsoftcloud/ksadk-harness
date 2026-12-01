@@ -26,7 +26,8 @@ function failedObservation(content: string): boolean {
 
 /** Disposable request projection. Original transcript and durable receipts stay intact. */
 export function projectOldToolResults(messages: Message[], refs: string[], groups: number[][], tools: ToolDefinition[],
-  protectedIndexes: ReadonlySet<number>, keepRecent: number, digest: (value: unknown) => string):
+  protectedIndexes: ReadonlySet<number>, keepRecent: number, digest: (value: unknown) => string,
+  previewCharacters?: number):
   { messages: Message[]; clearedIndexes: number[]; clearedCallIds: string[] } {
   const projected = copy(messages), protectedSet = new Set(protectedIndexes);
   const definitions = new Map(tools.map(tool => [tool.name, tool]));
@@ -44,7 +45,18 @@ export function projectOldToolResults(messages: Message[], refs: string[], group
         || definition.contextRole === 'task_planning' || definition.observationRole === 'browser'
         || definition.delegatedReadOnly || failedObservation(message.content)) continue;
       const edited = projected[index]!;
-      edited.content = canonical({ type: 'historical_tool_result_cleared', source_message_ref: refs[index]!, payload_digest: digest(message.content) });
+      if (previewCharacters !== undefined) {
+        if (message.content.length <= previewCharacters) continue;
+        const head = Math.floor(previewCharacters / 2);
+        const tail = message.content.length - (previewCharacters - head);
+        const start = message.content.slice(0, head).replace(/[\uD800-\uDBFF]$/u, '');
+        const end = message.content.slice(tail).replace(/^[\uDC00-\uDFFF]/u, '');
+        edited.content = canonical({ type: 'historical_tool_result_preview', source_message_ref: refs[index]!,
+          payload_digest: digest(message.content), start, end,
+          omittedCodeUnits: message.content.length - start.length - end.length });
+      } else {
+        edited.content = canonical({ type: 'historical_tool_result_cleared', source_message_ref: refs[index]!, payload_digest: digest(message.content) });
+      }
       delete edited.providerReplay; delete edited.replayToolIds; delete edited.presentation;
       clearedIndexes.push(index); clearedCallIds.push(call.callId);
     }

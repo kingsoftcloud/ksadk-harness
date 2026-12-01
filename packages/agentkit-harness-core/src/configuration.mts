@@ -394,7 +394,21 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     const policy = config.contextPolicy;
     invariant(policy.summaryOutputCeiling === undefined || policy.summaryRecoveryPolicy === 'adaptive-budget/v1'
       && Number.isSafeInteger(policy.summaryOutputCeiling) && policy.summaryOutputCeiling > 0
-      && policy.summaryOutputCeiling <= profile.maxOutputTokens, 'invalid_summary_output_ceiling');
+      && policy.summaryOutputCeiling <= (policy.summaryProfile ?? profile).maxOutputTokens, 'invalid_summary_output_ceiling');
+    invariant(policy.summaryRequestBudget === undefined || policy.summaryRequestBudget === 'remaining-context/v1', 'invalid_summary_request_budget');
+    invariant(policy.summaryInputPolicy === undefined || policy.summaryInputPolicy === 'tool-result-preview/v1', 'invalid_summary_input_policy');
+    if (policy.summaryProfile !== undefined) {
+      const summary = policy.summaryProfile;
+      invariant(summary && typeof summary === 'object'
+        && Object.keys(summary).every(key => ['profileId', 'profileVersion', 'compatibilityDigest', 'providerFamily',
+          'contextWindow', 'maxOutputTokens', 'requestTimeoutMs', 'supportsImages', 'reasoningEffort',
+          'providerCompatibilityPolicy', 'chatUsagePolicy'].includes(key))
+        && [summary.profileId, summary.profileVersion, summary.compatibilityDigest, summary.providerFamily]
+        .every(value => typeof value === 'string' && value.trim()) && Number.isSafeInteger(summary.contextWindow)
+        && Number.isSafeInteger(summary.maxOutputTokens) && summary.maxOutputTokens > 0 && summary.maxOutputTokens < summary.contextWindow
+        && Number.isSafeInteger(summary.requestTimeoutMs) && summary.requestTimeoutMs > 0
+        && summary.requestTimeoutMs < limits.effectTimeoutMs, 'invalid_summary_model_profile');
+    }
     invariant(policy.summaryRecoveryPolicy === undefined || policy.summaryRecoveryPolicy === 'adaptive-budget/v1', 'invalid_summary_recovery_policy');
     invariant(policy.summaryFormatPolicy === undefined || policy.summaryFormatPolicy === 'task-continuity/v1',
       'invalid_summary_format_policy');

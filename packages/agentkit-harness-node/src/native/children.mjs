@@ -295,6 +295,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
           // Dispatcher ceilings must admit the granted tool contracts. The
           // child's separate wall/model/tool budgets still bound execution.
           effectTimeoutMs: Math.max(120000, bound.model.profile.requestTimeoutMs + 10000,
+            (bound.model.contextPolicy?.summaryProfile?.requestTimeoutMs ?? 0) + 10000,
             ...bound.tools.map(tool => tool.timeoutMs + 1)) } }),
       ports: { ...ports, ...(artifactPolicy ? { artifacts: await artifactFactory(child) } : {}),
         model: bound.model.model, ...instructionPorts(instructionSource, { context: bound.model.context,

@@ -294,8 +294,33 @@ function verifyCoverage(compaction: ContextCompaction, complete = false): void {
   }
   invariant(cursor === compaction.offset && (!complete || cursor === compaction.sourceText.length), 'context_source_coverage_incomplete');
 }
+/** A summary may use a separately admitted host route. Task and review keep the primary profile. */
+export function contextSummaryProfile(config: RunConfiguration): RunConfiguration['profile'] {
+  const summary = config.contextPolicy?.summaryProfile;
+  if (!summary) return config.profile;
+  const { reasoningEffort, thinkingMode, providerCompatibilityPolicy, chatUsagePolicy, ...base } = config.profile;
+  return { ...base, ...summary, providerReplayMode: 'none' };
+}
+
+function summarySourceProjection(messages: Message[], originals: Message[], removed: ReadonlySet<string>, refs: string[],
+  config: RunConfiguration, digest: (value: unknown) => string): Message[] {
+  const protectedIndexes = new Set(refs.flatMap((ref, index) => removed.has(ref) ? [] : [index]));
+  // Nonempty previews keep both ends of long observations. The tool result and
+  // original message reference remain available for all subsequent reads.
+  return projectOldToolResults(messages, refs, groupsOf(originals, originals.map((_, index) => index)),
+    config.tools, protectedIndexes, 1, digest, 2000).messages;
+}
+
 /** Reconstruct only admitted cleanup; prefix/ref digests still authenticate original receipts. */
 function summaryProjection(prefix: Message[], compaction: ContextCompaction, config: RunConfiguration,
+  digest: (value: unknown) => string): Message[] {
+  const projected = restoreClearedSummarySource(prefix, compaction, config, digest);
+  if (compaction.summaryInputPolicy === undefined) return projected;
+  invariant(config.contextPolicy?.summaryInputPolicy === compaction.summaryInputPolicy, 'context_summary_input_policy_changed');
+  return summarySourceProjection(projected, prefix, new Set(compaction.removedRefs), refsOf(prefix, digest), config, digest);
+}
+
+function restoreClearedSummarySource(prefix: Message[], compaction: ContextCompaction, config: RunConfiguration,
   digest: (value: unknown) => string): Message[] {
   if (compaction.prunedToolResultRefs === undefined) return prefix;
   const selected = new Set(compaction.prunedToolResultRefs), refs = refsOf(prefix, digest);
@@ -332,9 +357,14 @@ function codePointStop(text: string, stop: number): number {
 /** Exact, contiguous source slices. Quotes are data, never executable tool frames. */
 async function quoteChunk(snapshot: RunSnapshot, compaction: ContextCompaction, config: RunConfiguration,
   counters: ContextCounters, digest: (value: unknown) => string, policies: NativePolicyRegistry): Promise<void> {
-  const maxOutputTokens = ['deadline-delivery/v1', 'deadline-delivery/v2'].includes(config.wallDeliveryPolicy ?? '')
-    ? config.profile.maxOutputTokens : Math.min(compaction.summaryOutputTokens ?? config.contextPolicy!.summaryMaxTokens, config.profile.maxOutputTokens);
-  invariant(Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0 && maxOutputTokens < config.profile.contextWindow, 'context_summary_budget_invalid');
+  const summary = contextSummaryProfile(config), policy = config.contextPolicy!;
+  const fixed = ['deadline-delivery/v1', 'deadline-delivery/v2'].includes(config.wallDeliveryPolicy ?? '');
+  const fitBudget = !fixed && policy.summaryRequestBudget === 'remaining-context/v1';
+  const ceiling = Math.min(policy.summaryOutputCeiling ?? summary.maxOutputTokens, summary.maxOutputTokens);
+  const reserve = fitBudget ? Math.max(1, Math.floor(summary.contextWindow / 8)) : policy.summaryMaxTokens;
+  let maxOutputTokens = fixed ? summary.maxOutputTokens
+    : Math.min(compaction.summaryOutputTokens ?? reserve, fitBudget ? ceiling : summary.maxOutputTokens);
+  invariant(Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0 && maxOutputTokens < summary.contextWindow, 'context_summary_budget_invalid');
   const prefix = snapshot.messages.slice(0, compaction.prefixCount);
   const imagePositions: { position: number; media: NonNullable<Message['media']> }[] = [];
   if (prefix.some(message => message.media?.length)) {
@@ -375,10 +405,17 @@ async function quoteChunk(snapshot: RunSnapshot, compaction: ContextCompaction, 
     const midpoint = Math.floor((low + high) / 2), stop = codePointStop(compaction.sourceText, midpoint);
     if (stop <= compaction.offset) { low = midpoint + 1; continue; }
     const messages = build(stop), tokens = checkedCount(await counters.countRequest(copy(messages), [], 'compaction', maxOutputTokens));
-    if (tokens + maxOutputTokens <= config.profile.contextWindow) { best = { stop, messages, tokens }; low = midpoint + 1; }
+    if (tokens + maxOutputTokens <= summary.contextWindow) { best = { stop, messages, tokens }; low = midpoint + 1; }
     else high = midpoint - 1;
   }
   invariant(best && best.stop > compaction.offset, 'context_summary_quote_over_budget');
+  if (fitBudget && compaction.summaryOutputTokens === undefined) {
+    const fitted = Math.min(ceiling, summary.contextWindow - best.tokens - Math.ceil(summary.contextWindow * .01));
+    if (fitted > maxOutputTokens) {
+      const counted = checkedCount(await counters.countRequest(copy(best.messages), [], 'compaction', fitted));
+      if (counted + fitted <= summary.contextWindow) { maxOutputTokens = fitted; best.tokens = counted; }
+    }
+  }
   compaction.chunk = { start: compaction.offset, stop: best.stop, sourceDigest: compaction.sourceDigest,
     projectionDigest: digest(best.messages), messages: best.messages, countedInputTokens: best.tokens, maxOutputTokens };
 }
@@ -653,9 +690,14 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const removed = indexes.filter(index => !retained.includes(index));
   if (!removed.length) return fits && !forceCompaction ? result('ready', 'context_no_reducible_history', messages, admission)
     : result('blocked', 'context_no_reducible_history');
-  const sourceText = canonical(removed.map(index => historicalEntry(snapshot.messages[index]!, index, digest, planningMessages[index]!)));
+  const removedRefs = removed.map(index => refs[index]!);
+  const summaryMessages = policy.summaryInputPolicy
+    ? summarySourceProjection(planningMessages, snapshot.messages, new Set(removedRefs), refs, config, digest)
+    : planningMessages;
+  const sourceText = canonical(removed.map(index => historicalEntry(snapshot.messages[index]!, index, digest, summaryMessages[index]!)));
   state.compaction = { sourceRevision: snapshot.revision, prefixCount: snapshot.messages.length, prefixDigest: digest(snapshot.messages),
-    goalRevision: snapshot.goalRevision, contractDigest: digest(config.contract), retainedRefs: retained.map(index => refs[index]!), removedRefs: removed.map(index => refs[index]!),
+    goalRevision: snapshot.goalRevision, contractDigest: digest(config.contract), retainedRefs: retained.map(index => refs[index]!), removedRefs,
+    ...(policy.summaryInputPolicy ? { summaryInputPolicy: policy.summaryInputPolicy } : {}),
     sourceText, sourceDigest: digest(sourceText), offset: 0, summary: state.history?.summary ?? '', coverage: [], chunk: null,
     proposal: null, errors: 0, providerErrors: 0, quoteLimit: null,
     hooksComplete: !config.hooks.some(hook => hook.events.includes('PreCompact')),
@@ -708,8 +750,9 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
   }
   if (adaptive && result.kind === 'output_limit') {
     const previous = compaction.chunk.maxOutputTokens;
-    const ceiling = Math.min(config.contextPolicy!.summaryOutputCeiling ?? config.profile.maxOutputTokens,
-      config.profile.maxOutputTokens, Math.floor(config.profile.contextWindow / 2));
+    const profile = contextSummaryProfile(config);
+    const ceiling = Math.min(config.contextPolicy!.summaryOutputCeiling ?? profile.maxOutputTokens,
+      profile.maxOutputTokens, Math.floor(profile.contextWindow / 2));
     if (previous < ceiling) compaction.summaryOutputTokens = Math.min(ceiling, previous * 2);
     else compaction.quoteLimit = Math.max(1, Math.floor((compaction.chunk.stop - compaction.chunk.start) / 2));
     compaction.chunk = null;

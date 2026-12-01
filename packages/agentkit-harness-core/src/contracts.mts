@@ -192,6 +192,12 @@ export interface ContextPlanningPolicy {
   /** Adapt summary quotes after output exhaustion; preserve history on failure. */
   summaryRecoveryPolicy?: 'adaptive-budget/v1';
   summaryOutputCeiling?: number;
+  summaryRequestBudget?: 'remaining-context/v1';
+  summaryInputPolicy?: 'tool-result-preview/v1';
+  /** Frozen description of the summary route, with credentials held by the host. */
+  summaryProfile?: Pick<ModelProfile, 'profileId' | 'profileVersion' | 'compatibilityDigest' | 'providerFamily'
+    | 'contextWindow' | 'maxOutputTokens' | 'requestTimeoutMs' | 'supportsImages'
+    | 'reasoningEffort' | 'providerCompatibilityPolicy' | 'chatUsagePolicy'>;
   tokenizerId: string; tokenizerDigest: string; enabled: boolean;
   /** Estimates bound complete requests; exact counters keep the strict summary ceiling. */
   summaryBudgetMode?: 'strict' | 'context_bounded_estimate';
@@ -249,6 +255,7 @@ export interface ContextCompaction {
   workspaceRevision?: string | null;
   /** References into the immutable prefix; cleared groups must belong to removedRefs. */
   prunedToolResultRefs?: string[];
+  summaryInputPolicy?: ContextPlanningPolicy['summaryInputPolicy'];
 }
 export interface ContextPlanningState {
   history: ContextHistory | null; compaction: ContextCompaction | null;

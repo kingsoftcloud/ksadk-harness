@@ -31,7 +31,7 @@ import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
 import { assertHookFeedbackRetained, deniedByHook, reduceHook, stagePostHooks } from './hook-runtime.mjs';
 import { hookBytes, hookResult } from './hook-contract.mjs';
-import { fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
+import { contextSummaryProfile, fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
 import type { ContextCounters } from './context-planning.mjs';
 import { collectContextContributions, contextSourceUnavailable, expiredHostContribution } from './context-contributions.mjs';
 import { validateInstructionScopes } from './instruction-scopes.mjs';
@@ -692,9 +692,10 @@ export class NativeKernel {
         if (configuration.tools.find(tool => tool.name === call.name)?.executionTimeoutPolicy === 'dispatch/v2')
           dispatchProofs.set(call.callId, { dispatched: false });
     }
-    const idleModel = intent.kind === 'model' && configuration.profile.streaming !== false
-      && configuration.profile.streamTimeoutPolicy === 'idle/v1';
-    const portTimeout = intent.kind === 'model' && !idleModel ? configuration.profile.requestTimeoutMs : configuration.limits.effectTimeoutMs;
+    const modelProfile = intent.payload.purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
+    const idleModel = intent.kind === 'model' && modelProfile.streaming !== false
+      && modelProfile.streamTimeoutPolicy === 'idle/v1';
+    const portTimeout = intent.kind === 'model' && !idleModel ? modelProfile.requestTimeoutMs : configuration.limits.effectTimeoutMs;
     const wallRemaining = configuration.limits.maxWallMs === null ? Infinity : Math.max(0, configuration.limits.maxWallMs - this.elapsed(snapshot));
     const timeoutMs = Math.min(portTimeout, wallRemaining), wallDeadline = started + wallRemaining;
     let deadline = started + timeoutMs;
@@ -1181,7 +1182,7 @@ export class NativeKernel {
         if (compaction) {
           const chunk = snapshot.contextState?.compaction?.chunk;
           invariant(chunk && chunk.projectionDigest === this.digest(chunk.messages), 'context_summary_quote_changed');
-          return this.ports.model.generate({ ...context, profile: { ...copy(configuration.profile), maxOutputTokens: chunk.maxOutputTokens },
+          return this.ports.model.generate({ ...context, profile: { ...copy(contextSummaryProfile(configuration)), maxOutputTokens: chunk.maxOutputTokens },
             purpose: 'compaction', messages: copy(chunk.messages), tools: [], finalizationOnly: false, maxInlineImageBytes: configuration.limits.maxInlineImageBytes }, emit);
         }
         assertGuidanceRetained(snapshot, modelContextMessages(snapshot, this.digest));
@@ -1318,7 +1319,8 @@ export class NativeKernel {
                   ? this.policies.forRun(configuration).providerContext.projectAnthropicReplay(this.policies.forRun(configuration).providerContext.operatorInputView(this.policies.forRun(configuration).providerContext.anthropicTaskFeedback(snapshot, configuration, messages), configuration.profile, this.digest), tools,
                     configuration.profile, snapshot.abandonedReplayDigests ?? [], this.digest).messages
                   : deliveryTaskMessages(snapshot, configuration, browserTaskMessages(snapshot, configuration, messages)) : messages;
-              const count = await counter.countRequest({ ...context, profile: { ...copy(configuration.profile), maxOutputTokens },
+              const profile = purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
+              const count = await counter.countRequest({ ...context, profile: { ...copy(profile), maxOutputTokens },
                 messages: purpose === 'task' ? initialPlanMessages(snapshot, configuration, projected) : projected, tools, purpose, maxOutputTokens,
                 maxInlineImageBytes: configuration.limits.maxInlineImageBytes });
               context.signal.throwIfAborted(); assertBinding(); return count;

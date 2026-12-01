@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Give context summaries their own admitted model route and context-fitted output allowance.
+- Preview long successful historical tool results in summary input and keep full receipts available for recovery.
+
 - Compact committed TodoWrite receipts across engine protocols and preserve bounded command exit evidence when output is archived.
 - Keep the full objective in v2 continuity records and identify missing web roots in delivery validation feedback.
 - Add local-development/v3 without per-command rlimits and use it for the engine. The 1 GiB

@@ -552,3 +552,19 @@ for (const sqlite of [false, true]) for (const ceiling of [undefined, 80]) test(
   assert.notEqual(resumed.reason, 'context_summary_unavailable');
   assert.equal(resumed.usage.toolCalls, 1);
 });
+
+test('managed task budgets use the recorded input count and the declared model capacity', async t => {
+  for (const [input, output] of [[10_000, 65_536], [120_000, 6_720]]) {
+    const run = setup(t, { contextPolicy: { enabled: false, taskOutputBudget: 'remaining-context/v1' },
+      profile: { ...fixture().config.profile, contextWindow: 128_000, maxOutputTokens: 65_536 } });
+    run.ports.context.tokens.countRequest = async () => input;
+    let requests = 0;
+    run.ports.model.generate = async request => {
+      requests++;
+      assert.equal(request.profile.maxOutputTokens, output);
+      return final();
+    };
+    assert.equal((await run.worker().runUntilIdle(scope, 'run')).phase, 'completed');
+    assert.equal(requests, 1);
+  }
+});

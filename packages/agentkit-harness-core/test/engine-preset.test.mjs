@@ -20,7 +20,7 @@ test('the official preset is the default and the reasoning experiment is explici
 test('preset policies form a configuration the kernel admits', () => {
   const preset = resolveEnginePreset();
   const { config } = fixture({ ...preset.policies, limits: preset.limits, tools: [tool(), ...enginePresetToolDefinitions(preset)] });
-  assert.equal(config.outputRecoveryPolicy, 'response-boundary/v5');
+  assert.equal(config.outputRecoveryPolicy, 'response-boundary/v6');
   assert.equal(config.outputRestartPolicy, 'per-response/v2');
   assert.equal(config.toolErrorRecoveryPolicy, 'diagnose-before-repeat/v2');
   assert.equal(config.toolErrorRecoveryModelCalls, 10);
@@ -52,7 +52,9 @@ test('request output budget follows the model, the window and an explicit choice
   assert.equal(presetRequestOutputTokens({ contextWindow: 1048576, modelMaxOutputTokens: 16384 }), 16384);
   assert.equal(presetRequestOutputTokens({ contextWindow: 32000 }), 16000);
   assert.equal(presetRequestOutputTokens({ contextWindow: 1048576, configured: 8192 }), 8192);
-  assert.equal(presetRequestOutputTokens({ contextWindow: 128000, configured: 200000, modelMaxOutputTokens: 65536 }), 64000);
+  assert.equal(presetRequestOutputTokens({ contextWindow: 128000, configured: 200000, modelMaxOutputTokens: 65536 }), 65536);
+  assert.equal(presetRequestOutputTokens({ contextWindow: 128000, modelMaxOutputTokens: 65536 }), 65536);
+  assert.equal(presetRequestOutputTokens({ contextWindow: 128000, configured: 10000, modelMaxOutputTokens: 65536 }), 10000);
   assert.equal(presetRequestOutputTokens({ contextWindow: 1024 }), 512);
   assert.throws(() => presetRequestOutputTokens({ contextWindow: 0 }), { code: 'invalid_preset_output_budget' });
   assert.throws(() => presetRequestOutputTokens({ contextWindow: 128000, configured: -1 }), { code: 'invalid_preset_output_budget' });

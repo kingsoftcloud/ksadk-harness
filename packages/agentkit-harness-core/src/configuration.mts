@@ -163,9 +163,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     && typeof config.hostRecoveryBinding === 'object' && !Array.isArray(config.hostRecoveryBinding), 'invalid_host_recovery_binding');
   invariant(config.guidancePolicy == null || config.guidancePolicy === 'boundary-guide/v1', 'invalid_guidance_policy');
   invariant(config.inputPolicy === undefined || config.inputPolicy === 'before-first-model/v1', 'invalid_input_policy');
-  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
+  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
   invariant(config.outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(config.outputRestartPolicy)
-    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
+    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
   invariant(config.approvalOutcomePolicy === undefined || config.approvalOutcomePolicy === 'owner-outcome/v1', 'invalid_approval_outcome_policy');
   invariant(config.providerRecoveryPolicy == null || config.providerRecoveryPolicy === 'provider-recovery/v2', 'invalid_provider_recovery_policy');
   invariant(config.toolExecutionPolicy === undefined || config.toolExecutionPolicy === 'owner-execution/v1', 'invalid_tool_execution_policy');
@@ -404,6 +404,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && Number.isSafeInteger(policy.summaryMaxTokens) && policy.summaryMaxTokens > 0
       && ['strict', 'context_bounded_estimate'].includes(policy.summaryBudgetMode ?? 'strict')
       && (policy.budgetTiming === undefined || policy.budgetTiming === 'before-model/v1')
+      && (policy.taskOutputBudget === undefined || policy.taskOutputBudget === 'remaining-context/v1')
       && (policy.continuityPlacement === undefined || ['after-history/v1', 'split-after-history/v1'].includes(policy.continuityPlacement)
         && profile.operatorGuidancePolicy === undefined)
       && (policy.continuityProjection === undefined || policy.continuityProjection === 'decision-input/v1'

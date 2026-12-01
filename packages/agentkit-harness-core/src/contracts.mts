@@ -197,6 +197,8 @@ export interface ContextPlanningPolicy {
   summaryBudgetMode?: 'strict' | 'context_bounded_estimate';
   /** Enforce the soft budget before task inference, retaining the fresh tool batch in full. */
   budgetTiming?: 'before-model/v1';
+  /** Quote the task output budget from the counted request and remaining window. */
+  taskOutputBudget?: 'remaining-context/v1';
   /** Count and dispatch current Host state after complete history groups.
    * Absence preserves the admitted legacy prefix layout. split-after-history/v1
    * sends the fixed run facts once before history (a cacheable prefix) and only
@@ -328,7 +330,7 @@ export interface RunConfiguration {
   stopHookContinuationLimit: number; delegationDepth: number;
   modelRecoveryPolicy: 'manual' | 'pure-inference/v1';
   guidancePolicy?: 'boundary-guide/v1' | null;
-  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | null;
+  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | null;
   /** Restart allowance belongs to one interrupted response chain. v2 pauses
    * exhausted chains for explicit resume instead of terminating the Run.
    * Legacy Runs retain their frozen accounting and exhaustion behavior. */

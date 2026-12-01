@@ -16,14 +16,13 @@ export const OFFICIAL_ENGINE_PRESET = 'official';
 const EXPERIMENTAL_REASONING_STALL_PRESET = 'experimental-reasoning-stall';
 
 /** Bump when the meaning of `official` changes for new Runs. */
-const OFFICIAL_REVISION = 3;
+const OFFICIAL_REVISION = 4;
 const EXPERIMENTAL_REASONING_STALL_REVISION = 1;
 
 /** Largest single response the engine asks for by default. Long greenfield
  * edits need roughly 30k tokens in one response; smaller requests exhaust
  * themselves on reasoning before any tool call is emitted. */
 const DEFAULT_REQUEST_OUTPUT_TOKENS = 32000;
-const MINIMUM_REQUEST_OUTPUT_TOKENS = 1024;
 
 export interface EnginePresetRequest {
   preset?: string;
@@ -62,7 +61,7 @@ export function resolveEnginePreset(request: EnginePresetRequest = {}): EnginePr
     revision: experimental ? EXPERIMENTAL_REASONING_STALL_REVISION : OFFICIAL_REVISION,
     policies: {
       providerRecoveryPolicy: 'provider-recovery/v2',
-      outputRecoveryPolicy: experimental ? 'response-boundary/v4' : 'response-boundary/v5',
+      outputRecoveryPolicy: experimental ? 'response-boundary/v4' : 'response-boundary/v6',
       // v2: an admitted tool step ends the truncation streak and exhaustion pauses.
       outputRestartPolicy: 'per-response/v2',
       toolExecutionPolicy: 'owner-execution/v1',
@@ -87,17 +86,16 @@ export interface PresetOutputBudgetRequest {
   contextWindow: number;
 }
 
-/** Per-request output budget for a new Run under the official preset.
- * Never exceeds the model limit and leaves at least half the window for input. */
+/** Ceiling for new Run requests. The context planner reserves room for the actual input. */
 export function presetRequestOutputTokens(request: PresetOutputBudgetRequest): number {
   const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
   invariant(request !== null && typeof request === 'object' && positive(request.contextWindow)
     && (request.configured == null || positive(request.configured))
     && (request.modelMaxOutputTokens == null || positive(request.modelMaxOutputTokens)), 'invalid_preset_output_budget');
-  const ceiling = Math.min(request.modelMaxOutputTokens ?? Number.MAX_SAFE_INTEGER, Math.floor(request.contextWindow / 2));
+  const fallback = Math.min(DEFAULT_REQUEST_OUTPUT_TOKENS, Math.floor(request.contextWindow / 2));
+  const ceiling = Math.min(request.modelMaxOutputTokens ?? Number.MAX_SAFE_INTEGER, request.contextWindow - 1);
   invariant(ceiling >= 1, 'invalid_preset_output_budget');
-  if (request.configured != null) return Math.min(request.configured, ceiling);
-  return Math.max(Math.min(DEFAULT_REQUEST_OUTPUT_TOKENS, ceiling), Math.min(MINIMUM_REQUEST_OUTPUT_TOKENS, ceiling));
+  return Math.min(request.configured ?? request.modelMaxOutputTokens ?? fallback, ceiling);
 }
 
 /** Engine control tools the preset policies require. A host appends these to

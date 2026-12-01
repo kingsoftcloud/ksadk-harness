@@ -31,7 +31,7 @@ import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
 import { assertHookFeedbackRetained, deniedByHook, reduceHook, stagePostHooks } from './hook-runtime.mjs';
 import { hookBytes, hookResult } from './hook-contract.mjs';
-import { planNativeContext, reduceContextModel } from './context-planning.mjs';
+import { fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
 import type { ContextCounters } from './context-planning.mjs';
 import { collectContextContributions, contextSourceUnavailable, expiredHostContribution } from './context-contributions.mjs';
 import { validateInstructionScopes } from './instruction-scopes.mjs';
@@ -1127,10 +1127,10 @@ export class NativeKernel {
     const review = intent.payload.purpose === 'delivery_review';
     const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
     const profile = copy(configuration.profile);
-    // Admission reserved the full allowance. Lowering the dispatched request
-    // preserves that admission and the frozen Run profile.
+    profile.maxOutputTokens = snapshot.preparedContext?.admission?.maxOutputTokens ?? profile.maxOutputTokens;
+    // A short retry can narrow the admitted request without changing the Run.
     if (!review && snapshot.reasoningStallRetry
-      && ['response-boundary/v4', 'response-boundary/v5'].includes(configuration.outputRecoveryPolicy ?? ''))
+      && ['response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6'].includes(configuration.outputRecoveryPolicy ?? ''))
       profile.maxOutputTokens = reasoningStallRetryTokens(profile.maxOutputTokens);
     const messages = review ? snapshot.preparedContext ? modelContextMessages(snapshot, this.digest) : this.policies.forRun(configuration).review.deliveryReviewMessages(snapshot)
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
@@ -1190,7 +1190,8 @@ export class NativeKernel {
           const admission = snapshot.preparedContext?.admission;
           invariant(admission && admission.toolsDigest === this.digest(modelToolCatalog(beforeCall, configuration, this.policies))
             && admission.tokenizerDigest === configuration.contextPolicy.tokenizerDigest
-            && admission.maxOutputTokens === configuration.profile.maxOutputTokens
+            && admission.maxOutputTokens > 0
+            && admission.maxOutputTokens === fitContextOutputTokens(configuration, admission.countedInputTokens)
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);

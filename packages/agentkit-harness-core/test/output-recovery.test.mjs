@@ -24,7 +24,7 @@ test('v3 treats visible truncated text as unfinished work while preserving an ex
   assert.equal(outputRecoveryMode(snapshot, config, true, limitedText('Delivery prefix')), 'suffix');
 });
 
-for (const outputRecoveryPolicy of ['response-boundary/v3', 'response-boundary/v5'])
+for (const outputRecoveryPolicy of ['response-boundary/v3', 'response-boundary/v5', 'response-boundary/v6'])
 for (const sqlite of [false, true]) test(`${outputRecoveryPolicy} ${sqlite ? 'sqlite' : 'memory'}: a delivery-only admission retains exact text joining`, async t => {
   let calls = 0;
   const run = setup(t, { sqlite, options: { outputRecoveryPolicy, tools: [] }, model: async request => {
@@ -111,7 +111,11 @@ for (const sqlite of [false, true]) test(`response recovery v2 ${sqlite ? 'sqlit
   assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
 });
 
-test('v4 pauses after one short reasoning-only retry and resumes the same SQLite Run', async t => {
+for (const { policy, cap, framing } of [
+  { policy: 'response-boundary/v4', cap: 32000, framing: 0 },
+  { policy: 'response-boundary/v6', cap: 8192, framing: 3 },
+]) test(`${policy} pauses after one short reasoning-only retry and resumes the same SQLite Run`, async t => {
+  const shortCap = Math.min(8192, cap / 2);
   const budgets = [];
   let writes = 0, finish = false;
   const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: 'openai-chat',
@@ -128,22 +132,22 @@ test('v4 pauses after one short reasoning-only retry and resumes the same SQLite
       { choices: [{ index: 0, delta, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : finish ? 'stop' : 'length' }],
         usage: { prompt_tokens: 10, completion_tokens: tool || finish ? 10 : budget,
-          completion_tokens_details: { reasoning_tokens: tool || finish ? 0 : budget } } },
+          completion_tokens_details: { reasoning_tokens: tool || finish ? 0 : budget - framing } } },
     ];
     return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n',
       { headers: { 'content-type': 'text/event-stream' } });
   } });
   const run = setup(t, { sqlite: true, options: {
-    outputRecoveryPolicy: 'response-boundary/v4', outputRestartPolicy: 'per-response/v2',
+    outputRecoveryPolicy: policy, outputRestartPolicy: 'per-response/v2',
     tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
-    profile: { ...fixture().config.profile, maxOutputTokens: 32000, maxContinuations: 3 },
+    profile: { ...fixture().config.profile, maxOutputTokens: cap, maxContinuations: 3 },
     limits: { maxOutputRestarts: 1 },
   }, model: request => port.generate(request, () => {}),
   tools: async () => { writes++; return { status: 'ok', content: 'written' }; } });
   const paused = await run.kernel().runUntilIdle(scope, 'run');
   assert.equal(paused.phase, 'paused'); assert.equal(paused.reason, 'output_budget_exhausted');
-  assert.deepEqual(budgets, [32000, 32000, 8192]); assert.equal(writes, 1);
-  assert.equal(paused.usage.reasoningTokens, 40192);
+  assert.deepEqual(budgets, [cap, cap, shortCap]); assert.equal(writes, 1);
+  assert.equal(paused.usage.reasoningTokens, cap + shortCap - 2 * framing);
   assert.equal(paused.continuations, 1); assert.equal(paused.outputRestarts, 0);
   const receipts = structuredClone(run.store.load(scope, 'run').receipts);
   run.reopen();
@@ -154,7 +158,7 @@ test('v4 pauses after one short reasoning-only retry and resumes the same SQLite
   const final = await run.kernel().runUntilIdle(scope, 'run');
   assert.equal(final.phase, 'completed'); assert.equal(writes, 1);
   assert.equal(final.finalText, 'Work resumed without repeating the write.');
-  assert.deepEqual(budgets, [32000, 32000, 8192, 32000]);
+  assert.deepEqual(budgets, [cap, cap, shortCap, cap]);
   assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
 });
 

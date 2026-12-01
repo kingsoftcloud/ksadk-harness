@@ -286,7 +286,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
           canPromote: live && delivery === 'foreground' && effective(parent).childPromotionPolicy === 'owned-child-promotion/v1',
           canCancel: live, canSendInput: live,
           ...(child.phase === 'paused' || record.configuration.outputRestartPolicy === 'per-response/v2'
-            || record.configuration.providerRecoveryPolicy === 'provider-recovery/v2'
+            || ['provider-recovery/v2', 'provider-recovery/v3'].includes(record.configuration.providerRecoveryPolicy ?? '')
             ? { canResume: live && childResumeAllowed(record.snapshot) } : {}) });
       }
       return rows;

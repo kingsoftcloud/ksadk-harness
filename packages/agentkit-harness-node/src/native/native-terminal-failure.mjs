@@ -36,6 +36,8 @@ function modelFailureMessage(value, retriesExhausted = false) {
   try { validateModelFailure(value); } catch { return null; }
   if (value.code === 'http_authentication') return '模型服务拒绝身份认证，请检查模型凭据。';
   if (value.code === 'http_permission') return '模型请求被服务端权限或策略拒绝。';
+  if (value.code === 'http_quota_exhausted')
+    return '模型服务的可用额度已用完，请检查供应商账户的额度或计费状态。';
   if (value.code === 'http_client') return `模型网关拒绝了请求（HTTP ${value.httpStatus}）${retriesExhausted ? '。' : '，未自动重试。'}`;
   if (value.code === 'http_rate_limit') return '模型服务返回限流错误（HTTP 429）。';
   if (value.code === 'host_binding') return '模型连接配置未能加载，请检查运行配置。';
@@ -52,7 +54,10 @@ function modelFailureMessage(value, retriesExhausted = false) {
   return null;
 }
 export function nativeModelStopMessage(reason, modelFailure) {
-  if (reason === 'provider_unavailable') return '模型服务暂不可用，自动重试次数已用完。任务已暂停，可稍后继续。';
+  if (reason === 'provider_unavailable') {
+    const detail = modelFailureMessage(modelFailure, true);
+    return detail ? detail + '任务已暂停，可稍后继续。' : '模型服务暂不可用。任务已暂停，可稍后继续。';
+  }
   if (reason === 'delivery_no_progress' || reason === 'delivery_repair_budget_exhausted') return messages[reason];
   if (!modelReasons.has(reason)) return null;
   if (reason.endsWith('_retry_exhausted')) {

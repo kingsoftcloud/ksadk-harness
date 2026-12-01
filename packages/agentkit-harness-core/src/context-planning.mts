@@ -718,7 +718,10 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
   const state = copy(snapshot.contextState), compaction = state?.compaction;
   invariant(compaction?.chunk, 'context_summary_quote_missing');
   const base: Partial<RunSnapshot> = { pendingIntent: null, contextState: state, preparedContext: null, usage,
-    phase: 'compacting', ...(result.usageReported === false ? { diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } } : {}) };
+    phase: 'compacting', ...(result.usageReported === false || config.providerRecoveryPolicy === 'provider-recovery/v3' && result.failureDiagnostic
+      ? { diagnostics: { ...snapshot.diagnostics, ...(result.usageReported === false ? { providerUsageIncomplete: true } : {}),
+        ...(config.providerRecoveryPolicy === 'provider-recovery/v3' && result.failureDiagnostic
+          ? { lastModelFailure: result.failureDiagnostic as unknown as ObjectValue } : {}) } } : {}) };
   const adaptive = config.contextPolicy?.summaryRecoveryPolicy === 'adaptive-budget/v1';
   if (!adaptive && result.kind === 'output_limit' && result.text.trim() && result.textCommitVersion !== 'provider-finished-text/v1') {
     return { ...base, phase: 'finalizing', outcome: 'blocked', reason: 'context_summary_provider_commit_missing' };
@@ -729,7 +732,7 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
   if (['policy_abort', 'user_abort', 'provider_terminal_error'].includes(result.kind)) return { ...base, phase: 'finalizing',
     outcome: result.kind === 'policy_abort' ? 'blocked' : 'unverified', reason: `context_summary_${result.kind}` };
   const provider = result.kind === 'provider_retryable_error';
-  if (!provider && config.providerRecoveryPolicy === 'provider-recovery/v2') compaction.providerErrors = 0;
+  if (!provider && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) compaction.providerErrors = 0;
   // Old persisted compactions had one combined counter. Seed their first
   // provider retry conservatively; new compactions keep the two limits separate.
   const attempts = provider ? (compaction.providerErrors ?? compaction.errors) + 1 : compaction.errors + 1;
@@ -740,11 +743,13 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
   const providerRetryNotBefore = providerRetryDeadline(result, now);
   const providerWait = providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore };
   if (attempts > limit) {
-    if (adaptive || provider && config.providerRecoveryPolicy === 'provider-recovery/v2') {
+    if (adaptive || provider && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) {
       compaction.errors = 0; compaction.providerErrors = 0;
       return { ...base, phase: 'paused', resumePhase: 'compacting', outcome: null,
         reason: provider ? 'provider_unavailable' : 'context_summary_unavailable',
-        retryNotBefore: providerRetryNotBefore ?? 0, ...providerWait };
+        retryNotBefore: provider && config.providerRecoveryPolicy === 'provider-recovery/v3' ? retryDeadline(now, delay) : providerRetryNotBefore ?? 0,
+        ...providerWait,
+        ...(provider && config.providerRecoveryPolicy === 'provider-recovery/v3' ? { providerRetryNotBefore: retryDeadline(now, delay) } : {}) };
     }
     return { ...base, phase: 'finalizing', outcome: 'unverified', reason: 'context_summary_retry_exhausted' };
   }

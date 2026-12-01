@@ -123,7 +123,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       return prepareEffect(snapshot, 'workspace', 'finalizing', { cursor: snapshot.candidate.candidateId, purpose: 'terminal' });
     }
     if (snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification && snapshot.outcome === null && snapshot.reason === null) {
-      return transition(snapshot, finishCheckpoint(snapshot), [{ kind: 'verification.checkpoint_observed',
+      return transition(snapshot, finishCheckpoint(snapshot, config), [{ kind: 'verification.checkpoint_observed',
         payload: { candidateId: snapshot.candidate.candidateId, toolCalls: snapshot.verificationToolCalls } }]);
     }
     const outcome = snapshot.outcome ?? 'unverified';
@@ -376,7 +376,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const usage = addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 });
   const base: Partial<RunSnapshot> = { pendingIntent: null, preparedContext: null, usage,
     // provider-recovery/v2: any provider response ends the consecutive-failure streak.
-    ...(config.providerRecoveryPolicy === 'provider-recovery/v2' && result.kind !== 'provider_retryable_error'
+    ...(['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '') && result.kind !== 'provider_retryable_error'
       && snapshot.providerErrors ? { providerErrors: 0 } : {}),
     ...(snapshot.pendingGuidanceIds?.length && effectiveGuidanceResponse(result) ? { pendingGuidanceIds: [] } : {}),
     ...(result.usageReported === false || result.failureDiagnostic || snapshot.diagnostics.lastModelFailure
@@ -401,7 +401,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   // errors, malformed calls and context-overflow retries keep this input debt.
   if (snapshot.hookState && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind)
     && (result.toolCalls.length > 0 || result.text.trim())) base.hookState = { ...currentHookState(snapshot), feedback: [] };
-  const observedThinkingRecovery = config.outputRecoveryPolicy === 'response-boundary/v7';
+  const fullBudgetRecovery = config.outputRecoveryPolicy === 'response-boundary/v8';
+  const observedThinkingRecovery = fullBudgetRecovery || config.outputRecoveryPolicy === 'response-boundary/v7';
   const adaptiveRecovery = observedThinkingRecovery || config.outputRecoveryPolicy === 'response-boundary/v6';
   const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
   const emptyCutoff = result.kind === 'output_limit' && result.outputBoundary === 'no-visible-output/v1'
@@ -409,8 +410,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
     || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff);
-  // Keep the narrowed retry through transport errors and context preparation.
-  // A sealed cutoff with text or an unfinished tool call uses the ordinary budget again.
+  // Keep the stall marker through transport errors and context preparation.
+  // Visible output or an admitted tool batch ends the stall streak.
   if (snapshot.reasoningStallRetry && (result.kind === 'tool_calls' || result.kind === 'final_candidate'
     || result.kind === 'output_limit' && !stalled)) base.reasoningStallRetry = false;
   const message: Message = { role: 'assistant', content: result.text,
@@ -534,15 +535,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (stalled) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
-        if (snapshot.reasoningStallRetry || snapshot.continuations >= continuationLimit
-          || reasoningStallRetryTokens(attemptedBudget) >= attemptedBudget)
+        if (fullBudgetRecovery ? snapshot.continuations >= Math.min(continuationLimit, 2)
+          : snapshot.reasoningStallRetry || snapshot.continuations >= continuationLimit
+            || reasoningStallRetryTokens(attemptedBudget) >= attemptedBudget)
           return { ...base, ...exhausted(), messages: snapshot.messages };
         const suffix = responseContinuationPending(snapshot, config);
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1,
-          messages: [...snapshot.messages, { role: 'user',
-            kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
-            content: suffix ? 'Continue with only the missing text suffix now.'
-              : 'The previous response stopped during reasoning before taking action. Take the next useful tool action now, or answer directly if the task is complete.' }] };
+          messages: fullBudgetRecovery && snapshot.reasoningStallRetry ? snapshot.messages
+            : [...snapshot.messages, { role: 'user',
+              kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
+              content: suffix ? 'Continue with only the missing text suffix now.'
+                : fullBudgetRecovery
+                  ? 'The previous response stopped during reasoning before taking action. Continue from the last committed state. Take the next useful tool action now, or answer directly if the task is complete.'
+                  : 'The previous response stopped during reasoning before taking action. Take the next useful tool action now, or answer directly if the task is complete.' }] };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first
@@ -580,9 +585,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const providerRetryNotBefore = providerRetryDeadline(result, now);
       const providerWait = providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore };
       // An unavailable provider is not a task failure: pause with a fresh budget so the Host can resume later.
-      if (provider && exhausted && config.providerRecoveryPolicy === 'provider-recovery/v2') return { ...base, phase: 'paused',
+      if (provider && exhausted && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) return { ...base, phase: 'paused',
         resumePhase: 'preparing_context', outcome: null, reason: 'provider_unavailable', providerErrors: 0,
-        retryNotBefore: providerRetryNotBefore ?? 0, ...providerWait };
+        retryNotBefore: config.providerRecoveryPolicy === 'provider-recovery/v3' ? retryDeadline(now, delay) : providerRetryNotBefore ?? 0,
+        ...providerWait,
+        ...(config.providerRecoveryPolicy === 'provider-recovery/v3' ? { providerRetryNotBefore: retryDeadline(now, delay) } : {}) };
       const messages: Message[] = provider ? snapshot.messages : [...snapshot.messages, { role: 'user', kind: responseContinuationPending(snapshot, config)
           ? 'response_continuation_feedback' : 'model_feedback',
           content: oversizedTool

@@ -56,12 +56,14 @@ for (const backend of ['memory', 'sqlite']) {
     t.after(() => { store.close?.(); rmSync(directory, { recursive: true, force: true }); });
     return { get store() { return store; }, reopen() { if (backend === 'sqlite') { store.close(); store = new SqliteRunStore(filename); } return store; } };
   }
-  for (const scenario of ['passed', 'failed', 'blocked', 'workspace-drift']) test(`${backend}: checkpoint ${scenario} survives reattachment without early completion or Stop`, async t => {
-    const status = scenario === 'workspace-drift' ? 'passed' : scenario;
+  for (const scenario of ['passed', 'passed-v8', 'failed', 'blocked', 'workspace-drift']) test(`${backend}: checkpoint ${scenario} survives reattachment without early completion or Stop`, async t => {
+    const status = ['workspace-drift', 'passed-v8'].includes(scenario) ? 'passed' : scenario;
     const data = state(t), { config, snapshot } = fixture({ contract: { objective: 'Task', acceptance: [acceptance()] },
+      ...(scenario === 'passed-v8' ? { outputRecoveryPolicy: 'response-boundary/v8', modelRecoveryPolicy: 'pure-inference/v1' } : {}),
       tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false }), tool()], hooks: [stopHook], stopHookContinuationLimit: 1,
       limits: { verificationIdleToolCalls: 1, finalizationReserveModelCalls: 0 } });
     let modelCalls = 0, tools = 0, verifications = 0, stops = 0, revision = 'v1', observations = 0;
+    const finalizationInterrupted = new AbortController(), disconnect = new Error('Driver detached during final model call');
     const ports = { model: { generate: async request => {
       modelCalls++;
       if (modelCalls === 1) return call('write');
@@ -69,6 +71,14 @@ for (const backend of ['memory', 'sqlite']) {
       const feedback = request.messages.find(message => message.kind === (scenario === 'workspace-drift' ? 'verification_feedback' : 'verification_observation'));
       assert.ok(feedback); assert.equal(feedback.content.includes('private-evidence-locator'), false);
       if (scenario === 'workspace-drift') assert.match(feedback.content, /workspace changed/);
+      if (scenario === 'passed-v8') {
+        assert.deepEqual(JSON.parse(feedback.content).passed, ['test']);
+        assert.match(feedback.content, /deliver the final answer now/);
+        if (modelCalls === 3) {
+          finalizationInterrupted.abort(disconnect);
+          throw disconnect;
+        }
+      }
       if (status !== 'passed') assert.equal(JSON.parse(feedback.content)[status][0].safeSummary, 'Independent observation');
       return finish();
     } }, tools: { execute: async ({ call }) => {
@@ -95,10 +105,18 @@ for (const backend of ['memory', 'sqlite']) {
     const committed = data.store.load(scope, 'run').snapshot;
     assert.equal(committed.outcome, null); assert.equal(committed.verificationToolCalls, 2); assert.equal(committed.repairs, 0);
     const postObservations = observations;
-    const after = new NativeKernel({ store: data.reopen(), ports, digest, owner: 'after' });
+    let after = new NativeKernel({ store: data.reopen(), ports, digest, owner: 'after' });
+    if (scenario === 'passed-v8') {
+      await assert.rejects(after.runUntilIdle(scope, 'run', { detachSignal: finalizationInterrupted.signal }),
+        error => error === disconnect);
+      assert.equal(verifications, 1);
+      assert.equal(tools, 2);
+      assert.equal(data.store.load(scope, 'run').snapshot.verification.status, 'passed');
+      after = new NativeKernel({ store: data.reopen(), ports, digest, owner: 'finish' });
+    }
     const result = await after.runUntilIdle(scope, 'run');
     assert.equal(result.phase, 'completed'); assert.equal(result.outcome, 'verified'); assert.equal(result.finalText, 'Done');
-    assert.equal(modelCalls, 3); assert.equal(tools, 2); assert.equal(verifications, 2); assert.equal(stops, 1);
+    assert.equal(modelCalls, scenario === 'passed-v8' ? 4 : 3); assert.equal(tools, 2); assert.equal(verifications, 2); assert.equal(stops, 1);
     assert.ok(observations > postObservations);
     assert.equal(result.checkpointWorkspaceRevision, scenario === 'workspace-drift' ? null : 'v2');
     assert.equal(result.workspaceDirtySinceCheckpoint, scenario === 'workspace-drift');

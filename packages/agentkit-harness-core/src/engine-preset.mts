@@ -16,7 +16,7 @@ export const OFFICIAL_ENGINE_PRESET = 'official';
 const EXPERIMENTAL_REASONING_STALL_PRESET = 'experimental-reasoning-stall';
 
 /** Bump when the meaning of `official` changes for new Runs. */
-const OFFICIAL_REVISION = 5;
+const OFFICIAL_REVISION = 6;
 const EXPERIMENTAL_REASONING_STALL_REVISION = 1;
 
 /** Largest single response the engine asks for by default. Long greenfield
@@ -60,8 +60,8 @@ export function resolveEnginePreset(request: EnginePresetRequest = {}): EnginePr
     contract: ENGINE_PRESET_CONTRACT, preset,
     revision: experimental ? EXPERIMENTAL_REASONING_STALL_REVISION : OFFICIAL_REVISION,
     policies: {
-      providerRecoveryPolicy: 'provider-recovery/v2',
-      outputRecoveryPolicy: experimental ? 'response-boundary/v4' : 'response-boundary/v7',
+      providerRecoveryPolicy: experimental ? 'provider-recovery/v2' : 'provider-recovery/v3',
+      outputRecoveryPolicy: experimental ? 'response-boundary/v4' : 'response-boundary/v8',
       // v2: an admitted tool step ends the truncation streak and exhaustion pauses.
       outputRestartPolicy: 'per-response/v2',
       toolExecutionPolicy: 'owner-execution/v1',

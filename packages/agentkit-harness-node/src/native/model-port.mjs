@@ -36,6 +36,7 @@ import { buildNativeModelRequest } from './model-request.mjs';
 // as a lenient ambiguity.
 import { parseModelJson, MODEL_FAILURE_CODES, MODEL_GATEWAY_ERROR_CODES, MODEL_GATEWAY_ERROR_TYPES,
   isModelGatewayRequestId } from '@kingsoftcloud/agentkit-harness-core';
+import { isProviderQuotaError } from './model-provider-error.mjs';
 import { observeModelTransportPort } from './model-transport-observation.mjs';
 
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -146,12 +147,12 @@ export function createNativeModelPort({
       try {
         if (!response.ok) {
           observation.phase('http-error');
-          const body = await readHttpError(response, maxBytes);
+          const body = await readHttpError(response, maxBytes, combined);
           const result = classifyHttpError(response, body);
           const gateway = httpGatewayDiagnostic(response, body);
           request.signal?.throwIfAborted();
           const code = response.status === 401 ? 'http_authentication' : response.status === 403 ? 'http_permission'
-            : response.status === 429 ? 'http_rate_limit' : response.status === 408 ? 'http_timeout'
+            : response.status === 429 ? (result.failureKind === 'quota_exhausted' ? 'http_quota_exhausted' : 'http_rate_limit') : response.status === 408 ? 'http_timeout'
               : response.status >= 500 ? 'http_server' : 'http_client';
           return withFailure(result, binding, 'http-error', code, { httpStatus: response.status, ...(gateway ? { gateway } : {}) });
         }
@@ -308,13 +309,13 @@ async function bufferedResponse(response, request, binding, maxBytes, emit, obse
   }
 }
 
-// Diagnostics are observational. Neither body identifiers nor correlation
-// headers change retry behavior, except for the existing context-overflow rule.
+// Classify structured permanent quota failures before transient HTTP throttling.
 function classifyHttpError(response, body) {
   const status = response.status;
   const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
   if (status === 408) return retryableResult('request_timeout', retryAfterMs);
-  if (status === 429) return retryableResult('rate_limit', retryAfterMs);
+  if (status === 429) return isProviderQuotaError(body?.error ?? body)
+    ? terminalResult('quota_exhausted') : retryableResult('rate_limit', retryAfterMs);
   if (status >= 500 && status <= 599) return retryableResult('server_error', retryAfterMs);
   if (status === 403) return { kind: 'policy_abort', text: '', toolCalls: [], usage: emptyUsage(), usageReported: false };
   if (status === 400 && (body?.error?.code === 'context_length_exceeded' || body?.error?.type === 'context_length_exceeded')) {
@@ -323,17 +324,14 @@ function classifyHttpError(response, body) {
   return terminalResult('client_error');
 }
 
-async function readHttpError(response, maxBytes) {
-  // Rate limiting is fully determined by status and Retry-After. Only the
-  // allowlisted correlation header is needed; never wait on a 429 body.
-  if (response.status === 429) return null;
+async function readHttpError(response, maxBytes, signal) {
   const contextCheck = response.status === 400;
   // Keep the original 400 compatibility check. For other statuses this is
   // optional evidence; a stalled error body must not delay retries.
   if (!contextCheck && !response.body?.getReader) return null;
   try {
     return parseModelJson(await readBoundedText(response, contextCheck ? maxBytes : Math.min(maxBytes, 8192),
-      undefined, contextCheck ? undefined : AbortSignal.timeout(200)));
+      undefined, contextCheck ? signal : AbortSignal.any([signal, AbortSignal.timeout(200)])));
   } catch { return null; }
 }
 

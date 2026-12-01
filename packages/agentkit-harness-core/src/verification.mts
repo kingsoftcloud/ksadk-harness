@@ -40,14 +40,22 @@ export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfigurat
 }
 
 /** A checkpoint only gives bounded repair feedback; even a pass cannot finish the Run. */
-export function finishCheckpoint(snapshot: RunSnapshot): Partial<RunSnapshot> {
+export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguration): Partial<RunSnapshot> {
   invariant(snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification, 'checkpoint_report_missing');
   const checks = snapshot.verification.checks;
+  const required = config?.outputRecoveryPolicy === 'response-boundary/v8'
+    ? config.contract.acceptance.filter(check => check.required) : [];
+  const verified = required.length > 0 && snapshot.verification.status === 'passed'
+    && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
+      && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
     checkpointWorkspaceRevision: snapshot.workspaceRevision, checkpointWebMutationToolCall: snapshot.lastWebMutationToolCall,
     workspaceDirtySinceCheckpoint: false,
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
-      instruction: 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
+      instruction: verified
+        ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
+        : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
+      ...(verified ? { passed: required.map(item => item.id) } : {}),
       contractRevision: snapshot.verification.contractRevision,
       failed: checks.filter(check => check.status === 'failed').map(modelFeedbackItem), blocked: checks.filter(check => check.status === 'blocked').map(modelFeedbackItem),
       notRun: checks.filter(check => check.status === 'not_run').map(modelFeedbackItem),

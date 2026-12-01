@@ -456,7 +456,7 @@ export function parseResponsesBuffered(bodyText, request, { captureReplay = fals
   const projection = projectResponsesOutput(payload, { status });
   const calls = projection.calls.map((call) => buildCall(call));
   const normalized = normalizeResponse({
-    text: projection.content, toolCalls: calls, finishReason: projection.finish, streamComplete: true,
+    text: projection.content, toolCalls: calls, finishReason: projection.finish, hasReasoning: Boolean(projection.reasoning.trim()),
   });
   const result = sealResult({ normalized, reportedUsage, request, reasoning: projection.reasoning, captureReplay });
   onThinking?.(projection.reasoning);
@@ -1169,7 +1169,7 @@ export function createResponsesStreamState(profile, budget) {
       if (this.refused) { calls = []; }
       const normalized = normalizeResponse({
         text: this.text, toolCalls: malformed ? [{}] : calls,
-        finishReason: finish, streamComplete: true,
+        finishReason: finish, hasReasoning: Boolean(reasoning.trim()),
       });
       return sealModelReplay({ ...normalized, usage, usageReported }, profile, reasoning);
     },

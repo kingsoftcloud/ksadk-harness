@@ -1130,7 +1130,7 @@ export class NativeKernel {
     profile.maxOutputTokens = snapshot.preparedContext?.admission?.maxOutputTokens ?? profile.maxOutputTokens;
     // A short retry can narrow the admitted request without changing the Run.
     if (!review && snapshot.reasoningStallRetry
-      && ['response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6'].includes(configuration.outputRecoveryPolicy ?? ''))
+      && ['response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7'].includes(configuration.outputRecoveryPolicy ?? ''))
       profile.maxOutputTokens = reasoningStallRetryTokens(profile.maxOutputTokens);
     const messages = review ? snapshot.preparedContext ? modelContextMessages(snapshot, this.digest) : this.policies.forRun(configuration).review.deliveryReviewMessages(snapshot)
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)

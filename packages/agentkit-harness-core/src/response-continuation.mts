@@ -4,7 +4,8 @@ import type { Message, RunConfiguration, RunSnapshot } from './contracts.mjs';
  * text-fragment protocol. A v3 task may still own an explicit suffix chain. */
 export function responseBoundaryRecovery(config: Pick<RunConfiguration, 'outputRecoveryPolicy'>): boolean {
   return config.outputRecoveryPolicy === 'response-boundary/v2' || config.outputRecoveryPolicy === 'response-boundary/v3'
-    || config.outputRecoveryPolicy === 'response-boundary/v4' || config.outputRecoveryPolicy === 'response-boundary/v5' || config.outputRecoveryPolicy === 'response-boundary/v6';
+    || config.outputRecoveryPolicy === 'response-boundary/v4' || config.outputRecoveryPolicy === 'response-boundary/v5' || config.outputRecoveryPolicy === 'response-boundary/v6'
+    || config.outputRecoveryPolicy === 'response-boundary/v7';
 }
 
 export function responseScopedOutputRestarts(config: Pick<RunConfiguration, 'outputRestartPolicy'>): boolean {

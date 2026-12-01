@@ -287,7 +287,7 @@ function finalizeResult({
       ...(retryAfterMs != null ? { retryAfterMs } : {}),
     };
   }
-  const normalized = normalizeResponse({ text, toolCalls, finishReason, streamComplete });
+  const normalized = normalizeResponse({ text, toolCalls, finishReason, streamComplete, hasReasoning: Boolean(reasoning.trim()) });
   const result = {
     ...normalized, usage, usageReported,
     ...(normalized.kind === 'provider_retryable_error' && failureKind ? { failureKind } : {}),
@@ -564,7 +564,8 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       } catch {
         calls = [{}];
       }
-      const normalized = normalizeResponse({ text: this.text, toolCalls: calls, finishReason: finish, streamComplete: true });
+      const normalized = normalizeResponse({ text: this.text, toolCalls: calls, finishReason: finish,
+        hasReasoning: Boolean(this.reasoning.trim()) });
       return sealModelReplay({ ...normalized, usage, usageReported }, profile, this.reasoning);
     },
 

@@ -20,7 +20,7 @@ test('the official preset is the default and the reasoning experiment is explici
 test('preset policies form a configuration the kernel admits', () => {
   const preset = resolveEnginePreset();
   const { config } = fixture({ ...preset.policies, limits: preset.limits, tools: [tool(), ...enginePresetToolDefinitions(preset)] });
-  assert.equal(config.outputRecoveryPolicy, 'response-boundary/v6');
+  assert.equal(config.outputRecoveryPolicy, 'response-boundary/v7');
   assert.equal(config.outputRestartPolicy, 'per-response/v2');
   assert.equal(config.toolErrorRecoveryPolicy, 'diagnose-before-repeat/v2');
   assert.equal(config.toolErrorRecoveryModelCalls, 10);

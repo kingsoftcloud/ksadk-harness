@@ -334,10 +334,12 @@ export function parseAnthropicBuffered(bodyText, request, { captureReplay = fals
   }
   const finish = mapStopReason(stopReason);
   const counters = payload.usage == null ? {} : parseAnthropicUsageFragment(payload.usage);
-  const normalized = normalizeResponse({ text, toolCalls: calls, finishReason: finish, streamComplete: true });
+  const reasoning = reasoningBlocks.map(block => block.thinking).join('');
+  const normalized = normalizeResponse({ text, toolCalls: calls, finishReason: finish,
+    hasReasoning: Boolean(reasoning.trim()) });
   const result = { ...normalized, usage: buildAnthropicUsage(counters), usageReported: hasCompleteUsage(counters) };
   const sealed = captureReplay ? sealAnthropicReplay(result, request.profile, replayBlocks) : result;
-  onThinking?.(reasoningBlocks.map(block => block.thinking).join(''));
+  onThinking?.(reasoning);
   return sealed;
 }
 
@@ -687,7 +689,8 @@ export function createAnthropicStreamState(profile, budget) {
         calls = [{}];
       }
       if (this.refused) { finish = 'content_filter'; calls = []; }
-      const normalized = normalizeResponse({ text: this.text, toolCalls: malformed ? [{}] : calls, finishReason: finish, streamComplete: true });
+      const normalized = normalizeResponse({ text: this.text, toolCalls: malformed ? [{}] : calls, finishReason: finish,
+        hasReasoning: Boolean(this.reasoning.trim()) });
       return this.seal({ ...normalized, usage, usageReported });
     },
 

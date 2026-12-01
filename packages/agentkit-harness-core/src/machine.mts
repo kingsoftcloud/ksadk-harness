@@ -351,6 +351,9 @@ export function validateModelResult(input: ModelResult): ModelResult {
     && ['assistant-text/v1', 'tool-call/v1', 'no-visible-output/v1'].includes(result.outputBoundary)
     && (result.outputBoundary !== 'assistant-text/v1' || !!result.text.trim() && result.toolCalls.length === 0)
     && (result.outputBoundary !== 'no-visible-output/v1' || !result.text.trim() && result.toolCalls.length === 0), 'invalid_output_boundary');
+  invariant(result.reasoningOutputObserved === undefined
+    || result.reasoningOutputObserved === 'provider-thinking/v1' && result.outputBoundary === 'no-visible-output/v1',
+    'invalid_reasoning_output_observation');
   const ids = new Set<string>();
   for (const call of result.toolCalls) {
     invariant(typeof call.callId === 'string' && call.callId.trim() && typeof call.name === 'string' && call.name.trim()
@@ -398,13 +401,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   // errors, malformed calls and context-overflow retries keep this input debt.
   if (snapshot.hookState && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind)
     && (result.toolCalls.length > 0 || result.text.trim())) base.hookState = { ...currentHookState(snapshot), feedback: [] };
-  const adaptiveRecovery = config.outputRecoveryPolicy === 'response-boundary/v6';
+  const observedThinkingRecovery = config.outputRecoveryPolicy === 'response-boundary/v7';
+  const adaptiveRecovery = observedThinkingRecovery || config.outputRecoveryPolicy === 'response-boundary/v6';
   const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
   const emptyCutoff = result.kind === 'output_limit' && result.outputBoundary === 'no-visible-output/v1'
     && !result.text.trim() && !result.toolCalls.length;
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
-    || adaptiveRecovery && (reasoningOnlyCutoff(result) || snapshot.reasoningStallRetry && emptyCutoff);
+    || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff);
   // Keep the narrowed retry through transport errors and context preparation.
   // A sealed cutoff with text or an unfinished tool call uses the ordinary budget again.
   if (snapshot.reasoningStallRetry && (result.kind === 'tool_calls' || result.kind === 'final_candidate'

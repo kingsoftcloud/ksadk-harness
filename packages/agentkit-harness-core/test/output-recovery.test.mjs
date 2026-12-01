@@ -8,7 +8,7 @@ import { NativeKernel, MemoryRunStore, emptyUsage, completeContinuation, reduceM
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { createNativeModelPort } from '@kingsoftcloud/agentkit-harness-node/native/model-port';
 import { fixture, digest, tool, scope, acceptance, verificationReport } from './fixtures.mjs';
-import { outputRecoveryMode } from '../dist/output-recovery.mjs';
+import { outputRecoveryMode, reasoningOnlyCutoff } from '../dist/output-recovery.mjs';
 
 const response = (text, kind = 'final_candidate', extra = {}) => ({ kind, text, toolCalls: [], usage: emptyUsage(), ...extra });
 const configuration = overrides => ({ outputRecoveryPolicy: 'task-or-delivery/v1', tools: [tool()], ...overrides });
@@ -160,6 +160,63 @@ for (const { policy, cap, framing } of [
   assert.equal(final.finalText, 'Work resumed without repeating the write.');
   assert.deepEqual(budgets, [cap, cap, shortCap, cap]);
   assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
+});
+
+test('sealed Messages thinking without a billed split gets one short retry, even across a distinct HTTP 429', async t => {
+  const budgets = [];
+  const outcomes = [];
+  let writes = 0;
+  const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: 'anthropic-messages',
+    baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'fixture' }),
+  fetchImpl: async (_url, { body }) => {
+    const { max_tokens: budget } = JSON.parse(body);
+    budgets.push(budget);
+    const attempt = budgets.length;
+    const message = { id: 'response-' + attempt, type: 'message', role: 'assistant', model: 'fixture' };
+    if (attempt === 1) return Response.json({ ...message, stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 4 },
+      content: [{ type: 'tool_use', id: 'committed-write', name: 'write', input: {} }] });
+    if (attempt === 3) return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    if (attempt === 5) return Response.json({ ...message, stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 7 },
+      content: [{ type: 'text', text: 'Finished from the original state.' }] });
+    const frames = [
+      { type: 'message_start', message: { ...message, content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Planning.' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: budget } },
+      { type: 'message_stop' },
+    ];
+    return new Response(frames.map(frame => 'event: ' + frame.type + '\ndata: ' + JSON.stringify(frame) + '\n\n').join(''),
+      { headers: { 'content-type': 'text/event-stream' } });
+  } });
+  const run = setup(t, { sqlite: true, options: {
+    outputRecoveryPolicy: 'response-boundary/v7', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
+    profile: { ...fixture().config.profile, providerFamily: 'anthropic-messages', maxOutputTokens: 8192, retryInitialDelayMs: 0 },
+  }, model: async request => {
+    const result = await port.generate(request, () => {});
+    outcomes.push(result);
+    return result;
+  }, tools: async () => { writes++; return { status: 'ok', content: 'written once' }; } });
+  const paused = await run.kernel().runUntilIdle(scope, 'run');
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.reason, 'output_budget_exhausted');
+  assert.deepEqual(budgets, [8192, 8192, 4096, 4096]);
+  assert.equal(outcomes[1].usage.reasoningTokens, undefined);
+  assert.equal(outcomes[1].reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(reasoningOnlyCutoff(outcomes[1], false), false, 'old policies keep the original evidence requirement');
+  assert.equal(outcomes[2].failureDiagnostic.httpStatus, 429);
+  assert.equal(outcomes[2].retryAfterMs, 0);
+  assert.equal(outcomes[2].reasoningOutputObserved, undefined);
+  assert.equal(writes, 1);
+  const receipts = structuredClone(run.store.load(scope, 'run').receipts);
+  run.reopen();
+  run.kernel().submit(scope, 'run', { commandId: 'continue-after-thinking-cutoff', kind: 'resume', payload: {} });
+  const finished = await run.kernel().runUntilIdle(scope, 'run');
+  assert.equal(finished.finalText, 'Finished from the original state.');
+  assert.equal(writes, 1);
+  assert.deepEqual(run.store.load(scope, 'run').receipts.slice(0, receipts.length), receipts);
+  assert.deepEqual(budgets, [8192, 8192, 4096, 4096, 8192]);
 });
 
 for (const boundary of ['tool-call/v1', 'assistant-text/v1']) test(`v4 restores the explicit cap after productive cutoff: ${boundary}`, async t => {

@@ -41,7 +41,7 @@ const COMPLETE_FINISHES = new Set([
  * flag so the kernel can emit one bounded tool-error receipt without executing.
  */
 export function normalizeResponse({
-  text = '', toolCalls = [], finishReason = null, streamComplete = true,
+  text = '', toolCalls = [], finishReason = null, streamComplete = true, hasReasoning = false,
 } = {}) {
   const out = (kind, calls = []) => ({ kind, text, toolCalls: calls });
 
@@ -53,7 +53,8 @@ export function normalizeResponse({
     return out('provider_retryable_error');
   }
   if (OUTPUT_LIMITS.has(finishReason)) return { ...out('output_limit'), textCommitVersion: 'provider-finished-text/v1',
-    outputBoundary: toolCalls.length ? 'tool-call/v1' : text.trim() ? 'assistant-text/v1' : 'no-visible-output/v1' };
+    outputBoundary: toolCalls.length ? 'tool-call/v1' : text.trim() ? 'assistant-text/v1' : 'no-visible-output/v1',
+    ...(hasReasoning && !text.trim() && !toolCalls.length ? { reasoningOutputObserved: 'provider-thinking/v1' } : {}) };
   if (finishReason === 'malformed_tool_call') return out('malformed_tool_call');
   if (finishReason === 'empty_response') return out('empty_response');
   if (!COMPLETE_FINISHES.has(finishReason)) return out('provider_terminal_error');

@@ -330,7 +330,7 @@ export interface RunConfiguration {
   stopHookContinuationLimit: number; delegationDepth: number;
   modelRecoveryPolicy: 'manual' | 'pure-inference/v1';
   guidancePolicy?: 'boundary-guide/v1' | null;
-  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | null;
+  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | null;
   /** Restart allowance belongs to one interrupted response chain. v2 pauses
    * exhausted chains for explicit resume instead of terminating the Run.
    * Legacy Runs retain their frozen accounting and exhaustion behavior. */
@@ -416,6 +416,8 @@ export interface ModelResult {
   textCommitVersion?: 'provider-finished-text/v1';
   /** Adapter classification before incomplete tool fragments are discarded. */
   outputBoundary?: 'assistant-text/v1' | 'tool-call/v1' | 'no-visible-output/v1';
+  /** The sealed response contained thinking but no visible text or tool-call frame. */
+  reasoningOutputObserved?: 'provider-thinking/v1';
   /** False means counters are partial/absent; zero must not imply known free usage. */
   usageReported?: boolean;
   providerReplay?: ObjectValue; retryAfterMs?: number; failureKind?: string;

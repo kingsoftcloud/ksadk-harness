@@ -56,7 +56,7 @@ function modelFailureMessage(value, retriesExhausted = false) {
 export function nativeModelStopMessage(reason, modelFailure) {
   if (reason === 'provider_unavailable') {
     const detail = modelFailureMessage(modelFailure, true);
-    return detail ? detail + '任务已暂停，可稍后继续。' : '模型服务暂不可用。任务已暂停，可稍后继续。';
+    return `模型服务暂不可用，任务已暂停，可稍后继续。${detail ?? ''}`;
   }
   if (reason === 'delivery_no_progress' || reason === 'delivery_repair_budget_exhausted') return messages[reason];
   if (!modelReasons.has(reason)) return null;

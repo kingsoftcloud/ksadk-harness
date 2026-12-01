@@ -325,6 +325,12 @@ function classifyHttpError(response, body) {
 }
 
 async function readHttpError(response, maxBytes, signal) {
+  // A bare throttle needs only headers. Inspect bounded structured errors for
+  // quota codes, while preserving this fast path for empty and non-JSON bodies.
+  if (response.status === 429) {
+    const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    if (type !== 'application/json' && !type?.endsWith('+json')) return null;
+  }
   const contextCheck = response.status === 400;
   // Keep the original 400 compatibility check. For other statuses this is
   // optional evidence; a stalled error body must not delay retries.

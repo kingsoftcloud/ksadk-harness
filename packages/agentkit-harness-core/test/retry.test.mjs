@@ -23,3 +23,11 @@ test('retry timing matches the captured Python floor, explicit server wait and r
   assert.equal(retryDelay({ ...response, retryAfterMs: 600_000 }, 1, config, 0.9), 600_000);
   assert.equal(retryDelay({ ...regular, retryAfterMs: 120_000 }, 1, config, 0.9), 120_000);
 });
+
+test('the short rate-limit schedule adds bounded jitter and honors the upstream minimum', () => {
+  const { config } = fixture({ rateLimitRetryPolicy: 'short-exponential/v1' });
+  const limited = { kind: 'provider_retryable_error', text: '', toolCalls: [], usage: emptyUsage(), failureKind: 'rate_limit' };
+  assert.deepEqual([1, 2, 3, 4, 10].map(attempt => retryDelay(limited, attempt, config, 1)), [2500, 5000, 10000, 12500, 12500]);
+  assert.equal(retryDelay({ ...limited, retryAfterMs: 500 }, 3, config, 1), 8000);
+  assert.equal(retryDelay({ ...limited, retryAfterMs: 901_000 }, 10, config, 1), 901_000);
+});

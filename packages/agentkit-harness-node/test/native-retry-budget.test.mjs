@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { configure, canonical, NativeKernel } from '../../agentkit-harness-core/dist/index.mjs';
+import { configure, canonical, NativeKernel, resolveEnginePreset } from '../../agentkit-harness-core/dist/index.mjs';
 import { SqliteRunStore } from '../src/native/sqlite-store.mjs';
 import { createNativeModelPort } from '../src/native/model-port.mjs';
 import { projectEngineEvent } from '../src/native/engine-server.mjs';
@@ -17,12 +17,13 @@ const identity = {
 };
 const digest = value => createHash('sha256').update(canonical(value)).digest('hex');
 
-async function setup(t, response, limits = {}, profile = {}) {
+async function setup(t, response, limits = {}, profile = {}, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'native-retry-budget-'));
-  const requests = [];
+  const requests = [], requestTimes = [];
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     requests.push(JSON.parse(raw));
+    requestTimes.push(now);
     const next = response(requests.length);
     res.writeHead(next.status ?? 200, { 'content-type': 'application/json', ...next.headers });
     res.end(JSON.stringify(next.body ?? { error: { message: 'fixture failure' } }));
@@ -30,6 +31,12 @@ async function setup(t, response, limits = {}, profile = {}) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const database = join(directory, 'runs.sqlite');
   const stores = [];
+  t.after(async () => {
+    for (const store of stores) store.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
   let now = 10_000;
   const config = configure({
     profile: { profileId: 'local', profileVersion: '1', providerFamily: 'openai-compatible',
@@ -38,7 +45,7 @@ async function setup(t, response, limits = {}, profile = {}) {
       retryInitialDelayMs: 100, retryMaxDelayMs: 100, rateLimitCooldownMs: 100, ...profile },
     contract: { objective: 'Exercise the shared task budget' },
     limits: { maxModelCalls: 3, finalizationReserveModelCalls: 0, maxWallMs: 60_000, ...limits },
-    hostBindingDigest: 'local-http-retry-budget/v1',
+    hostBindingDigest: 'local-http-retry-budget/v1', ...options.configuration,
   });
   const open = () => {
     const store = new SqliteRunStore(database); stores.push(store);
@@ -47,18 +54,12 @@ async function setup(t, response, limits = {}, profile = {}) {
       ports: { model: createNativeModelPort({ resolveProfile: async () => ({
         protocol: 'openai-chat', baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
         apiKey: 'local-fixture-key', model: 'fixture',
-      }) }), tools: { execute: async () => { throw Error('No tools admitted'); } } },
+      }) }), tools: { execute: async () => { throw Error('No tools admitted'); } }, ...options.ports },
     });
     return { store, kernel };
   };
   const step = kernel => kernel.runUntilIdle(identity.scope, identity.runId, { waitForRetry: false });
-  t.after(async () => {
-    for (const store of stores) store.close();
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    await rm(directory, { recursive: true, force: true });
-  });
-  return { open, step, requests, config, advance: ms => { now += ms; } };
+  return { open, step, requests, requestTimes, config, clock: () => now, advance: ms => { now += ms; } };
 }
 
 test('real HTTP retry kinds share one durable model-call budget across cold reopen', async t => {
@@ -181,7 +182,7 @@ test('a structured quota exhaustion carried as HTTP 429 does not trigger retries
   const fixture = await setup(t, () => ({ status: 429, headers: { 'retry-after': '3' },
     body: { error: { code: 'insufficient_quota', type: 'rate_limit_error', message: 'private info' } } }));
   const { store, kernel } = fixture.open();
-  kernel.start(identity, configure({ ...fixture.config, providerRecoveryPolicy: 'provider-recovery/v3' }));
+  kernel.start(identity, shortRetryConfiguration(fixture));
   const done = await fixture.step(kernel);
   assert.equal(done.phase, 'failed');
   assert.equal(done.reason, 'provider_terminal_error');
@@ -191,3 +192,160 @@ test('a structured quota exhaustion carried as HTTP 429 does not trigger retries
   assert.match(projectEngineEvent(events.at(-1)).modelError, /额度/);
   assert.doesNotMatch(JSON.stringify(events), /private info/);
 });
+
+const finalResponse = content => ({ body: { id: 'ok',
+  choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] } });
+const { rateLimitRetryPolicy, providerRecoveryPolicy } = resolveEnginePreset().policies;
+const official = { rateLimitRetryPolicy, providerRecoveryPolicy };
+const command = {
+  name: 'run_command', description: 'Count command dispatch',
+  parameters: { type: 'object', properties: {}, additionalProperties: false },
+  readOnly: false, concurrentSafe: false, permissions: [], timeoutMs: 1000,
+  contextRole: 'none', observationRole: 'none', progressObservation: false, contextRetention: 'normal',
+};
+const commandResponse = { body: { id: 'tool',
+  choices: [{ index: 0, message: { role: 'assistant',
+    tool_calls: [{ id: 'command', type: 'function', function: { name: command.name, arguments: '{}' } }] },
+  finish_reason: 'tool_calls' }] } };
+const shortRetryConfiguration = fixture => configure({ ...fixture.config, ...official,
+  profile: { ...fixture.config.profile, maxProviderRetries: 3, maxRateLimitRetries: 10 } });
+
+test('official HTTP 429 backoff survives a cold reopen and stops after ten retries', async t => {
+  const fixture = await setup(t, () => ({ status: 429 }), { maxModelCalls: null, maxWallMs: null });
+  let { store, kernel } = fixture.open();
+  kernel.start(identity, shortRetryConfiguration(fixture));
+  const schedule = [2000, 4000, 8000, ...Array(7).fill(10000)];
+  for (const [index, delay] of schedule.entries()) {
+    const waiting = await fixture.step(kernel);
+    assert.equal(waiting.retryNotBefore - fixture.clock(), delay);
+    const event = store.load(identity.scope, identity.runId).events.findLast(event => event.kind === 'model.retry_scheduled');
+    assert.equal(projectEngineEvent(event).attempt, index + 1);
+    if (index === 3) {
+      store.close();
+      ({ store, kernel } = fixture.open());
+      assert.equal((await fixture.step(kernel)).retryNotBefore, waiting.retryNotBefore);
+      assert.equal(fixture.requests.length, index + 1);
+    }
+    fixture.advance(delay);
+  }
+  const paused = await fixture.step(kernel);
+  assert.equal(paused.phase, 'paused');
+  assert.equal(fixture.requests.length, 11);
+  assert.equal(fixture.clock() - fixture.requestTimes[0], 84_000);
+  const failure = store.load(identity.scope, identity.runId).events.findLast(event => event.kind === 'model.retry_exhausted');
+  assert.match(projectEngineEvent(failure).modelError, /429/);
+  assert.equal(projectEngineEvent(failure).retryAt, paused.retryNotBefore);
+});
+
+test('ordinary requests automatically recover after thirty seconds of 429 and keep the original command receipt', async t => {
+  let executions = 0;
+  const fixture = await setup(t, attempt => {
+    if (attempt === 1) return commandResponse;
+    return fixture.clock() < 40_000 ? { status: 429, headers: { 'retry-after': 'invalid' } } : finalResponse('Done');
+  }, { maxModelCalls: null, maxWallMs: null }, {}, {
+    configuration: { tools: [command] },
+    ports: { tools: { execute: async () => { executions++; return { status: 'ok', content: 'command ran' }; } } },
+  });
+  const { store, kernel } = fixture.open();
+  kernel.start(identity, shortRetryConfiguration(fixture));
+  let snapshot;
+  for (const delay of [2000, 4000, 8000, 10000, 10000]) {
+    snapshot = await fixture.step(kernel);
+    assert.equal(snapshot.retryNotBefore - fixture.clock(), delay);
+    fixture.advance(delay);
+  }
+  snapshot = await fixture.step(kernel);
+  assert.equal(snapshot.phase, 'completed', snapshot.reason);
+  assert.equal(snapshot.runId, identity.runId);
+  assert.equal(executions, 1);
+  assert.equal(store.load(identity.scope, identity.runId).events.filter(event => event.kind === 'tool.completed').length, 1);
+  assert.equal(fixture.requestTimes.at(-1), 44_000);
+});
+
+test('429 and 503 share a total budget while 503 keeps its own smaller allowance', async t => {
+  const statuses = [429, 503, 429, 503, 429, 503, 429, 503];
+  const fixture = await setup(t, attempt => ({ status: statuses[attempt - 1] }), { maxModelCalls: null, maxWallMs: null });
+  const { kernel } = fixture.open();
+  kernel.start(identity, shortRetryConfiguration(fixture));
+  for (const delay of [2000, 100, 4000, 100, 8000, 100, 10000]) {
+    const snapshot = await fixture.step(kernel);
+    assert.equal(snapshot.retryNotBefore - fixture.clock(), delay);
+    fixture.advance(delay);
+  }
+  assert.equal((await fixture.step(kernel)).reason, 'provider_unavailable');
+  assert.equal(fixture.requests.length, 8);
+});
+
+test('an explicit zero disables automatic 429 retries under the official policy', async t => {
+  const fixture = await setup(t, () => ({ status: 429 }), { maxModelCalls: null }, { maxProviderRetries: 0 });
+  const { kernel } = fixture.open();
+  kernel.start(identity, configure({ ...fixture.config, ...official }));
+  assert.equal((await fixture.step(kernel)).phase, 'paused');
+  assert.equal(fixture.requests.length, 1);
+});
+
+test('context compaction recovers from the same thirty-second limit without rerunning its preceding command', async t => {
+  let executions = 0;
+  const countText = text => Math.ceil(text.length / 4);
+  const fixture = await setup(t, attempt => attempt === 1 ? commandResponse
+    : fixture.clock() < 40_000 ? { status: 429 } : finalResponse('The command has already run.'),
+  { maxModelCalls: null, maxWallMs: null }, { contextWindow: 2400 }, {
+    configuration: {
+      tools: [command],
+      contextPolicy: {
+        tokenizerId: 'fixture-counter', tokenizerDigest: 'fixture-count/v1', enabled: true,
+        triggerRatio: .72, targetRatio: .45, summaryMaxTokens: 80, maxCompactions: null,
+        maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2,
+      },
+    },
+    ports: {
+      tools: { execute: async () => { executions++; return { status: 'ok', content: 'Observed '.repeat(1300) }; } },
+      context: { tokens: {
+        tokenizerId: 'fixture-counter', tokenizerDigest: 'fixture-count/v1',
+        countRequest: async ({ messages, tools }) => countText(canonical({ messages, tools })),
+        countText: async ({ text }) => countText(text),
+      } },
+    },
+  });
+  const { kernel, store } = fixture.open();
+  kernel.start(identity, shortRetryConfiguration(fixture));
+  for (const [index, delay] of [2000, 4000, 8000, 10000, 10000].entries()) {
+    const waiting = await fixture.step(kernel);
+    assert.equal(waiting.phase, 'compacting', waiting.reason);
+    assert.equal(waiting.retryNotBefore - fixture.clock(), delay);
+    const event = store.load(identity.scope, identity.runId).events.findLast(event => event.kind === 'model.retry_scheduled');
+    const projected = projectEngineEvent(event);
+    assert.equal(projected.purpose, 'compaction');
+    assert.equal(projected.attempt, index + 1);
+    fixture.advance(delay);
+  }
+  const done = await fixture.step(kernel);
+  assert.equal(done.phase, 'completed', done.reason);
+  assert.ok(done.contextState.compactions > 0);
+  assert.equal(executions, 1);
+  assert.equal(fixture.requestTimes[6], 44_000);
+});
+
+for (const [format, maxRateLimitRetries] of [['seconds', 0], ['http-date', 10]]) {
+  test(`official 429 preserves the ${format} Retry-After through resume and cold reopen`, async t => {
+    const header = format === 'seconds' ? '90' : new Date(Date.now() + 92_000).toUTCString();
+    const fixture = await setup(t, attempt => attempt === 1 ? { status: 429, headers: { 'retry-after': header } } : finalResponse('Done'),
+      { maxWallMs: 1000 }, { maxProviderRetries: 3, maxRateLimitRetries });
+    let { kernel, store } = fixture.open();
+    kernel.start(identity, configure({ ...fixture.config, ...official }));
+    const paused = await fixture.step(kernel);
+    assert.equal(paused.reason, 'provider_unavailable');
+    assert.ok(paused.retryNotBefore - fixture.clock() >= 90_000);
+    store.close();
+    ({ kernel } = fixture.open());
+    kernel.submit(identity.scope, identity.runId, { commandId: 'resume', kind: 'resume', payload: {} });
+    assert.equal((await fixture.step(kernel)).phase, 'paused', 'remaining wall allowance still cannot fit the wait');
+    fixture.advance(paused.retryNotBefore - fixture.clock() - 1);
+    await fixture.step(kernel);
+    assert.equal(fixture.requests.length, 1);
+    fixture.advance(1);
+    kernel.submit(identity.scope, identity.runId, { commandId: 'resume-when-ready', kind: 'resume', payload: {} });
+    assert.equal((await fixture.step(kernel)).phase, 'completed');
+    assert.equal(fixture.requests.length, 2);
+  });
+}

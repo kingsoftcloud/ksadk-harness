@@ -410,8 +410,10 @@ export class NativeKernel {
         }
         if (!wallExpired && snapshot.retryNotBefore > this.now()) {
           const wallRemaining = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
-          const providerWaiting = snapshot.phase === 'compacting'
-            ? (snapshot.contextState?.compaction?.providerErrors ?? 0) > 0 : snapshot.providerErrors > 0;
+          const providerAttempts = snapshot.phase === 'compacting'
+            ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
+          const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy === 'short-exponential/v1'
+            && (snapshot.providerRetryNotBefore ?? 0) > this.now();
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
             && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining) {
             this.commit(snapshot, lease, transition(snapshot, { phase: 'paused', resumePhase: snapshot.phase,
@@ -784,7 +786,9 @@ export class NativeKernel {
             };
             if (result.failureDiagnostic) facts.push({ kind: 'model.failure_observed', payload: objectValue(result.failureDiagnostic) });
             if (changes.phase === 'paused' && changes.reason === 'provider_unavailable')
-              facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason } });
+              facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason,
+                retryAt: Math.ceil(changes.retryNotBefore ?? 0),
+                ...(result.failureDiagnostic ? { failure: objectValue(result.failureDiagnostic) } : {}) } });
             facts.push({ kind: 'context.summary_completed', payload: { kind: result.kind, usage: objectValue(result.usage),
               messageCursor: snapshot.messages.length, usageReported: result.usageReported !== false,
               proposalAvailable: !!changes.contextState?.compaction?.proposal } });
@@ -820,7 +824,9 @@ export class NativeKernel {
           if (result.transportObservation) facts.push({ kind: 'model.transport_observed', payload: objectValue(result.transportObservation) });
           if (result.failureDiagnostic) facts.push({ kind: 'model.failure_observed', payload: objectValue(result.failureDiagnostic) });
           if (changes.phase === 'paused' && changes.reason === 'provider_unavailable')
-            facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason } });
+            facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason,
+              retryAt: Math.ceil(changes.retryNotBefore ?? 0),
+              ...(result.failureDiagnostic ? { failure: objectValue(result.failureDiagnostic) } : {}) } });
           const rejectedDraft = configuration.contract.finalSubmissionSchema !== null && result.kind === 'final_candidate';
           const appended = changes.messages?.slice(snapshot.messages.length) ?? [];
           const assistantOffset = appended.findIndex(message => message.role === 'assistant');

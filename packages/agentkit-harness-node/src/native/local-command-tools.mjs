@@ -192,7 +192,7 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
       const sandboxedCommand = desktopSandbox && !escalation && request.call.name === 'run_command'
         && !args.env && !args.background && !request.definition.hostApprovalRequired;
       const decision = await authorize(request, { readOnlyCommand, sandboxedCommand, escalation }); guard();
-      if (request.definition.approvalPolicy === 'durable-preflight/v1' && decision?.status === 'error') return decision;
+      if (request.definition?.approvalPolicy === 'durable-preflight/v1' && decision?.status === 'error') return decision;
       if (decision !== 'allow') return decision?.status === 'approval_required' && typeof decision.interactionId === 'string'
         ? decision : errorResult('policy_denied');
       if (request.call.name === 'sandbox_status') return { status: 'ok', content: { ok: true, backend: 'local_process', enabled: true,

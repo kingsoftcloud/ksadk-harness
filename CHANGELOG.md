@@ -18,6 +18,12 @@
   sent to the model. Preserve paging handles after completion, including the task ID and
   output cursors. Workspace results, external tool payloads, and stored receipts are preserved.
 
+## 0.0.44 - 2026-12-02
+
+- Give new official Runs a short, bounded backoff for temporary provider rate
+  limits in model requests and context compaction. Preserve upstream retry
+  deadlines across restarts and keep the normal provider error budget separate.
+
 ## 0.0.29 - 2026-11-23
 
 - Start Star Harness on Windows using ACL-validated private state paths while preserving file flushes and SQLite durability.

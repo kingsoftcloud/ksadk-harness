@@ -367,7 +367,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const providerRule = engineProviderCompatibilityRule(description);
   const profile = { profileId: 'engine', profileVersion: digest(description), providerFamily: description.protocol,
     compatibilityDigest: digest(description), supportsImages, discoveredToolExposure: 'direct-after-search/v1', streamTimeoutPolicy: 'idle/v1',
-    ...(chatUsage ? { chatUsagePolicy: chatUsage } : {}), maxRetries: 2, maxProviderRetries: 3, ...context.profile,
+    ...(chatUsage ? { chatUsagePolicy: chatUsage } : {}), maxRetries: 2, ...context.profile,
     ...(description.reasoningEffort === undefined ? {} : { reasoningEffort: description.reasoningEffort }),
     maxOutputTokens: description.maxOutputTokens, contextWindow: description.contextWindow,
     requestTimeoutMs: description.requestTimeoutMs, providerReplayMode: 'reasoning_content',
@@ -440,7 +440,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           createNativeArtifactStore({ directory: join(stateDir, 'artifacts'), scope: childScope }),
         resolveModel: async id => {
           invariant(id === null || id === 'engine', 'engine_child_model_unbound');
-          return { profile, supportsImages, model: modelPort, context: contextPort,
+          return { profile: { maxProviderRetries: 3, ...profile }, supportsImages, model: modelPort, context: contextPort,
             contextPolicy,
             modelRecoveryPolicy: nativeModelRecoveryPolicy(description) };
         },

@@ -103,6 +103,8 @@ export interface ModelProfile {
   profileId: string; profileVersion: string; providerFamily: string;
   maxOutputTokens: number; contextWindow: number; maxRetries: number; maxProviderRetries: number;
   maxContinuations: number; requestTimeoutMs: number; retryInitialDelayMs: number;
+  /** When present, uses short exponential backoff for temporary rate limits. */
+  maxRateLimitRetries?: number;
   retryMaxDelayMs: number; retryBackoffMultiplier: number; rateLimitCooldownMs: number;
   providerReplayMode: 'none' | 'reasoning_content' | 'anthropic_content';
   compatibilityDigest: string;
@@ -250,6 +252,7 @@ export interface ContextCompaction {
   /** Provider retry attempts are separate from invalid-summary/proposal attempts.
    * Absence on restored legacy runs conservatively inherits `errors`. */
   providerErrors?: number;
+  rateLimitErrors?: number;
   summaryOutputTokens?: number;
   hookSubject: ObjectValue; hooksComplete: boolean;
   workspaceRevision?: string | null;
@@ -347,6 +350,7 @@ export interface RunConfiguration {
   approvalOutcomePolicy?: 'owner-outcome/v1';
   /** v2 counts consecutive provider failures and pauses (resumable) instead of failing when they run out. */
   providerRecoveryPolicy?: 'provider-recovery/v2' | 'provider-recovery/v3' | null;
+  rateLimitRetryPolicy?: 'short-exponential/v1' | null;
   /** v2 admits a ten-inference diagnostic allowance unless explicitly configured.
    * Frozen v1 configurations retain their original unbounded/default semantics. */
   toolErrorRecoveryPolicy?: 'diagnose-before-repeat/v1' | 'diagnose-before-repeat/v2' | null;
@@ -519,6 +523,7 @@ export interface RunSnapshot extends RunIdentity {
   toolReconciliation?: { contract: 'agentkit.tool-receipt-observation/v1'; operationKey: string; callId: string } | null;
   pendingInteraction: PendingInteraction | null; interaction: ObjectValue | null;
   usage: Usage; descendantUsage: Usage; modelErrors: number; providerErrors: number;
+  rateLimitErrors?: number;
   continuations: number; outputRestarts: number; repairs: number;
   /** A sealed reasoning-only cutoff has armed the short retry for this response. */
   reasoningStallRetry?: boolean;

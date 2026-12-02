@@ -5,7 +5,7 @@ import { directoryProgressQuote } from './directory-progress.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { contextSourceDigest, validateContextMessages } from './context-view.mjs';
 import { assertHookFeedbackRetained } from './hook-runtime.mjs';
-import { providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
+import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
 import { artifactProgressIdentity } from './artifact-runtime.mjs';
 import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
 import { sourceReuseProjector } from './context-source-reuse.mjs';
@@ -732,19 +732,24 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
   if (['policy_abort', 'user_abort', 'provider_terminal_error'].includes(result.kind)) return { ...base, phase: 'finalizing',
     outcome: result.kind === 'policy_abort' ? 'blocked' : 'unverified', reason: `context_summary_${result.kind}` };
   const provider = result.kind === 'provider_retryable_error';
-  if (!provider && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) compaction.providerErrors = 0;
+  if (!provider && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) {
+    compaction.providerErrors = 0;
+    if (compaction.rateLimitErrors !== undefined) compaction.rateLimitErrors = 0;
+  }
   // Old persisted compactions had one combined counter. Seed their first
   // provider retry conservatively; new compactions keep the two limits separate.
   const attempts = provider ? (compaction.providerErrors ?? compaction.errors) + 1 : compaction.errors + 1;
   if (provider) compaction.providerErrors = attempts;
   else compaction.errors = attempts;
-  const limit = provider ? config.profile.maxProviderRetries : config.contextPolicy!.maxSummaryRetries;
-  const delay = retryDelay(result, attempts, config, random);
-  const providerRetryNotBefore = providerRetryDeadline(result, now);
+  const budget = provider ? providerRetryBudget(result, attempts, compaction.rateLimitErrors ?? 0, config) : null;
+  if (budget?.rateLimitErrors !== undefined) compaction.rateLimitErrors = budget.rateLimitErrors;
+  const delay = retryDelay(result, budget?.delayAttempt ?? attempts, config, random);
+  const providerRetryNotBefore = providerRetryDeadline(result, now, config, delay);
   const providerWait = providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore };
-  if (attempts > limit) {
+  if (budget?.exhausted ?? attempts > config.contextPolicy!.maxSummaryRetries) {
     if (adaptive || provider && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) {
       compaction.errors = 0; compaction.providerErrors = 0;
+      if (compaction.rateLimitErrors !== undefined) compaction.rateLimitErrors = 0;
       return { ...base, phase: 'paused', resumePhase: 'compacting', outcome: null,
         reason: provider ? 'provider_unavailable' : 'context_summary_unavailable',
         retryNotBefore: provider && config.providerRecoveryPolicy === 'provider-recovery/v3' ? retryDeadline(now, delay) : providerRetryNotBefore ?? 0,

@@ -3,7 +3,7 @@ import { advanceDirectoryProgress } from './directory-progress.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolResult, Usage } from './contracts.mjs';
 import { copy, invariant, canonical } from './values.mjs';
 import { prepareEffect, transition } from './transitions.mjs';
-import { providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
+import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
 import { FINAL_SUBMISSION_TOOL, finalSubmissionTool, finalSubmissionFailure, submittedFinalText, normalizedFinalText, finalDeliveryChanges } from './final-submission.mjs';
 import { currentHookState, pendingHookFeedback, planHook } from './hook-runtime.mjs';
 import { projectToolResultContext, deferredToolContexts } from './tool-context.mjs';
@@ -377,7 +377,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const base: Partial<RunSnapshot> = { pendingIntent: null, preparedContext: null, usage,
     // provider-recovery/v2: any provider response ends the consecutive-failure streak.
     ...(['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '') && result.kind !== 'provider_retryable_error'
-      && snapshot.providerErrors ? { providerErrors: 0 } : {}),
+      && snapshot.providerErrors ? { providerErrors: 0, ...(snapshot.rateLimitErrors ? { rateLimitErrors: 0 } : {}) } : {}),
     ...(snapshot.pendingGuidanceIds?.length && effectiveGuidanceResponse(result) ? { pendingGuidanceIds: [] } : {}),
     ...(result.usageReported === false || result.failureDiagnostic || snapshot.diagnostics.lastModelFailure
       ? { diagnostics: { ...snapshot.diagnostics,
@@ -578,15 +578,16 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const provider = result.kind === 'provider_retryable_error';
       const attempts = (provider ? snapshot.providerErrors : snapshot.modelErrors) + 1;
       const oversizedTool = result.kind === 'malformed_tool_call' && result.failureDiagnostic?.code === 'tool_argument_limit';
-      const limit = provider ? config.profile.maxProviderRetries
-        : oversizedTool ? Math.min(config.profile.maxRetries, 1) : config.profile.maxRetries;
-      const exhausted = attempts > limit;
-      const delay = retryDelay(result, attempts, config, random);
-      const providerRetryNotBefore = providerRetryDeadline(result, now);
+      const budget = provider ? providerRetryBudget(result, attempts, snapshot.rateLimitErrors ?? 0, config) : null;
+      const modelLimit = oversizedTool ? Math.min(config.profile.maxRetries, 1) : config.profile.maxRetries;
+      const exhausted = budget?.exhausted ?? attempts > modelLimit;
+      const delay = retryDelay(result, budget?.delayAttempt ?? attempts, config, random);
+      const providerRetryNotBefore = providerRetryDeadline(result, now, config, delay);
       const providerWait = providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore };
       // An unavailable provider is not a task failure: pause with a fresh budget so the Host can resume later.
       if (provider && exhausted && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) return { ...base, phase: 'paused',
         resumePhase: 'preparing_context', outcome: null, reason: 'provider_unavailable', providerErrors: 0,
+        ...(budget?.rateLimitErrors === undefined ? {} : { rateLimitErrors: 0 }),
         retryNotBefore: config.providerRecoveryPolicy === 'provider-recovery/v3' ? retryDeadline(now, delay) : providerRetryNotBefore ?? 0,
         ...providerWait,
         ...(config.providerRecoveryPolicy === 'provider-recovery/v3' ? { providerRetryNotBefore: retryDeadline(now, delay) } : {}) };
@@ -602,6 +603,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       return { ...base, phase: exhausted ? 'finalizing' : 'preparing_context', outcome: exhausted ? 'failed' : null,
         reason: exhausted ? `${result.kind}_retry_exhausted` : null,
         providerErrors: provider ? attempts : base.providerErrors ?? snapshot.providerErrors,
+        ...(budget?.rateLimitErrors === undefined ? {} : { rateLimitErrors: budget.rateLimitErrors }),
         modelErrors: provider ? snapshot.modelErrors : attempts, retryNotBefore: exhausted ? 0 : retryDeadline(now, delay),
         ...(!exhausted ? providerWait : {}), messages };
     }

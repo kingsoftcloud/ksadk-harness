@@ -61,11 +61,11 @@ test('a host embeds the engine view and relays events; the view renders the time
     // After tool work, the normal model request can enter a visible backoff.
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [
       e(9, 'effect.settled', { category: 'model', title: 'request' }),
-      e(10, 'model.retry_scheduled', { retryAt: Date.now() + 5000, attempt: 2, httpStatus: 429 }),
+      e(10, 'model.retry_scheduled', { retryAt: Date.now() + 5000, attempt: 4, httpStatus: 429 }),
     ]);
     const backoff = frame.getByTestId('model-backoff');
     const countdown = frame.getByTestId('model-retry-countdown');
-    await backoff.getByText(/第 2 次重试|Attempt 2/).waitFor();
+    await backoff.getByText(/第 4 次重试|Attempt 4/).waitFor();
     assert.notEqual(await backoff.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'none');
     const firstLabel = await countdown.textContent();
     assert.match(firstLabel, /[1-5] 秒后|in [1-5]s/);
@@ -73,14 +73,14 @@ test('a host embeds the engine view and relays events; the view renders the time
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [
       e(11, 'effect.prepared', { category: 'model', title: 'request', retry: true }),
     ]);
-    await frame.getByTestId('model-retry').getByText(/第 2 次重试|Attempt 2/).waitFor();
+    await frame.getByTestId('model-retry').getByText(/第 4 次重试|Attempt 4/).waitFor();
     await countdown.waitFor({ state: 'detached' });
     // A compaction request has its own retry sequence and stage label.
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [
       e(12, 'effect.settled', { category: 'model', title: 'request' }),
-      e(13, 'model.retry_scheduled', { retryAt: Date.now() + 5000, attempt: 1, httpStatus: 429, purpose: 'compaction' }),
+      e(13, 'model.retry_scheduled', { retryAt: Date.now() + 5000, attempt: 10, httpStatus: 429, purpose: 'compaction' }),
     ]);
-    await backoff.getByText(/上下文压缩.*第 1 次重试|Context compaction.*Attempt 1/).waitFor();
+    await backoff.getByText(/上下文压缩.*第 10 次重试|Context compaction.*Attempt 10/).waitFor();
     await countdown.waitFor();
     // Replaying an overlapping batch must not duplicate anything.
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [

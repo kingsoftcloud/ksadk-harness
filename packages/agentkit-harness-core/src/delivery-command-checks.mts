@@ -1,6 +1,7 @@
 import type { Message, ToolCall } from './contracts.mjs';
 
 type CommandCheck = { command: string; cwd: string; exitCode: number };
+type CommandObservation = { check: CommandCheck; directLocalLauncher: boolean; fallbackCommand?: string };
 
 // Recognize explicit check invocations. Shell pipelines and arbitrary command
 // chains can hide a failing exit code, so their outer status cannot qualify.
@@ -12,7 +13,7 @@ const checkRunners = [
 ];
 const explicitExit = /^([^;&|<>\r\n]+)[ \t]+>[ \t]*[\w./-]+[ \t]+2>&1[ \t]*;[ \t]*echo "EXIT=\$\?"(?:[ \t]*;[^\r\n]*)?$/;
 
-function observedCheck(call: ToolCall, message: Message): CommandCheck | null {
+function observedCheck(call: ToolCall, message: Message): CommandObservation | null {
   const value = call.arguments.command;
   if (typeof value !== 'string' || value.length > 4096 || call.arguments.background === true
     || message.toolOutcome && message.toolOutcome !== 'ok') return null;
@@ -33,13 +34,30 @@ function observedCheck(call: ToolCall, message: Message): CommandCheck | null {
     : receipt.exit_code;
   if (!Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255) return null;
   const cwd = cd?.[1] ?? (typeof call.arguments.cwd === 'string' ? call.arguments.cwd : '.');
-  return { command, cwd, exitCode };
+  const directLocalLauncher = !captured && receipt.backend === 'sandbox/local_process'
+    && call.arguments.env == null && call.arguments.sandbox_permissions == null;
+  const observation: CommandObservation = { check: { command, cwd, exitCode }, directLocalLauncher };
+  // A failed assertion and a missing launcher are different. Only retire a
+  // shell-confirmed launcher failure after the same check actually ran.
+  if (exitCode === 127 && directLocalLauncher) {
+    const match = /^(python3?)([ \t]+-m[ \t]+pytest(?:[ \t].*)?)$/.exec(command);
+    const missing = typeof receipt.stderr === 'string'
+      ? /^(?:\/[^:\r\n]+\/)?bash:(?: line \d+:)? (python3?): command not found\r?\n?$/.exec(receipt.stderr)
+      : null;
+    if (match && missing?.[1] === match[1]) {
+      observation.fallbackCommand = (match[1] === 'python' ? 'python3' : 'python') + match[2];
+    }
+  }
+  return observation;
 }
 
 /** These are repair signals from committed tool results. They never qualify
  * formal acceptance or infer a failed check from assistant prose. */
 export function failedDeliveryCommands(messages: Message[]): CommandCheck[] {
-  const pending = new Map<string, ToolCall>(), latest = new Map<string, CommandCheck>();
+  const pending = new Map<string, ToolCall>();
+  const latest = new Map<string, { observation: CommandObservation; order: number }>();
+  const commandKey = (cwd: string, command: string) => JSON.stringify([cwd, command]);
+  let order = 0;
   for (const message of messages) {
     // A fresh turn may point at another task, even in the same workspace.
     // Durable resume of the current Run retains these original messages.
@@ -50,9 +68,21 @@ export function failedDeliveryCommands(messages: Message[]): CommandCheck[] {
       const call = pending.get(message.callId);
       if (!call) continue;
       pending.delete(message.callId);
-      const check = observedCheck(call, message);
-      if (check) latest.set(JSON.stringify([check.cwd, check.command]), check);
+      const observation = observedCheck(call, message);
+      if (observation) {
+        const { cwd, command } = observation.check;
+        latest.set(commandKey(cwd, command), { observation, order: order++ });
+      }
     }
   }
-  return [...latest.values()].filter(check => check.exitCode !== 0).slice(-8);
+  const failures = [];
+  for (const entry of latest.values()) {
+    const { check, fallbackCommand } = entry.observation;
+    if (check.exitCode === 0) continue;
+    const fallback = fallbackCommand ? latest.get(commandKey(check.cwd, fallbackCommand)) : undefined;
+    if (fallback && fallback.order > entry.order && fallback.observation.directLocalLauncher
+      && fallback.observation.check.exitCode === 0) continue;
+    failures.push(check);
+  }
+  return failures.slice(-8);
 }

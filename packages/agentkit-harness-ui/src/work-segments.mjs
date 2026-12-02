@@ -55,3 +55,13 @@ export function interruptedWorkLabel(state, locale) {
     return zh ? '已中断：浏览器会话不可用' : 'Interrupted: browser session unavailable';
   return zh ? '任务已中断' : 'Task interrupted';
 }
+
+export function unverifiedWorkLabel(state, locale) {
+  if (state.taskState !== 'unverified') return null;
+  const zh = String(locale ?? '').startsWith('zh');
+  if (state.verificationRequired || state.taskReason === 'required_verification_incomplete')
+    return zh ? '验收未完成' : 'Verification incomplete';
+  if (state.taskReason === 'verification_report_missing')
+    return zh ? '未提供验收报告' : 'No verification report';
+  return null;
+}

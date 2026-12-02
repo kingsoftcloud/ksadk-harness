@@ -213,7 +213,13 @@ export function createSessionTaskProjector({ sessionId } = {}) {
       const reason = data.reason;
       if (replies.has(turn)) replies.set(turn, { ...replies.get(turn), time: event.time, seq: event.seq,
         branchable: reason?.kind === 'completed' });
-      if (engine?.terminal && (task.finalAnswerId || !finalAnswers.get(turn) || reason?.kind !== 'completed')) return;
+      if (engine?.terminal) {
+        const finalAnswerId = finalAnswers.get(turn);
+        if (!task.finalAnswerId && finalAnswerId && reason?.kind === 'completed'
+          && ['completed', 'unverified'].includes(task.taskState) && !task.verificationRequired)
+          tasks.set(turn, { ...task, finalAnswerId });
+        return;
+      }
       if (engine && task.taskState === 'paused' && task.taskReason === 'provider_unavailable' && reason?.kind === 'error') return;
       const interruption = reason?.kind === 'error' && typeof reason.error?.code === 'string'
         && Object.hasOwn(nativeInterruptionMessages, reason.error.code) ? nativeInterruptionMessages[reason.error.code] : null;

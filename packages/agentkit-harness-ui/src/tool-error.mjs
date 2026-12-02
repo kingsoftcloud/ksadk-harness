@@ -15,6 +15,7 @@ const summaries = {
   snippet_not_found: '找不到要替换的原文片段',
   ambiguous_edit: '原文匹配次数与预期不符',
   command_evidence_incomplete: '命令回执尚不完整，需要核对执行结果',
+  background_command_not_owned: '当前任务无法读取这条后台命令的输出',
   studio_native_browser_unavailable: '本地浏览器不可用，尚未完成网页验证',
   child_capability_unavailable: '该子智能体缺少任务所需工具，尚未启动',
   child_capability_request_invalid: '子任务所需工具声明无效，尚未启动',

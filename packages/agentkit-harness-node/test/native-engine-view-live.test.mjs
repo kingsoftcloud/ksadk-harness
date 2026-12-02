@@ -52,10 +52,12 @@ test('a host embeds the engine view and relays events; the view renders the time
     ]);
     const compaction = frame.getByTestId('model-compaction');
     await compaction.getByText(/正在压缩上下文|Compacting context/).waitFor();
-    assert.equal(await compaction.locator('.harness-shimmer').evaluate(el => getComputedStyle(el).animationName), 'harness-shimmer');
+    const textColor = locator => locator.evaluate(el => getComputedStyle(el).color);
+    const compactionLabel = compaction.getByTestId('model-activity-label');
+    assert.notEqual(await textColor(compactionLabel), 'rgba(0, 0, 0, 0)');
     assert.equal(await compaction.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'harness-retry-blink');
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    assert.equal(await compaction.locator('.harness-shimmer').evaluate(el => getComputedStyle(el).animationName), 'none');
+    assert.notEqual(await textColor(compactionLabel), 'rgba(0, 0, 0, 0)');
     assert.equal(await compaction.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'none');
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     // After tool work, the normal model request can enter a visible backoff.
@@ -66,6 +68,13 @@ test('a host embeds the engine view and relays events; the view renders the time
     const backoff = frame.getByTestId('model-backoff');
     const countdown = frame.getByTestId('model-retry-countdown');
     await backoff.getByText(/第 4 次重试|Attempt 4/).waitFor();
+    const backoffLabel = backoff.getByTestId('model-activity-label');
+    await backoffLabel.getByText(/网关限流|Gateway rate limited/).waitFor();
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => window.send({ type: 'theme', theme }), theme);
+      await frame.locator(`[data-theme="${theme}"]`).waitFor();
+      assert.notEqual(await textColor(backoffLabel), 'rgba(0, 0, 0, 0)');
+    }
     assert.notEqual(await backoff.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'none');
     const firstLabel = await countdown.textContent();
     assert.match(firstLabel, /[1-5] 秒后|in [1-5]s/);
@@ -73,7 +82,9 @@ test('a host embeds the engine view and relays events; the view renders the time
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [
       e(11, 'effect.prepared', { category: 'model', title: 'request', retry: true }),
     ]);
-    await frame.getByTestId('model-retry').getByText(/第 4 次重试|Attempt 4/).waitFor();
+    const retry = frame.getByTestId('model-retry');
+    await retry.getByText(/第 4 次重试|Attempt 4/).waitFor();
+    assert.notEqual(await textColor(retry.getByTestId('model-activity-label')), 'rgba(0, 0, 0, 0)');
     await countdown.waitFor({ state: 'detached' });
     // A compaction request has its own retry sequence and stage label.
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [

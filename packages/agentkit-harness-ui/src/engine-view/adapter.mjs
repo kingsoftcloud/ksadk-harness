@@ -26,6 +26,7 @@ function outcomeOf(event) {
   if (event.title === "failed" || event.status === "failed") return "failed";
   if (["canceled", "cancelled"].includes(event.title) || ["canceled", "cancelled"].includes(event.status)) return "cancelled";
   if (event.status === "verified") return "completed";
+  if (event.status === "partial") return "unverified";
   if (OUTCOMES.has(event.status)) return event.status;
   return event.title === "completed" ? "completed" : "unverified";
 }
@@ -115,6 +116,7 @@ export function engineEventToTimeline(event, { runId = "run", time, startedAt = 
       if (event.title === "interrupted") return [{ v, id: id("finished"), type: "task.finished",
         outcome: "unverified", executionState: "interrupted", endedAt: time, reason: event.reason }];
       return [...out, { v, id: id("finished"), type: "task.finished", outcome: outcomeOf(event), endedAt: time,
+        ...(event.requiredVerification === true ? { verificationRequired: true } : {}),
         ...(out.length ? { finalAnswerId: itemId } : {}), ...(event.reason ? { reason: event.reason } : {}),
         ...(text(event.modelError) ? { error: event.modelError } : {}) }];
     }

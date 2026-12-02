@@ -125,6 +125,31 @@ test('a test failure in a committed command receipt routes an early draft back t
   assert.equal(readFileSync(run.file, 'utf8'), 'fixed');
 });
 
+test('a missing Python launcher followed by a passing equivalent pytest command does not reopen delivery', async t => {
+  const missing = 'python -m pytest -q', passing = 'python3 -m pytest -q';
+  const commandTool = tool({ name: 'run_command', readOnly: false, concurrentSafe: false });
+  const run = setup(t, { noVerifier: true,
+    options: { tools: [write, commandTool, ...todoToolDefinitions()], todoPolicy: 'session-todos/v1', deliveryReviewPolicy: null },
+    script: [call('write'), call('run_command', 'missing-python', { command: missing }),
+      call('run_command', 'passing-pytest', { command: passing }), final('The test suite passed.')] });
+  const execute = run.ports.tools.execute;
+  run.ports.tools.execute = async request => {
+    if (request.call.name !== 'run_command') return execute(request);
+    const failed = request.call.callId === 'missing-python';
+    return { status: 'ok', content: { ok: true, backend: 'sandbox/local_process', status: failed ? 'failed' : 'completed',
+      command: request.call.arguments.command, exit_code: failed ? 127 : 0, evidence_incomplete: false,
+      stderr: failed ? '/bin/bash: python: command not found\n' : '', stdout: failed ? '' : '21 passed\n' } };
+  };
+  const result = await run.worker().runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.outcome, 'unverified');
+  assert.equal(result.reason, 'verification_report_missing');
+  assert.equal(result.finalText, 'The test suite passed.');
+  assert.equal(result.repairs, 0);
+  assert.equal(run.requests.length, 4);
+  assert.deepEqual(run.effects.map(effect => effect.callId), ['write']);
+});
+
 for (const sqlite of [false, true]) {
   const backend = sqlite ? 'sqlite' : 'memory';
   test(`${backend}: private diagnosis repairs actual files but never supplies human acceptance`, async t => {

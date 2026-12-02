@@ -22,7 +22,7 @@ import { renderTool, subagentRoleColors } from "./renderers.mjs";
 import { isRetryableEditFailure } from "./tool-error.mjs";
 import { toolIdentity } from "./tool-identity.mjs";
 import { activityGroups, activityGroupSummary } from './activity-groups.mjs';
-import { conversationWorkSegments, completedWorkLabel, interruptedWorkLabel } from './work-segments.mjs';
+import { conversationWorkSegments, completedWorkLabel, interruptedWorkLabel, unverifiedWorkLabel } from './work-segments.mjs';
 
 export const ELEMENT = Symbol.for("agentkit.harness-ui.element");
 
@@ -186,8 +186,12 @@ function timelineList(state, items, opts) {
       && isRetryableEditFailure(item.error))) : items;
   const segments = conversationWorkSegments(state, transcript);
   const lastHistory = segments.findLastIndex(segment => segment.collapsible);
+  const lastDuration = segments.findLastIndex(segment => segment.showDuration);
   const interrupted = interruptedWorkLabel(state, opts.locale);
+  const unverified = unverifiedWorkLabel(state, opts.locale);
   for (const [index, segment] of segments.entries()) {
+    const verification = unverified && index === lastDuration
+      ? h('span', { 'data-testid': 'work-verification-status' }, `· ${unverified}`) : null;
     const showModelActivity = modelActive && index === segments.length - 1
       && !segment.process.some(item => item.streaming && ["text", "thought", "tool-preview"].includes(item.kind));
     kids.push(...renderTimelineItems(segment.inputs, opts));
@@ -197,11 +201,12 @@ function timelineList(state, items, opts) {
         h('summary', { className: 'harness-work-history-summary', 'data-testid': 'work-history-toggle' },
           h('span', {}, completedWorkLabel(state, opts.locale)),
           index === lastHistory && interrupted ? h('span', { 'data-testid': 'work-history-interruption' }, `· ${interrupted}`) : null,
+          verification,
           chevronIcon('harness-work-history-chevron')),
         open ? h('div', { className: 'harness-work-items harness-work-history-content', 'data-testid': 'work-history-content' },
           ...renderTimelineItems(segment.process, opts)) : null));
     } else if (segment.showDuration) kids.push(h('div', { className: 'harness-work-history-summary harness-work-duration', 'data-testid': 'work-duration' },
-      completedWorkLabel(state, opts.locale)));
+      h('span', {}, completedWorkLabel(state, opts.locale)), verification));
     else if (segment.process.length || showModelActivity) kids.push(h('div', { className: 'harness-work-items', 'data-testid': 'work-process' },
       ...renderTimelineItems(segment.process, opts, state.taskState === 'running'
         && index === segments.length - 1 && segment.following.length === 0),
@@ -294,7 +299,7 @@ function modelActivity(opts, state) {
     return h('div', { className: 'harness-thought-summary harness-model-activity', role: 'status',
       'data-testid': 'model-backoff', 'data-retry-at': retryAt },
       brainIcon('harness-thought-icon'),
-      h('span', {}, h('span', { className: 'harness-shimmer' }, stage + label), number),
+      h('span', {}, h('span', { 'data-testid': 'model-activity-label' }, stage + label), number),
       h('span', { 'data-testid': 'model-retry-countdown', 'data-retry-at': retryAt, 'data-retry-language': zh ? 'zh' : 'en' }),
       h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' }));
   }
@@ -309,7 +314,7 @@ function modelActivity(opts, state) {
     "data-testid": compacting ? "model-compaction" : retry ? "model-retry" : "model-thinking" },
     brainIcon("harness-thought-icon"),
     h("span", { className: "harness-thought-label harness-thought-label-streaming" },
-      h('span', { className: 'harness-shimmer' }, label), number),
+      h('span', compacting || retry ? { 'data-testid': 'model-activity-label' } : { className: 'harness-shimmer' }, label), number),
     compacting || retry ? h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' }) : null);
 }
 

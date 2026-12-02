@@ -48,6 +48,22 @@ test("failures, pauses and unknown events map conservatively", () => {
   assert.equal(engineEventsToTimeline([e(1, "run.terminal", { title: "completed", status: "unverified" })])[0].outcome, "unverified");
 });
 
+test("completed execution keeps missing or incomplete verification visible", () => {
+  const transcript = [e(1, "run.started"), e(2, "model.completed", { title: "initial_plan", detail: "Verify the result." })];
+  const replay = terminal => reduceAll(initialState(), engineEventsToTimeline([
+    ...transcript, e(3, "run.terminal", { title: "completed", ...terminal }),
+  ]));
+  const view = state => JSON.stringify(buildViewModel(state, { locale: "zh-CN" }));
+  const missing = replay({ status: "unverified", reason: "verification_report_missing", detail: "Created out.txt." });
+  assert.match(view(missing), /未提供验收报告/);
+  assert.match(view(missing), /Created out.txt\./);
+  const partial = replay({ status: "partial", requiredVerification: true, reason: "required_verification_incomplete" });
+  assert.equal(partial.taskOutcome, "unverified");
+  assert.equal(partial.verificationRequired, true);
+  assert.match(view(partial), /验收未完成/);
+  assert.doesNotMatch(view(replay({ status: "verified", requiredVerification: true, detail: "Verified." })), /work-verification-status/);
+});
+
 test("the model request shows a thinking indicator only while it is pending", () => {
   let state = reduceAll(initialState(), [
     ...engineEventsToTimeline([e(1, "run.started")]),

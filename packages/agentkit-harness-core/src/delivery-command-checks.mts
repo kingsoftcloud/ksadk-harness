@@ -34,7 +34,7 @@ function observedCheck(call: ToolCall, message: Message): CommandObservation | n
     : receipt.exit_code;
   if (!Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255) return null;
   const cwd = cd?.[1] ?? (typeof call.arguments.cwd === 'string' ? call.arguments.cwd : '.');
-  const directLocalLauncher = !captured && receipt.backend === 'sandbox/local_process'
+  const directLocalLauncher = !cd && !captured && receipt.backend === 'sandbox/local_process'
     && call.arguments.env == null && call.arguments.sandbox_permissions == null;
   const observation: CommandObservation = { check: { command, cwd, exitCode }, directLocalLauncher };
   // A failed assertion and a missing launcher are different. Only retire a

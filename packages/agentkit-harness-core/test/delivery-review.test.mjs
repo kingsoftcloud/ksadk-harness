@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { NativeKernel, MemoryRunStore, emptyUsage, canonical, configure, reduceDeliveryReview, reviewSubject,
   projectSessionHistory, scheduleDeliveryReview, reduceCommand, todoToolDefinitions } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
+import { failedDeliveryCommands } from '../dist/delivery-command-checks.mjs';
 import { fixture, tool, scope, digest, acceptance, verificationReport } from './fixtures.mjs';
 
 const write = tool({ name: 'write', readOnly: false, concurrentSafe: false });
@@ -148,6 +149,24 @@ test('a missing Python launcher followed by a passing equivalent pytest command 
   assert.equal(result.repairs, 0);
   assert.equal(run.requests.length, 4);
   assert.deepEqual(run.effects.map(effect => effect.callId), ['write']);
+});
+
+test('relative cd does not equate pytest invocations from different tool directories', () => {
+  const attempts = [
+    { command: 'cd tests && python -m pytest -q', cwd: 'package-a', exitCode: 127 },
+    { command: 'cd tests && python3 -m pytest -q', cwd: 'package-b', exitCode: 0 },
+  ];
+  const messages = attempts.flatMap(({ command, cwd, exitCode }, index) => {
+    const callId = String(index);
+    return [
+      { role: 'assistant', content: '', toolCalls: [{ callId, name: 'run_command', arguments: { command, cwd } }] },
+      { role: 'tool', callId, name: 'run_command', content: JSON.stringify({
+        ok: true, backend: 'sandbox/local_process', command, exit_code: exitCode, evidence_incomplete: false,
+        stderr: exitCode ? '/bin/bash: python: command not found\n' : '',
+      }) },
+    ];
+  });
+  assert.deepEqual(failedDeliveryCommands(messages), [{ command: 'python -m pytest -q', cwd: 'tests', exitCode: 127 }]);
 });
 
 for (const sqlite of [false, true]) {

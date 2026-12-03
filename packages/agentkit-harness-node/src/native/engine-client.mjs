@@ -80,6 +80,7 @@ export function connectEngine({ input, output, onApproveTool, onCallTool, onRead
       call('run/events', { runId, cursor, waitMs, thinkingCursor, toolDraftCursor, textCursor }),
     resume: runId => call('run/resume', { runId }),
     guide: (runId, inputId, text) => call('run/guide', { runId, inputId, text }),
+    guideBatch: (runId, inputs) => call('run/guide-batch', { runId, inputs }),
     cancel: runId => call('run/cancel', { runId }),
     view: () => call('ui/view'),
     shutdown: () => call('shutdown'),

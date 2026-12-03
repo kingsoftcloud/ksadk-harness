@@ -51,6 +51,7 @@ const THINKING_PAGE_CHARS = 8192;
 const THINKING_HISTORY_CHARS = 128 * 1024;
 const METHODS = ['initialize', 'run/start', 'run/status', 'run/events', 'run/resume', 'run/guide', 'run/cancel', 'ui/view', 'shutdown'];
 const DURABLE_APPROVAL_METHOD = 'run/approve';
+const GUIDE_BATCH_METHOD = 'run/guide-batch';
 const HOST_OBSERVATIONS_METHOD = 'run/host-observations';
 const ERRORS = { parse: -32700, request: -32600, method: -32601, params: -32602, internalError: -32603,
   notInitialized: -32010, runNotFound: -32011, runBusy: -32012 };
@@ -377,6 +378,17 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
     active.set(runId, { controller, done });
     reportActivity();
   };
+  function guidanceCommands(record, runId, inputs, coalesce = false) {
+    const original = new Map(runtime.load(runId).commands.map(row => [row.command.commandId, row.command]));
+    return inputs.map(({ inputId, text: input }) => {
+      const previous = original.get(inputId)?.payload;
+      // Replaying an admitted input must preserve the revision and delivery mode.
+      return { commandId: inputId, kind: 'guide', payload: {
+        text: input, expectedGoalRevision: previous?.expectedGoalRevision ?? record.snapshot.goalRevision,
+        ...((previous ? previous.coalesce : coalesce) ? { coalesce: true } : {}),
+      } };
+    });
+  }
   const lookup = runId => {
     try { return runtime.authority(runId); }
     catch (error) {
@@ -452,12 +464,12 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
         assignedRoles = roles;
       }
       return { protocolVersion: ENGINE_PROTOCOL, engine: { name: '@kingsoftcloud/agentkit-harness-node', version: packageVersion(), ...runtime.info() },
-        capabilities: { methods: detachOnShutdown ? [...METHODS, DURABLE_APPROVAL_METHOD,
-          ...(host.services.toolEffects ? [HOST_OBSERVATIONS_METHOD] : [])] : METHODS,
+        capabilities: { methods: [...METHODS, ...(runtime.submitGuidanceBatch ? [GUIDE_BATCH_METHOD] : []),
+          ...(detachOnShutdown ? [DURABLE_APPROVAL_METHOD, ...(host.services.toolEffects ? [HOST_OBSERVATIONS_METHOD] : [])] : [])],
           eventSchema: ENGINE_EVENT_SCHEMA, liveThinking: true, liveToolDrafts: true, liveText: true, hostServices: ['approvals', 'tools'],
           approvals: host.services.durableApprovals ? 'durable' : host.services.approvals ? 'host' : startup.approval,
           hostTools: host.services.tools, toolPolicy: ENGINE_TOOL_POLICY, executionPolicy: ENGINE_EXECUTION_POLICY,
-          ...(detachOnShutdown ? { scopedHostRequests: true } : {}),
+          ...(detachOnShutdown ? { scopedHostRequests: true, livePermissionApprovals: true } : {}),
           ...(studioChildRoles ? { sessionChildRoles: 'agentkit.session-child-roles/v1' } : {}),
           ...(host.services.context ? { hostContext: ENGINE_CONTEXT } : {}),
           ...(host.services.hooks ? { hostHooks: ENGINE_HOOKS } : {}),
@@ -595,11 +607,21 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
       if (record.configuration.guidancePolicy !== 'boundary-guide/v1') return { status: 'unsupported' };
       if (!/^guide-[a-f0-9]{64}$/.test(inputId ?? '') || !text(input) || input.length > 32768)
         throw rpcError(ERRORS.params, 'invalid run guidance');
-      // Recover the revision from the original command when its reply was
-      // lost. The store still checks that replay uses identical input.
-      const previous = runtime.load(runId).commands.find(row => row.command.commandId === inputId);
-      return runtime.submit(runId, { commandId: inputId, kind: 'guide',
-        payload: { text: input, expectedGoalRevision: previous?.command.payload.expectedGoalRevision ?? record.snapshot.goalRevision } });
+      const [command] = guidanceCommands(record, runId, [{ inputId, text: input }]);
+      return runtime.submit(runId, command);
+    },
+    async [GUIDE_BATCH_METHOD](params) {
+      const record = requireRun(params);
+      if (!runtime.submitGuidanceBatch || record.configuration.guidancePolicy !== 'boundary-guide/v1')
+        return { status: 'unsupported' };
+      const { runId, inputs } = params;
+      if (!Array.isArray(inputs) || !inputs.length || inputs.length > 8
+        || inputs.some(item => !/^guide-[a-f0-9]{64}$/.test(item?.inputId ?? '') || !text(item?.text))
+        || new Set(inputs.map(item => item.inputId)).size !== inputs.length
+        || inputs.reduce((total, item) => total + item.text.length, 0) > 32768)
+        throw rpcError(ERRORS.params, 'invalid run guidance batch');
+      const commands = guidanceCommands(record, runId, inputs, true);
+      return { items: runtime.submitGuidanceBatch(runId, commands) };
     },
     async [DURABLE_APPROVAL_METHOD](params) {
       requireRun(params);

@@ -322,8 +322,9 @@ button.harness-tool-summary { border: 0; background: none; color: inherit; font:
 .harness-delivery-menu { position: relative; }
 .harness-delivery-menu summary { display: flex; align-items: center; height: 28px; box-sizing: border-box; cursor: pointer; list-style: none; }
 .harness-delivery-menu summary::-webkit-details-marker { display: none; }
-.harness-delivery-menu a { position: absolute; z-index: 1; inset-inline-end: 0; margin-top: 4px; width: max-content;
-  background: var(--color-popover, Canvas); }
+.harness-delivery-menu-options { position: absolute; z-index: 1; inset-inline-end: 0; margin-top: 4px; width: max-content;
+  display: grid; gap: 4px; padding: 4px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: 8px; background: var(--color-popover, Canvas); }
 .harness-delivery-changes { margin-top: 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
   border-radius: 10px; background: color-mix(in srgb, currentColor 6%, transparent); font-size: var(--ui-font-size, 14px); }
 .harness-delivery-changes summary { padding: 10px 12px; cursor: pointer; }

@@ -411,6 +411,28 @@ test('responses: invalid argument JSON becomes a non-executable tool call', asyn
   looseEqual(result.toolCalls[0].arguments, {});
 });
 
+test('responses reconciles a repeated opening prefix without allowing conflicting final arguments', async t => {
+  for (const mode of ['arguments-done', 'item-done', 'response-done', 'conflict']) await t.test(mode, async () => {
+    const added = fcallAdded(0, 'fc-1', 'call-1', 'read');
+    added.item.arguments = '{"';
+    const args = '{"path":"a.py"}';
+    const final = mode === 'conflict' ? '{"path":"b.py"}' : args;
+    const item = { ...added.item, arguments: final };
+    const frames = [rcreated(), added, fcallArgsDelta(0, 'fc-1', '{"'), fcallArgsDelta(0, 'fc-1', args.slice(2))];
+    if (mode === 'arguments-done' || mode === 'conflict') frames.push(fcallArgsDone(0, 'fc-1', final));
+    if (mode !== 'response-done') frames.push(fcallDone(0, item));
+    frames.push(rcompleted('resp-1', 'fake-model', undefined, [item]));
+    const { result } = await collect(() => ({ headers: SSE_HEADERS, body: frames.map(sse) }), makeRequest());
+    if (mode === 'conflict') {
+      assert.equal(result.failureDiagnostic.code, 'envelope_invalid');
+      assert.deepEqual(result.toolCalls, []);
+    } else {
+      assert.equal(result.kind, 'tool_calls');
+      looseEqual(result.toolCalls[0].arguments, { path: 'a.py' });
+    }
+  });
+});
+
 test('responses: duplicate keys in streamed tool args become non-executable', async () => {
   const handler = () => ({ status: 200, headers: SSE_HEADERS, body: [
     sse(rcreated()),

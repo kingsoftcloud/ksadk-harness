@@ -18,6 +18,13 @@
   sent to the model. Preserve paging handles after completion, including the task ID and
   output cursors. Workspace results, external tool payloads, and stored receipts are preserved.
 
+## 0.0.46
+
+- Reconcile repeated Responses argument prefixes against the sealed tool call.
+- Apply queued text guidance in order at the first safe model boundary, without replaying tools or sending superseded requests.
+- Expose the origin of desktop approval requirements for permission changes inside a running task.
+- Show runnable HTML deliveries with a sidebar preview and a copyable browser link.
+
 ## 0.0.45
 
 - Continue delivery after a later, equivalent local pytest command succeeds when the earlier launcher was missing.

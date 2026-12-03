@@ -99,8 +99,8 @@ export function pendingCommands(record: Pick<StoredRun, 'commands'>): RunCommand
   return record.commands.filter(row => !row.consumed).map(row => copy(row.command))
     .sort((a, b) => commandPriority[b.kind] - commandPriority[a.kind]);
 }
-export function runnableCommands(record: Pick<StoredRun, 'commands' | 'snapshot' | 'configuration'>): RunCommand[] {
-  return pendingCommands(record).filter(command => guidanceRunnable(record.snapshot, command, record.configuration));
+export function runnableCommands(record: Pick<StoredRun, 'commands' | 'snapshot' | 'configuration'>, pending: EffectIntent | null = null): RunCommand[] {
+  return pendingCommands(record).filter(command => guidanceRunnable(record.snapshot, command, record.configuration, pending));
 }
 
 /** Shared invariants for memory, SQLite, and other transactional backends. */
@@ -368,8 +368,8 @@ export class TransactionalRunStore implements RunStore {
       if (!terminal(next.phase)) invariant(unsettled.length <= 1 && (unsettled[0]?.operationKey ?? null) === next.pendingIntent, 'orphaned_effect');
       if (batch.consumedCommandId !== null) invariant(record.commands.some(row =>
         !row.consumed && row.command.commandId === batch.consumedCommandId), 'command_not_pending');
-      if (batch.requireNoPendingCommands) invariant(!runnableCommands(record).some(command =>
-        command.commandId !== batch.consumedCommandId), 'pending_command_conflict');
+      if (batch.requireNoPendingCommands) invariant(!runnableCommands(record, record.intents.find(intent => intent.operationKey === previous.pendingIntent) ?? null)
+        .some(command => command.commandId !== batch.consumedCommandId), 'pending_command_conflict');
       const commands = record.commands.map(row => ({ ...row,
         consumed: row.consumed || terminal(next.phase) || row.command.commandId === batch.consumedCommandId }));
       // Read accepted inbox entries under the same write lock as cancellation.
@@ -427,7 +427,7 @@ export class TransactionalRunStore implements RunStore {
       const intent = record.pendingIntent;
       invariant(intent?.status === 'prepared' && record.snapshot.pendingIntent === operationKey
         && intent.operationKey === operationKey && !record.pendingIntentHasReceipt, 'effect_already_claimed');
-      invariant(runnableCommands(record).length === 0, 'pending_command_conflict');
+      invariant(runnableCommands(record, intent).length === 0, 'pending_command_conflict');
       const running = { ...intent, status: 'running' as const, claimedAtMs: now, claimedFence: lease.fence };
       // A prepared request reserves execution order, not provider usage. Charge
       // its attempt atomically with the claim, including claims lost in a crash.
@@ -441,17 +441,28 @@ export class TransactionalRunStore implements RunStore {
     });
   }
   enqueue(scope: RunScope, runId: string, input: RunCommand): CommandReceipt {
-    const command = copy(input);
-    invariant(command.commandId.trim() && Object.hasOwn(commandPriority, command.kind), 'invalid_command');
-    return this.updateControl<CommandReceipt>(runKey(scope, runId), current => {
-      const record = found(current), existing = record.commands.find(row => row.command.commandId === command.commandId);
-      if (existing) {
-        invariant(canonical(existing.command) === canonical(command), 'command_replay_conflict');
-        return { changes: {}, value: { commandId: command.commandId, status: 'duplicate' as const, reason: null } };
-      }
-      if (terminal(record.snapshot.phase)) return { changes: {}, value: { commandId: command.commandId, status: 'rejected' as const, reason: 'run_terminal' } };
-      return { changes: { commands: [...record.commands, { command, consumed: false }] },
-        value: { commandId: command.commandId, status: 'accepted' as const, reason: null } };
+    return this.enqueueBatch(scope, runId, [input])[0]!;
+  }
+  enqueueBatch(scope: RunScope, runId: string, inputs: RunCommand[]): CommandReceipt[] {
+    const commands = copy(inputs);
+    for (const command of commands)
+      invariant(command.commandId.trim() && Object.hasOwn(commandPriority, command.kind), 'invalid_command');
+    return this.updateControl<CommandReceipt[]>(runKey(scope, runId), current => {
+      const record = found(current);
+      const existing = new Map(record.commands.map(row => [row.command.commandId, row.command]));
+      const accepted: StoredRun['commands'] = [];
+      const value = commands.map((command): CommandReceipt => {
+        const previous = existing.get(command.commandId);
+        if (previous) {
+          invariant(canonical(previous) === canonical(command), 'command_replay_conflict');
+          return { commandId: command.commandId, status: 'duplicate', reason: null };
+        }
+        if (terminal(record.snapshot.phase)) return { commandId: command.commandId, status: 'rejected', reason: 'run_terminal' };
+        existing.set(command.commandId, command);
+        accepted.push({ command, consumed: false });
+        return { commandId: command.commandId, status: 'accepted', reason: null };
+      });
+      return { changes: accepted.length ? { commands: [...record.commands, ...accepted] } : {}, value };
     });
   }
   events(scope: RunScope, runId: string, after = 0) {

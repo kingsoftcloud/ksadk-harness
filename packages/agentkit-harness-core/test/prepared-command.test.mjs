@@ -54,6 +54,32 @@ for (const backend of ['memory', 'sqlite']) {
     assert.equal(store.events(scope, 'run').find(event => event.payload.commandId === 'stale-guidance').payload.reason, 'stale_goal_revision');
   });
 
+  test(`${backend}: inline guidance replaces an unclaimed model request without spending an extra attempt`, async t => {
+    const { store } = setup(t);
+    const { key, lease } = prepared(store, 'model', { guidancePolicy: 'boundary-guide/v1', limits: { maxModelCalls: 1 } });
+    store.enqueue(scope, 'run', { commandId: 'inline-guide', kind: 'guide',
+      payload: { text: newText, expectedGoalRevision: 0 } });
+    assert.throws(() => store.claim(scope, 'run', lease, 1, key), { code: 'pending_command_conflict' });
+    store.release(scope, 'run', lease);
+    const actual = [];
+    const kernel = worker(store, {
+      model: { generate: async request => { actual.push(request); return final(); } },
+      tools: { execute: async () => assert.fail('no tool authorized') },
+    });
+    const result = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.equal(result.usage.modelCalls, 1);
+    assert.equal(actual.length, 1);
+    assert.notEqual(actual[0].operationKey, key);
+    assert.equal(actual[0].messages.at(-1).content, newText);
+    const { receipts, events } = store.load(scope, 'run');
+    assert.deepEqual(receipts.find(receipt => receipt.operationKey === key), {
+      operationKey: key, status: 'not_dispatched',
+      result: { code: 'superseded_before_dispatch', commandId: 'inline-guide', executed: false },
+    });
+    assert.equal(events.filter(event => event.kind === 'input.guidance_applied').length, 1);
+  });
+
   for (const kind of ['guide', 'steer']) test(`${backend}: ${kind} retires a prepared model without spending the only model attempt`, async t => {
     const state = setup(t);
     const { key, lease } = prepared(state.store, 'model', { limits: { maxModelCalls: 1 } });

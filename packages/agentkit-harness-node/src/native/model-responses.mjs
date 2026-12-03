@@ -806,7 +806,25 @@ function createResponsesContent(items, budget) {
 // --- streaming: tool calls (ports model_wire_tools.ResponsesToolCalls) ---
 
 function createWireTool() {
-  return { callId: '', name: '', arguments: '', closed: false, argumentsDone: false };
+  return { callId: '', name: '', arguments: '', openingArguments: '', closed: false, argumentsDone: false };
+}
+
+function reconcileToolArguments(tool, finalArguments, budget) {
+  if (tool.closed || tool.argumentsDone) {
+    if (finalArguments !== tool.arguments) throw new ProtocolError('invalid model frame', 'envelope_invalid');
+    return;
+  }
+  if (finalArguments.startsWith(tool.arguments)) {
+    budget?.tool(tool, finalArguments.slice(tool.arguments.length));
+  } else {
+    // Some compatible servers include a preview on item.added, then stream
+    // the same prefix again. Only accept an exact match to the final snapshot.
+    const opening = tool.openingArguments;
+    if (!opening || !finalArguments.startsWith(opening) || tool.arguments !== opening + finalArguments)
+      throw new ProtocolError('invalid model frame', 'envelope_invalid');
+  }
+  tool.arguments = finalArguments;
+  tool.openingArguments = '';
 }
 
 function pinToolIdentity(tool, item, idName) {
@@ -852,6 +870,7 @@ function createResponsesToolCalls(budget) {
             const arguments_ = optionalText(item.arguments);
             budget?.tool(current, arguments_);
             current.arguments = arguments_;
+            current.openingArguments = arguments_;
           }
           this.calls.set(key, current);
           return null;
@@ -864,13 +883,7 @@ function createResponsesToolCalls(budget) {
         }
         pinToolIdentity(current, item, 'call_id');
         if ('arguments' in item) {
-          const arguments_ = optionalText(item.arguments);
-          if (!arguments_.startsWith(current.arguments)
-            || (current.closed || current.argumentsDone) && arguments_ !== current.arguments) {
-            throw new ProtocolError('invalid model frame', 'envelope_invalid');
-          }
-          budget?.tool(current, arguments_.slice(current.arguments.length));
-          current.arguments = arguments_;
+          reconcileToolArguments(current, optionalText(item.arguments), budget);
         }
         if (current.closed) return null;
         sealTool(current);
@@ -885,10 +898,7 @@ function createResponsesToolCalls(budget) {
           budget?.tool(current, delta);
           current.arguments += delta;
         } else {
-          const arguments_ = optionalText(event.arguments);
-          if (!arguments_.startsWith(current.arguments)) throw new ProtocolError('invalid model frame', 'envelope_invalid');
-          budget?.tool(current, arguments_.slice(current.arguments.length));
-          current.arguments = arguments_;
+          reconcileToolArguments(current, optionalText(event.arguments), budget);
           current.argumentsDone = true;
         }
       }
@@ -909,10 +919,6 @@ function createResponsesToolCalls(budget) {
         const key = identityOf(item.id);
         if (seen.has(key)) throw new ProtocolError('invalid model frame', 'envelope_invalid');
         seen.add(key);
-        const current = this.calls.get(key);
-        if (current != null && !current.closed && current.arguments) {
-          if (!item.arguments.startsWith(current.arguments)) throw new ProtocolError('invalid model frame', 'envelope_invalid');
-        }
         const tool = this.accept({ type: 'response.output_item.done', item, output_index: index });
         if (tool != null) completed.push(tool);
       }

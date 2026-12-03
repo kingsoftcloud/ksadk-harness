@@ -1033,6 +1033,7 @@ export function createNativeWorkspaceTools({
           throw e;
         }
         if (decision === 'deny') return { status: 'error', content: { code: 'policy_denied' } };
+        if (request.definition?.approvalPolicy === 'durable-preflight/v1' && decision?.status === 'error') return decision;
         if (request.definition?.approvalPolicy === 'durable-preflight/v1' && decision?.status === 'approval_required'
           && decision.approvalPolicy === request.definition.approvalPolicy && typeof decision.interactionId === 'string') return decision;
         if (decision === 'approval_required') {

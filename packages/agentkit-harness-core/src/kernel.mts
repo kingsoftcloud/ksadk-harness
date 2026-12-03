@@ -53,6 +53,13 @@ import type { BackgroundCommandObservation, BackgroundCommandRequest } from './b
 import { toolResourceUsageFacts, unknownToolResourceUsageFacts } from './tool-resource-usage.mjs';
 import { deliverySummaryAllowed, deliveryTaskMessages, wallBudgetStop } from './deadline-delivery.mjs';
 
+export interface RunTiming {
+  runId: string;
+  stage: 'state_read' | 'plan' | 'claim' | 'commit' | 'effect' | 'retry_wait' | 'tool_preflight' | 'tool_execution';
+  durationMs: number;
+  effect?: EffectIntent['kind'];
+}
+
 export interface KernelOptions {
   policyModules?: readonly NativePolicyModule[];
   store: RunStore; ports: NativePorts; owner: string;
@@ -61,6 +68,8 @@ export interface KernelOptions {
   onStream?: (identity: PortContext, event: ModelStreamEvent, record: ModelStreamRecord) => void;
   /** Await durable event delivery before dispatching another effect. Failure leaves the ledger resumable. */
   onCheckpoint?: (snapshot: RunSnapshot) => Promise<void>;
+  onTiming?: (timing: RunTiming) => void;
+  yieldToHost?: () => Promise<void>;
 }
 /** Durable, single-owner driver. Host ports receive no writable ledger capability. */
 export class NativeKernel {
@@ -74,6 +83,8 @@ export class NativeKernel {
   private readonly random: () => number;
   private readonly onStream: NonNullable<KernelOptions['onStream']>;
   private readonly onCheckpoint: KernelOptions['onCheckpoint'];
+  private readonly onTiming: KernelOptions['onTiming'];
+  private readonly yieldToHost: NonNullable<KernelOptions['yieldToHost']>;
   private readonly active = new Map<string, AbortController>();
   private readonly retryWaiters = new Map<string, () => void>();
   private readonly clockAnchors = new Map<string, number>();
@@ -86,6 +97,17 @@ export class NativeKernel {
     this.monotonicNow = options.monotonicNow ?? options.now ?? (() => performance.now());
     this.onStream = options.onStream ?? (() => {});
     this.onCheckpoint = options.onCheckpoint;
+    this.onTiming = options.onTiming;
+    this.yieldToHost = options.yieldToHost ?? (() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+  }
+  private startTiming(runId: string, stage: RunTiming['stage'], effect?: EffectIntent['kind']): (() => void) | undefined {
+    const observe = this.onTiming;
+    if (!observe) return undefined;
+    const started = performance.now();
+    return () => {
+      try { observe({ runId, stage, durationMs: performance.now() - started, ...(effect ? { effect } : {}) }); }
+      catch { /* Timing observers cannot influence a Run. */ }
+    };
   }
   start(identity: RunIdentity, configuration: RunConfiguration,
     options: { expectedParentRunId?: string | null } = {}): RunSnapshot {
@@ -248,20 +270,24 @@ export class NativeKernel {
     await port!.wakeControl!(this.drivingState(snapshot.scope, snapshot.runId).snapshot, batch.childControlDelivery!);
   }
   private drivingState(scope: RunScope, runId: string): RunDrivingState {
-    if (this.store.drivingState) return this.store.drivingState(scope, runId);
-    const record = this.store.load(scope, runId);
-    return { configuration: record.configuration, snapshot: record.snapshot, lease: record.lease, fence: record.fence,
-      pendingIntent: record.intents.find(item => item.operationKey === record.snapshot.pendingIntent) ?? null,
-      pendingCommands: record.commands.filter(row => !row.consumed).map(row => row.command) };
+    const stopTiming = this.startTiming(runId, 'state_read');
+    try {
+      if (this.store.drivingState) return this.store.drivingState(scope, runId);
+      const record = this.store.load(scope, runId);
+      return { configuration: record.configuration, snapshot: record.snapshot, lease: record.lease, fence: record.fence,
+        pendingIntent: record.intents.find(item => item.operationKey === record.snapshot.pendingIntent) ?? null,
+        pendingCommands: record.commands.filter(row => !row.consumed).map(row => row.command) };
+    } finally { stopTiming?.(); }
   }
   private drivingCommands(state: RunDrivingState): RunCommand[] {
     return runnableCommands({ configuration: state.configuration, snapshot: state.snapshot,
       commands: state.pendingCommands.map(command => ({ command, consumed: false })) });
   }
   private startupPromotion(snapshot: RunSnapshot, config: RunConfiguration, results: ToolResult[], changes: Partial<RunSnapshot>) {
-    const command = this.drivingCommands(this.drivingState(snapshot.scope, snapshot.runId))[0];
-    if (command?.kind !== 'promote_child' || results.length !== 1 || results[0]?.childBudgetSettlement
+    if (results.length !== 1 || results[0]?.childBudgetSettlement
       || results[0]?.childBudgetReservation?.deliveryMode !== 'foreground') return null;
+    const command = this.drivingCommands(this.drivingState(snapshot.scope, snapshot.runId))[0];
+    if (command?.kind !== 'promote_child') return null;
     const promotion = admitChildPromotion({ ...snapshot, ...changes }, config, command, this.childTaskStates(snapshot));
     return promotion.reason === 'applied' ? { ...promotion, commandId: command.commandId } : null;
   }
@@ -310,7 +336,7 @@ export class NativeKernel {
       while (true) {
         // Immediate ports and synchronous storage can otherwise form an
         // unbounded microtask chain that starves lease renewal and cancellation.
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        await this.yieldToHost();
         detachSignal?.throwIfAborted();
         if (leaseError) throw leaseError;
         if (this.onCheckpoint) {
@@ -412,7 +438,7 @@ export class NativeKernel {
           const wallRemaining = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
           const providerAttempts = snapshot.phase === 'compacting'
             ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
-          const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy === 'short-exponential/v1'
+          const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy != null
             && (snapshot.providerRetryNotBefore ?? 0) > this.now();
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
             && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining) {
@@ -426,8 +452,11 @@ export class NativeKernel {
           if (!waitForRetry) return snapshot;
           // Locally submitted controls wake the wait immediately. The bounded
           // poll also notices control rows enqueued by a different worker.
-          await this.waitAtRetryBoundary(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
-            controller.signal);
+          const stopTiming = this.startTiming(runId, 'retry_wait');
+          try {
+            await this.waitAtRetryBoundary(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
+              controller.signal);
+          } finally { stopTiming?.(); }
           continue;
         }
         const backgroundIntent = record.pendingIntent;
@@ -479,16 +508,25 @@ export class NativeKernel {
             continue;
           }
           let claimed: EffectIntent;
+          const stopClaimTiming = this.startTiming(runId, 'claim', intent.kind);
           try { claimed = this.store.claim(scope, runId, lease, this.now(), intent.operationKey); }
           catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
+          finally { stopClaimTiming?.(); }
           const claimedSnapshot = (this.store.authority?.(scope, runId) ?? this.store.load(scope, runId)).snapshot;
-          const batch = await this.execute(claimedSnapshot, config, claimed, controller.signal, lease.fence, detachSignal);
+          const stopEffectTiming = this.startTiming(runId, 'effect', claimed.kind);
+          let batch: CommitBatch;
+          try { batch = await this.execute(claimedSnapshot, config, claimed, controller.signal, lease.fence, detachSignal); }
+          finally { stopEffectTiming?.(); }
           this.commit(claimedSnapshot, lease, batch);
           continue;
         }
-        const next = plan({ ...snapshot, activeElapsedMs: this.elapsed(snapshot) }, config, { context: !!this.ports.context, workspace: !!this.ports.workspace,
-          verification: !!this.ports.verification && this.ports.verification.available?.(config) !== false,
-          input: !!this.ports.input }, this.digest, this.policies);
+        const stopPlanTiming = this.startTiming(runId, 'plan');
+        let next: CommitBatch | null;
+        try {
+          next = plan({ ...snapshot, activeElapsedMs: this.elapsed(snapshot) }, config, { context: !!this.ports.context, workspace: !!this.ports.workspace,
+            verification: !!this.ports.verification && this.ports.verification.available?.(config) !== false,
+            input: !!this.ports.input }, this.digest, this.policies);
+        } finally { stopPlanTiming?.(); }
         if (!next) return snapshot;
         try { this.commit(snapshot, lease, next); }
         catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
@@ -554,8 +592,12 @@ export class NativeKernel {
     const now = this.now(), measuredAt = this.monotonicNow(), key = runKey(snapshot.scope, snapshot.runId);
     const elapsed = Math.max(batch.snapshot.activeElapsedMs, this.elapsed(snapshot, measuredAt));
     const accounted = Math.floor(elapsed);
-    const committed = this.store.commit(snapshot.scope, snapshot.runId, lease, now, snapshot.revision,
-      { ...batch, snapshot: { ...batch.snapshot, activeElapsedMs: accounted } });
+    const stopTiming = this.startTiming(snapshot.runId, 'commit');
+    let committed: RunSnapshot;
+    try {
+      committed = this.store.commit(snapshot.scope, snapshot.runId, lease, now, snapshot.revision,
+        { ...batch, snapshot: { ...batch.snapshot, activeElapsedMs: accounted } });
+    } finally { stopTiming?.(); }
     if (this.active.has(key) && !terminal(committed.phase) && !['paused', 'awaiting_interaction', 'awaiting_reconciliation'].includes(committed.phase))
       // Preserve sub-millisecond consumption locally while the ledger and
       // inherited millisecond limits retain their existing integer contract.
@@ -1252,6 +1294,7 @@ export class NativeKernel {
             return governArtifactResult(callContext, definition, staged, configuration, this.ports.artifacts);
           }
           const result = await executeTimedTool({ signal: context.signal, timeoutMs: definition.timeoutMs,
+            ...(this.onTiming ? { startTiming: stage => this.startTiming(snapshot.runId, stage, 'tool') } : {}),
             onFailure: observation => onToolFailure?.(call, observation),
             dispatchTimed: definition.executionTimeoutPolicy === 'dispatch/v1' || definition.executionTimeoutPolicy === 'dispatch/v2',
             dispatchProof: dispatchProofs?.get(call.callId),
@@ -1320,13 +1363,14 @@ export class NativeKernel {
           const assertBinding = () => invariant(counter && counter.tokenizerId === policy.tokenizerId && counter.tokenizerDigest === policy.tokenizerDigest, 'context_tokenizer_binding_mismatch');
           assertBinding();
           invariant(counter, 'context_tokenizer_binding_mismatch');
+          const tools = modelToolCatalog(snapshot, configuration, this.policies);
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
             ...(counter.countMessage ? { countMessage: async (message: Message) => {
               context.signal.throwIfAborted(); assertBinding();
               const count = await counter.countMessage!({ ...context, profile: copy(configuration.profile), message: copy(message),
                 ...(configuration.profile.providerToolSearchPolicy === 'anthropic-deferred/v1'
-                  ? { tools: copy(modelToolCatalog(snapshot, configuration, this.policies)) } : {}),
+                  ? { tools: copy(tools) } : {}),
                 purpose: 'task', maxInlineImageBytes: configuration.limits.maxInlineImageBytes });
               context.signal.throwIfAborted(); assertBinding(); return count;
             } } : {}),
@@ -1347,10 +1391,10 @@ export class NativeKernel {
           };
           const collected = await collectContextContributions(context, snapshot, configuration, this.ports.context,
             messages => counters.countRequest(messages, [], 'task', configuration.profile.maxOutputTokens));
-          let planned = await planNativeContext(snapshot, configuration, modelToolCatalog(snapshot, configuration, this.policies), counters,
+          let planned = await planNativeContext(snapshot, configuration, tools, counters,
             this.digest, intent.payload.forceCompaction === true, intent.payload.allowCompaction !== false, collected.messages, this.policies);
           if (planned.action === 'blocked' && planned.reason === 'context_finalization_budget_unavailable' && deliverySummaryAllowed(snapshot, configuration))
-            planned = await planNativeContext(snapshot, configuration, modelToolCatalog(snapshot, configuration, this.policies), counters,
+            planned = await planNativeContext(snapshot, configuration, tools, counters,
               this.digest, intent.payload.forceCompaction === true, true, collected.messages, this.policies);
           return configuration.contextSources.length ? { ...planned, contributions: { sources: collected.diagnostics.map(source => ({
             ...source, budgeted: source.admitted ?? 0, admitted: planned.messages.filter(message => message.kind === 'context_contribution'

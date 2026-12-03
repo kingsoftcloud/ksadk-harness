@@ -30,6 +30,32 @@ test('checkpoint boundaries require changed work, model room and a current works
     descendantUsage: { ...current.descendantUsage, modelCalls: 1 } }, exhausted, digest), null);
 });
 
+test('a new workspace test receipt can checkpoint before delivery artifacts are declared', () => {
+  const { config, snapshot } = fixture();
+  const verifierRef = 'engine.workspace-command-receipt';
+  const bound = { ...config, deliveryScopePolicy: 'answer-artifacts/v2',
+    hostVerification: { verifierRef, verifierVersion: '2' } };
+  const testCall = { callId: 'suite', name: 'run_command', arguments: { command: 'npm test' } };
+  const receipt = { role: 'tool', callId: 'suite', name: 'run_command', toolOutcome: 'ok',
+    content: JSON.stringify({ backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: 0 }) };
+  const state = { ...snapshot, workspaceRevision: 'v2', usage: { ...snapshot.usage, toolCalls: 1 } };
+  const withReceipt = (args, result = receipt) => ({ ...state, messages: [
+    { role: 'assistant', content: '', toolCalls: [{ ...testCall, arguments: args }] }, result,
+  ] });
+  const current = withReceipt(testCall.arguments);
+  assert.equal(checkpointCandidate(current, bound, digest).purpose, 'checkpoint');
+  const otherCall = { callId: 'other', name: 'run_command', arguments: { command: 'node -v' } };
+  const batch = { ...current, usage: { ...current.usage, toolCalls: 2 }, messages: [
+    { ...current.messages[0], toolCalls: [{ ...testCall, arguments: { ...testCall.arguments, cwd: '/workspace' } }, otherCall] },
+    receipt, { ...receipt, callId: 'other' },
+  ] };
+  assert.equal(checkpointCandidate(batch, bound, digest).purpose, 'checkpoint');
+  assert.equal(checkpointCandidate({ ...current, verificationToolCalls: 1 }, bound, digest), null);
+  assert.equal(checkpointCandidate(current, { ...bound, hostVerification: { verifierRef, verifierVersion: '1' } }, digest), null);
+  assert.equal(checkpointCandidate(withReceipt({ command: 'npm test | tail' }), bound, digest), null);
+  assert.equal(checkpointCandidate(withReceipt(testCall.arguments, { ...receipt, toolOutcome: 'uncertain' }), bound, digest), null);
+});
+
 test('a fresh browser observation checkpoints each changed web revision once', () => {
   const { config, snapshot } = fixture({ workspaceObservationPolicy: { role: 'browser', pathSuffixes: ['.html'] } });
   const current = { ...snapshot, workspaceRevision: 'v2', workspaceDirtySinceCheckpoint: true,

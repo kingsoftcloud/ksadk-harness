@@ -213,7 +213,7 @@ export interface ContextPlanningPolicy {
    * the current, non-empty state after history. */
   continuityPlacement?: 'after-history/v1' | 'split-after-history/v1';
   /** Keep model-facing continuity focused on decisions; the Run retains full accounting. */
-  continuityProjection?: 'decision-input/v1';
+  continuityProjection?: 'decision-input/v1' | 'decision-input/v2';
   /** Archive large automatic command receipts and keep a bounded model-facing preview. */
   commandOutputProjection?: 'receipt-preview/v1';
   /** Replace older identical proven captured-source bodies in request views. */
@@ -350,7 +350,7 @@ export interface RunConfiguration {
   approvalOutcomePolicy?: 'owner-outcome/v1';
   /** v2 counts consecutive provider failures and pauses (resumable) instead of failing when they run out. */
   providerRecoveryPolicy?: 'provider-recovery/v2' | 'provider-recovery/v3' | null;
-  rateLimitRetryPolicy?: 'short-exponential/v1' | null;
+  rateLimitRetryPolicy?: 'short-exponential/v1' | 'short-exponential/v2' | null;
   /** v2 admits a ten-inference diagnostic allowance unless explicitly configured.
    * Frozen v1 configurations retain their original unbounded/default semantics. */
   toolErrorRecoveryPolicy?: 'diagnose-before-repeat/v1' | 'diagnose-before-repeat/v2' | null;

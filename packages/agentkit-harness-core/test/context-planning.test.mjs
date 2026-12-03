@@ -129,6 +129,39 @@ test('long histories price a bounded number of full requests and retain whole re
   assert.ok(chunk.countedInputTokens + chunk.maxOutputTokens <= config.profile.contextWindow);
 });
 
+test('current continuity replaces superseded Host snapshots only in the model request', async () => {
+  const { config, snapshot } = fixture({ tools: [tool()],
+    modelSurface: { contract: 'bound-model-surface/v1', verificationProjection: 'readable-evidence/v1',
+      environment: { workspaceRoot: '/workspace', cwd: '/workspace', platform: 'fixture', date: '2026-01-01',
+        commandBackend: 'none', supportsImages: false } },
+    contextPolicy: policy({ continuityProjection: 'decision-input/v2' }),
+    profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
+      contextWindow: 32000, maxOutputTokens: 128 } });
+  const continuity = content => ({ role: 'user', kind: 'execution_continuity_state', content });
+  const call = { callId: 'read-source', name: 'read', arguments: {} };
+  snapshot.messages.push(continuity('Archived host observation '.repeat(400)),
+    { role: 'assistant', content: '', toolCalls: [call] },
+    { role: 'tool', name: call.name, callId: call.callId, content: 'Original tool evidence' },
+    continuity('Latest host observation'), { role: 'user', content: 'Keep this user instruction' });
+  const before = structuredClone(snapshot.messages);
+  const counters = {
+    countRequest: async (messages, tools) => count(messages, tools),
+    countMessage: async message => count([message], []),
+    countText: async text => Math.ceil(text.length / 4),
+  };
+  const oldConfig = { ...config, contextPolicy: { ...config.contextPolicy, continuityProjection: 'decision-input/v1' } };
+  const legacy = await planNativeContext(snapshot, oldConfig, config.tools, counters, digest, false, true);
+  const result = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(result.action, 'ready');
+  assert.ok(legacy.admission.countedInputTokens - result.admission.countedInputTokens > 2000);
+  assert.deepEqual(result.messages.filter(message => message.kind === 'execution_continuity_state').map(message => message.content),
+    ['Latest host observation']);
+  assert.ok(result.messages.some(message => message.content === 'Keep this user instruction'));
+  assert.ok(result.messages.some(message => message.content === 'Original tool evidence'));
+  assert.deepEqual(snapshot.messages, before);
+  validateContextMessages(result.messages);
+});
+
 for (const failure of ['missing', 'changed', 'invalid', 'disabled', 'mandatory']) test(`context ${failure} fails before an unadmitted model request`, async t => {
   const run = setup(t, { contextPolicy: failure === 'disabled' ? { enabled: false } : {} }); let models = 0;
   run.ports.model.generate = async () => { models++; return final(); };

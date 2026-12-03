@@ -5,6 +5,21 @@ import { createSessionTaskProjector, nativeTaskState, nativeHistoricalToolState 
 const entry = (seq, type, data) => ({ type: 'event', event: { seq, type, time: 1000 + seq, data: { turn: 1, step: 1, ...data } } });
 const window = (revision, entries, change = { kind: 'replace', entries }) => ({ revision, entries, change });
 
+test('the Studio turn end keeps the engine verification outcome and reason', () => {
+  const terminal = entry(2, 'agentkit/native-engine-event', { runId: 'fixture',
+    event: { schema: 'agentkit.engine-event/v1', seq: 2, kind: 'run.terminal',
+      title: 'completed', status: 'unverified', reason: 'verification_report_missing' } });
+  terminal.event.ignorable = true;
+  const rows = [entry(0, 'turn/start', {}), terminal,
+    entry(3, 'assistant/message', { message: { id: 'reply', content: [{ type: 'text', text: 'Changes are ready.' }] } }),
+    entry(4, 'turn/end', { reason: { kind: 'completed' } })];
+  const [{ state }] = createSessionTaskProjector().project(window(1, rows));
+  assert.equal(state.taskOutcome, 'unverified');
+  assert.equal(state.taskReason, 'verification_report_missing');
+  assert.equal(state.taskEndedAt, 1002);
+  assert.equal(state.items.find(item => item.id === state.finalAnswerId)?.text, 'Changes are ready.');
+});
+
 test('actual Session response boundaries own stream, committed content and tools across append and replay', () => {
   const projector = createSessionTaskProjector({ sessionId: 'session' });
   const start = entry(0, 'turn/start', {});

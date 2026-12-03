@@ -18,10 +18,38 @@ export function candidateWorkspaceContinuity(candidate: CompletionCandidate, obs
   return candidate.workspaceRevision === observation.revision ? 'same' : 'changed';
 }
 
+function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  // Studio's v2 command verifier owns the exact declared command and checks
+  // receipts against the actual workspace. This only picks a time to ask it.
+  if (config.hostVerification?.verifierRef !== 'engine.workspace-command-receipt'
+    || config.hostVerification.verifierVersion !== '2' || snapshot.verificationToolCalls === snapshot.usage.toolCalls) return false;
+  let index = snapshot.messages.length - 1;
+  while (index >= 0 && (snapshot.messages[index]!.role !== 'assistant' || snapshot.messages[index]!.history)) index--;
+  const calls = snapshot.messages[index]?.toolCalls;
+  if (!calls?.length) return false;
+  for (const result of snapshot.messages.slice(index + 1)) {
+    if (result.role !== 'tool' || result.history || result.name !== 'run_command'
+      || !result.callId || result.toolOutcome && result.toolOutcome !== 'ok') continue;
+    const args = calls.find(call => call.callId === result.callId && call.name === 'run_command')?.arguments;
+    if (typeof args?.command !== 'string' || args.background
+      || args.env && Object.keys(args.env).length
+      || !/^(?:(?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)(?: 2>&1)?$/.test(args.command.trim())) continue;
+    try {
+      const receipt = JSON.parse(result.content);
+      if (receipt?.backend === 'sandbox/local_process' && receipt.evidence_incomplete === false
+        && Number.isSafeInteger(receipt.exit_code)) return true;
+    } catch { /* A preview with no complete exit status cannot trigger verification. */ }
+  }
+  return false;
+}
+
 /** Verify changed work while there is still model room to consume the observation. */
 export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfiguration,
   digest: (value: unknown) => string): CompletionCandidate | null {
-  if (deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
+  const receiptBoundary = hasNewRepositoryTestReceipt(snapshot, config);
+  // A declared command verifies the workspace, even when the final delivery
+  // artifacts have not been selected. Other checkpoints need their subjects.
+  if (!receiptBoundary && deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
   const remaining = config.limits.maxModelCalls === null ? Infinity
     : config.limits.maxModelCalls - snapshot.usage.modelCalls - snapshot.descendantUsage.modelCalls - outstandingChildCalls(snapshot, 'model');
   const reserve = config.limits.verificationReserveModelCalls, idle = config.limits.verificationIdleToolCalls ?? 0;
@@ -32,9 +60,10 @@ export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfigurat
     && snapshot.lastWebMutationToolCall > (snapshot.checkpointWebMutationToolCall ?? 0)
     && snapshot.lastBrowserObservation?.toolCall === snapshot.usage.toolCalls
     && snapshot.usage.toolCalls >= snapshot.lastWebMutationToolCall;
-  if (remaining <= 0 || snapshot.browserReobservationRefs?.length || !snapshot.usage.toolCalls || !snapshot.workspaceDirtySinceCheckpoint
-    || snapshot.workspaceRevision === null || snapshot.workspaceRevision === snapshot.checkpointWorkspaceRevision
-    || !(budgetBoundary || idleBoundary || browserBoundary)) return null;
+  const workspaceBoundary = snapshot.workspaceDirtySinceCheckpoint && snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision
+    && (budgetBoundary || idleBoundary || browserBoundary);
+  if (remaining <= 0 || snapshot.browserReobservationRefs?.length || !snapshot.usage.toolCalls
+    || snapshot.workspaceRevision === null || !(receiptBoundary || workspaceBoundary)) return null;
   return sealCandidate({ candidateId: `${snapshot.runId}:checkpoint:${snapshot.goalRevision}:${snapshot.usage.modelCalls}:${snapshot.usage.toolCalls}`,
     text: '', purpose: 'checkpoint', goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision }, snapshot, config, digest);
 }

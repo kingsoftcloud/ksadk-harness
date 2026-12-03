@@ -18,6 +18,14 @@
   sent to the model. Preserve paging handles after completion, including the task ID and
   output cursors. Workspace results, external tool payloads, and stored receipts are preserved.
 
+## 0.0.45
+
+- Continue delivery after a later, equivalent local pytest command succeeds when the earlier launcher was missing.
+- Show missing verification in the conversation and keep retry and compaction labels legible in both themes.
+- Preserve explicit file and command approval denials so the model can continue without asking again for the denied action.
+- Avoid a redundant journal read after ordinary tool calls and reuse a current, passed workspace-command checkpoint for the final draft.
+- Set `AGENTKIT_ENGINE_TIMINGS=1` to log per-stage timings to the engine diagnostic stream.
+
 ## 0.0.44 - 2026-12-02
 
 - Give new official Runs a short, bounded backoff for temporary provider rate

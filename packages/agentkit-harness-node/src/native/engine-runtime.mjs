@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
   resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
 
@@ -235,7 +236,7 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, defaultChildRoles = false, runStore, onStream } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, defaultChildRoles = false, runStore, onStream, onTiming } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
@@ -261,14 +262,15 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const execution = nativeLocalExecutionMethods({ enabled: true, settings: {}, sourceEnv, workspaceRoot: root, commandBackend: 'local_process' });
   const executionOptions = { modern: true, resourceProfile: 'local-development/v3' };
   const local = execution.localExecution(executionOptions);
-  const workspace = createNativeWorkspaceTools({ workspaceRoot: root, stateDir: join(stateDir, 'workspace'), sessionId, authorize: decide });
+  const workspace = createNativeWorkspaceTools({ workspaceRoot: root, stateDir: join(stateDir, 'workspace'), sessionId,
+    authorize: request => decide(request, true) });
   const deliveries = createEngineDeliveryJournal(join(stateDir, 'delivery'), () => workspace.captureDelivery());
   const commands = windows ? null : createNativeLocalCommandTools({ workspaceRoot: root, stateRoot: join(stateDir, 'commands'), sessionId,
     settings: local.settings, sourceEnv: local.environment, outputPolicy: local.outputPolicy, environmentPolicy: local.environmentPolicy,
     shellPolicy: commandSandbox,
     artifacts, authorize: (request, info) => request.definition.readOnly && !request.definition.approvalPolicy ? 'allow' : decide(request, true,
       !info?.escalation && (info?.readOnlyCommand || info?.sandboxedCommand), info?.escalation),
-    classifyApproval: true, captureWorkspace: request => workspace.capture(request),
+    classifyApproval: true, captureWorkspace: request => workspace.capture(request), onTiming,
     resolveOwnedCommand: createOwnedCommandResolver({ scope, store }) });
   const search = engineWebConfig(sourceEnv);
   const web = createNativeWebTools({ fetch: fetchImpl, providerConfig: search.providerConfig, authorize: decide, sessionId, inlineMaxChars: 6000 });
@@ -489,7 +491,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       return engineUserObservations(store, request.scope, snapshot, { indexes });
     }),
     artifacts, background, ...(children ? { children: children.owner } : {}) };
-  const kernel = new NativeKernel({ store, owner, digest, ports, onStream });
+  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming, yieldToHost: () => scheduler.yield() });
 
   function prepareRun({ runId, objective, conversation, inputImages, hostInstructions = '', hostTools, toolPolicy,
     hostContext, hostHooks, hostVerification, executionPolicy, preset: presetName, maxModelCalls = null,
@@ -554,7 +556,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
       contextPolicy: { ...contextPolicy,
-        continuityProjection: 'decision-input/v1', commandOutputProjection: 'receipt-preview/v1' },
+        continuityProjection: 'decision-input/v2', commandOutputProjection: 'receipt-preview/v1' },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
       ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',
         ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}) } : {}),

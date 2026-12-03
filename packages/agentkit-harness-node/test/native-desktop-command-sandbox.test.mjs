@@ -49,3 +49,24 @@ test('sandbox escalation needs a durable approval policy even with a standing al
   });
   assert.equal(authorizationCalls, 0);
 });
+
+test('macOS sandboxed commands can use temporary files without admitting inherited host directories', { skip: process.platform !== 'darwin' }, async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'harness-desktop-temp-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspaceRoot = join(root, 'workspace');
+  mkdirSync(workspaceRoot);
+  const transport = createLocalCommandTransport({ workspaceRoot, stateRoot: join(root, 'state'), sourceEnv: { TMPDIR: '/usr/bin' },
+    sessionId: 'session', shellPolicy: DESKTOP_WORKSPACE_SHELL, durableForeground: true,
+    environmentPolicy: { names: ['TMPDIR'] }, authorize: async () => 'allow',
+    resolveOwnedCommand: () => assert.fail('a foreground command owns no previous task'),
+    captureWorkspace: () => ({ revision: 'fixture-revision', entries: {} }),
+  });
+  const definition = transport.definitions.find(tool => tool.name === 'run_command');
+  const result = await transport.execute({ sessionId: 'session', runId: 'run', operationKey: 'command',
+    signal: new AbortController().signal, definition, resultGovernance: 'runtime-artifacts/v1',
+    call: { callId: 'command', name: 'run_command',
+      arguments: { command: 'file=$(mktemp "$TMPDIR/agentkit-test.XXXXXX") && printf "%s\n" "$TMPDIR" && rm "$file"' } },
+  });
+  assert.equal(result.content.exit_code, 0, JSON.stringify(result.content));
+  assert.equal(result.content.stdout.trim(), '/private/tmp');
+});

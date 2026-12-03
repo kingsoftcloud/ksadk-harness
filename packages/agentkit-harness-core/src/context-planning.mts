@@ -80,7 +80,7 @@ export function contextContinuity(snapshot: RunSnapshot, config: RunConfiguratio
         + 'Observe new authorized diagnostic evidence before a later model decision may use one corrected trial. '
         + 'Reads and unrelated writes do not reset the recovery allowance; diagnosis is not task acceptance.' } : {}),
   } as unknown as ObjectValue;
-  if (config.contextPolicy?.continuityProjection !== 'decision-input/v1') return copy(full);
+  if (!config.contextPolicy?.continuityProjection) return copy(full);
 
   const { objective, ...contractFields } = full.contract as ObjectValue;
   const contract = snapshot.goal === objective ? contractFields : full.contract;
@@ -445,10 +445,17 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
   const compactTodoReceipts = config.modelSurface?.verificationProjection === 'readable-evidence/v1' && Boolean(snapshot.todos);
   const fixed = latestContinuityState(snapshot.messages) ? executionContinuityView(snapshot, config, policies).fixed : undefined;
-  const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) =>
-    composeContext(reuseSources(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages), summary, continuity,
+  const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) => {
+    if (policy.continuityProjection === 'decision-input/v2') {
+      // Each continuity frame is a complete Host snapshot. Keep its original
+      // position, and leave older frames in the journal for audit and replay.
+      const latest = latestContinuityState(messages);
+      messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
+    }
+    return composeContext(reuseSources(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages), summary, continuity,
       contributions.filter(message => !currentInstructionContribution(message, config)), policy.continuityPlacement,
       contributions.filter(message => currentInstructionContribution(message, config)), fixed);
+  };
   const state = copy(snapshot.contextState ?? emptyState());
   const requiredContributions = inputContributions.filter(message => currentInstructionContribution(message, config));
   const optionalContributions = inputContributions.filter(message => !currentInstructionContribution(message, config));

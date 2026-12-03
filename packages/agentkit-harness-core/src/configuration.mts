@@ -74,7 +74,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     maxContinuations: 3, requestTimeoutMs: 110_000, retryInitialDelayMs: 500,
     retryMaxDelayMs: 8000, retryBackoffMultiplier: 2, rateLimitCooldownMs: 60_000,
     providerReplayMode: 'none', ...input.profile,
-    ...(input.rateLimitRetryPolicy === 'short-exponential/v1'
+    ...(input.rateLimitRetryPolicy != null
       ? { maxRateLimitRetries: input.profile.maxRateLimitRetries ?? input.profile.maxProviderRetries ?? 10 } : {}),
   };
   const limits: RunLimits = {
@@ -171,7 +171,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
   invariant(config.outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(config.outputRestartPolicy)
     && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
   invariant(config.approvalOutcomePolicy === undefined || config.approvalOutcomePolicy === 'owner-outcome/v1', 'invalid_approval_outcome_policy');
-  invariant(config.rateLimitRetryPolicy == null || config.rateLimitRetryPolicy === 'short-exponential/v1', 'invalid_rate_limit_retry_policy');
+  invariant(config.rateLimitRetryPolicy == null
+    || ['short-exponential/v1', 'short-exponential/v2'].includes(config.rateLimitRetryPolicy), 'invalid_rate_limit_retry_policy');
   invariant(config.providerRecoveryPolicy == null || ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? ''), 'invalid_provider_recovery_policy');
   invariant(config.toolExecutionPolicy === undefined || config.toolExecutionPolicy === 'owner-execution/v1', 'invalid_tool_execution_policy');
   invariant(config.toolErrorRecoveryPolicy == null || ['diagnose-before-repeat/v1', 'diagnose-before-repeat/v2'].includes(config.toolErrorRecoveryPolicy), 'invalid_tool_error_recovery_policy');
@@ -242,7 +243,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     'requestTimeoutMs', 'retryInitialDelayMs', 'retryMaxDelayMs', 'rateLimitCooldownMs'] as const) {
     invariant(Number.isSafeInteger(profile[key]) && profile[key] >= 0, `invalid_profile:${key}`);
   }
-  if (config.rateLimitRetryPolicy === 'short-exponential/v1' || profile.maxRateLimitRetries !== undefined) {
+  if (config.rateLimitRetryPolicy != null || profile.maxRateLimitRetries !== undefined) {
     const retries = profile.maxRateLimitRetries;
     invariant(typeof retries === 'number' && Number.isSafeInteger(retries) && retries >= 0 && retries <= 10,
       'invalid_profile:maxRateLimitRetries');
@@ -431,7 +432,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && (policy.taskOutputBudget === undefined || policy.taskOutputBudget === 'remaining-context/v1')
       && (policy.continuityPlacement === undefined || ['after-history/v1', 'split-after-history/v1'].includes(policy.continuityPlacement)
         && profile.operatorGuidancePolicy === undefined)
-      && (policy.continuityProjection === undefined || policy.continuityProjection === 'decision-input/v1'
+      && (policy.continuityProjection === undefined || ['decision-input/v1', 'decision-input/v2'].includes(policy.continuityProjection)
         && config.modelSurface?.verificationProjection === 'readable-evidence/v1')
       && (policy.commandOutputProjection === undefined || policy.commandOutputProjection === 'receipt-preview/v1'
         && config.artifactPolicy === 'runtime-artifacts/v1')

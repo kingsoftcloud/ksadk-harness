@@ -34,6 +34,7 @@ interface ModelGatewayDiagnostic {
   code?: typeof MODEL_GATEWAY_ERROR_CODES[number] | number;
   type?: typeof MODEL_GATEWAY_ERROR_TYPES[number];
   requestId?: string;
+  rateLimitUnit?: 'tokens_per_minute';
 }
 export interface ModelProviderErrorDiagnostic {
   category: 'rate_limit' | 'server_error' | 'request_timeout' | 'client_error' | 'invalid_response';
@@ -43,7 +44,7 @@ export interface ModelProviderErrorDiagnostic {
   status?: number;
 }
 export interface ModelFailureDiagnostic {
-  contract: 'model-failure-diagnostic/v1' | 'model-failure-diagnostic/v2' | 'model-failure-diagnostic/v3' | 'model-failure-diagnostic/v4';
+  contract: 'model-failure-diagnostic/v1' | 'model-failure-diagnostic/v2' | 'model-failure-diagnostic/v3' | 'model-failure-diagnostic/v4' | 'model-failure-diagnostic/v5';
   protocol: 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'unknown';
   phase: 'binding' | 'request' | 'headers' | 'http-error' | 'stream' | 'buffered';
   code: typeof MODEL_FAILURE_CODES[number];
@@ -74,11 +75,11 @@ function validUsageCounters(value: ModelUsageCounters): boolean {
 }
 export function validateModelFailure(value: ModelFailureDiagnostic | undefined): void {
   if (value === undefined) return;
-  invariant(value && ['model-failure-diagnostic/v1', 'model-failure-diagnostic/v2', 'model-failure-diagnostic/v3', 'model-failure-diagnostic/v4'].includes(value.contract)
+  invariant(value && ['model-failure-diagnostic/v1', 'model-failure-diagnostic/v2', 'model-failure-diagnostic/v3', 'model-failure-diagnostic/v4', 'model-failure-diagnostic/v5'].includes(value.contract)
     && Object.keys(value).every(key => ['contract', 'protocol', 'phase', 'code', 'frameIndex', 'httpStatus',
       ...(value.contract === 'model-failure-diagnostic/v2' ? ['usageConflict'] : []),
       ...(value.contract === 'model-failure-diagnostic/v3' ? ['providerError'] : []),
-      ...(value.contract === 'model-failure-diagnostic/v4' ? ['gateway'] : [])].includes(key))
+      ...(['model-failure-diagnostic/v4', 'model-failure-diagnostic/v5'].includes(value.contract) ? ['gateway'] : [])].includes(key))
     && ['openai-chat', 'openai-responses', 'anthropic-messages', 'unknown'].includes(value.protocol)
     && ['binding', 'request', 'headers', 'http-error', 'stream', 'buffered'].includes(value.phase)
     && MODEL_FAILURE_CODES.includes(value.code)
@@ -108,11 +109,14 @@ export function validateModelFailure(value: ModelFailureDiagnostic | undefined):
       && (provider.status === undefined || Number.isInteger(provider.status) && provider.status >= 400 && provider.status <= 599),
     'invalid_model_failure_diagnostic');
   }
-  if (value.contract === 'model-failure-diagnostic/v4') {
+  if (value.contract === 'model-failure-diagnostic/v4' || value.contract === 'model-failure-diagnostic/v5') {
     const gateway = value.gateway;
     invariant(value.phase === 'http-error' && value.code.startsWith('http_') && gateway
       && typeof gateway === 'object' && !Array.isArray(gateway) && Object.keys(gateway).length > 0
-      && Object.keys(gateway).every(key => ['code', 'type', 'requestId'].includes(key))
+      && Object.keys(gateway).every(key => ['code', 'type', 'requestId', 'rateLimitUnit'].includes(key))
+      && (value.contract === 'model-failure-diagnostic/v5'
+        ? value.code === 'http_rate_limit' && gateway.rateLimitUnit === 'tokens_per_minute'
+        : gateway.rateLimitUnit === undefined)
       && (gateway.code === undefined || (typeof gateway.code === 'number'
         ? Number.isInteger(gateway.code) && gateway.code >= 400 && gateway.code <= 599
         : MODEL_GATEWAY_ERROR_CODES.includes(gateway.code)))

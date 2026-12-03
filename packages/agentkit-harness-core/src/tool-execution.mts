@@ -18,16 +18,18 @@ export interface ToolFailureObservation {
  * effect and run wall limits still bound preflight; cancellation still aborts
  * it. Only a negotiated host boundary may prove that dispatch has not begun.
  * A crash without a receipt remains uncertain under normal recovery rules. */
-export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifecycleAvailable, now, execute, dispatchProof, onFailure }: {
+export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifecycleAvailable, now, execute, dispatchProof, onFailure, startTiming }: {
   signal: AbortSignal; timeoutMs: number; dispatchTimed: boolean; lifecycleAvailable: boolean;
   now: () => number;
   execute: (signal: AbortSignal, lifecycle?: ToolExecutionLifecycle) => Promise<ToolResult>;
   dispatchProof?: ToolDispatchProof | undefined;
   onFailure?: (observation: ToolFailureObservation) => void | Promise<void>;
+  startTiming?: (stage: 'tool_preflight' | 'tool_execution') => (() => void) | undefined;
 }): Promise<ToolResult> {
   if (dispatchTimed && !lifecycleAvailable)
     return { status: 'error', content: { code: 'tool_dispatch_lifecycle_unavailable', executed: false } };
   const deadline = new AbortController(), toolSignal = AbortSignal.any([signal, deadline.signal]);
+  let stopTiming = dispatchTimed ? startTiming?.('tool_preflight') : undefined;
   let timer: ReturnType<typeof setTimeout> | undefined, started: number | undefined, dispatched = false;
   const startTimer = () => {
     if (started !== undefined) return;
@@ -37,7 +39,12 @@ export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifec
   const lifecycle = { dispatched() {
     toolSignal.throwIfAborted();
     if (dispatchProof) dispatchProof.dispatched = true;
-    dispatched = true; startTimer();
+    if (!dispatched) {
+      dispatched = true;
+      startTimer();
+      stopTiming?.();
+      stopTiming = startTiming?.('tool_execution');
+    }
   } };
   if (!dispatchTimed) startTimer();
   let onAbort = () => {};
@@ -58,5 +65,8 @@ export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifec
     return dispatchTimed && !dispatched
       ? { status: 'error', content: { code: signal.aborted ? 'tool_preflight_aborted' : 'tool_preflight_failed', executed: false } }
       : { status: 'uncertain', content: { code: 'tool_outcome_unknown' } };
-  } finally { clearTimeout(timer); toolSignal.removeEventListener('abort', onAbort); }
+  } finally {
+    clearTimeout(timer); toolSignal.removeEventListener('abort', onAbort);
+    stopTiming?.();
+  }
 }

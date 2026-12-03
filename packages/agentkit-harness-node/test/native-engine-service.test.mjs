@@ -73,7 +73,7 @@ test('resuming a claimed local command recovers its ungranted approval without a
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
   runtime.start({ runId, objective: 'Run the fixture.', durableApprovals: true });
   const { snapshot, configuration } = store.authority(scope, runId);
-  assert.equal(configuration.rateLimitRetryPolicy, 'short-exponential/v1');
+  assert.equal(configuration.rateLimitRetryPolicy, 'short-exponential/v2');
   assert.equal(configuration.profile.maxProviderRetries, 3);
   assert.equal(configuration.profile.maxRateLimitRetries, 10);
   assert.equal(configuration.tools.find(item => item.name === 'run_command').approvalPolicy, 'durable-preflight/v1');
@@ -91,6 +91,45 @@ test('resuming a claimed local command recovers its ungranted approval without a
   assert.equal(resumed.phase, 'awaiting_interaction');
   assert.equal(runtime.pendingApproval(resumed, configuration).tool, 'run_command');
   assert.equal(existsSync(join(workspace, 'never.txt')), false);
+});
+
+for (const approval of [
+  { name: 'write_workspace_file', args: { path: 'never.txt', content: 'denied' } },
+  { name: 'run_command', args: { command: 'printf denied > never.txt' } },
+]) test(`declining ${approval.name} tells the model why and leaves the file untouched`, {
+  skip: approval.name === 'run_command' && !['darwin', 'linux'].includes(process.platform),
+}, async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-workspace-denial-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const requests = [];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
+    model: { name: 'fixture', baseUrl: 'https://example.test/v1', apiKey: async () => 'fixture' },
+    authorize: async () => assert.fail('Durable decisions use the journal'),
+    fetchImpl: async (_url, request) => {
+      requests.push(JSON.parse(request.body));
+      const first = requests.length === 1;
+      const delta = first ? { tool_calls: [{ index: 0, id: 'write-call', type: 'function',
+        function: { name: approval.name, arguments: JSON.stringify(approval.args) } }] }
+        : { content: 'The write was declined.' };
+      const frame = { id: 'fixture', choices: [{ index: 0, delta, finish_reason: first ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  const runId = 'workspace-denial';
+  runtime.start({ runId, objective: 'Write never.txt.', durableApprovals: true });
+  const waiting = await runtime.run(runId);
+  assert.equal(waiting.phase, 'awaiting_interaction');
+  runtime.submit(runId, { commandId: 'decline-write', kind: 'submit_interaction',
+    payload: { interactionId: waiting.pendingInteraction.interactionId, decision: 'deny', denialReason: 'approval_rejected' } });
+  await runtime.run(runId);
+  assert.equal(existsSync(join(workspace, 'never.txt')), false);
+  const tool = requests[1].messages.findLast(message => message.role === 'tool');
+  assert.match(tool.content, /approval_rejected/);
+  assert.match(tool.content, /Do not retry/);
 });
 
 test('unavailable host receipts yield a bounded idle wait without fabricating a result', async () => {

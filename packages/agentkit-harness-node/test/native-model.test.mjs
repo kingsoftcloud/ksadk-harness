@@ -336,6 +336,21 @@ for (const protocol of ['openai-chat', 'openai-responses']) for (const streaming
   });
 }
 
+test('HTTP throttling preserves the reported token quota unit without copying the gateway body', async () => {
+  for (const [message, expected] of [
+    ['TPM (Tokens Per Minute) limit exceeded. PRIVATE_PROVIDER_BYTES', 'tokens_per_minute'],
+    ['RPM or TPM rate limit exceeded. PRIVATE_PROVIDER_BYTES', undefined],
+    ['Too many requests. PRIVATE_PROVIDER_BYTES', undefined],
+  ]) {
+    const { result, requests } = await collect(0, 'openai-chat', () => ({ status: 429, headers: JSON_HEADERS,
+      body: JSON.stringify({ error: { message } }) }), makeRequest());
+    assert.equal(requests.length, 1);
+    assert.equal(result.failureKind, 'rate_limit');
+    assert.equal(result.failureDiagnostic.gateway?.rateLimitUnit, expected);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROVIDER_BYTES/);
+  }
+});
+
 test('provider diagnostic HTTP: SQLite cold reopen preserves safe provenance after retries exhaust', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'native-provider-diagnostic-'));
   const filename = join(directory, 'runs.sqlite'); let store;

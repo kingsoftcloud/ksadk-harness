@@ -1,7 +1,7 @@
 // Node owns the bounded lifetime; a packaged, verified POSIX exec substrate
 // applies resource controls and an owner-pipe watchdog. This is a risk control for
 // same-container commands, not an OS security sandbox or an execution policy.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, lstatSync, constants } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ const directory = fileURLToPath(new URL('./', import.meta.url));
 const defaults = Object.freeze({ cpuSeconds: 120, addressSpaceBytes: 1024 ** 3, maxProcesses: 64,
   maxOpenFiles: 256, maxFileBytes: 64 * 1024 ** 2, maxOutputBytes: 1024 ** 2, wallSeconds: 900, extraEnvNames: [] });
 const limitNames = ['cpuSeconds', 'addressSpaceBytes', 'maxProcesses', 'maxOpenFiles', 'maxFileBytes'];
+const termGraceMs = 200;
 export class LocalProcessError extends Error { constructor(code) { super(code); this.name = 'LocalProcessError'; this.code = code; } }
 const check = (value, code) => { if (!value) throw new LocalProcessError(code); };
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -80,8 +81,30 @@ function controlReport(text, settings) {
         && limitNames.every(key => Object.hasOwn(report.applied, key) !== report.unsupported.includes(key))
         && report.status === (allowedUnsupported.length ? 'partial' : 'applied'), 'invalid_local_process_control_report');
     }
-    const { watcherPid, ...publicReport } = report; return publicReport;
+    return report;
   } catch { return { schemaVersion: LOCAL_PROCESS_CONTRACT, status: 'failed', applied: {}, unsupported: [], failed: ['control_report'] }; }
+}
+
+function onlyOwnerWatchdog(group, watcher) {
+  // The verified launcher leaves a TERM-ignoring watchdog in the group. The
+  // leader's exit and drained output do not prove the other members are gone.
+  return new Promise(resolve => {
+    execFile('/bin/ps', ['-ax', '-o', 'pid=,pgid=,stat='], {
+      env: { LC_ALL: 'C' }, signal: AbortSignal.timeout(50), maxBuffer: 1024 * 1024,
+    }, (error, stdout) => {
+      if (error) return resolve(false);
+      let foundWatchdog = false;
+      for (const line of stdout.trimEnd().split('\n')) {
+        const entry = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+        if (!entry) return resolve(false);
+        const [, pid, pgid, state] = entry;
+        if (Number(pgid) !== group || state.startsWith('Z')) continue;
+        if (Number(pid) !== watcher) return resolve(false);
+        foundWatchdog = true;
+      }
+      resolve(foundWatchdog);
+    });
+  });
 }
 
 /** argv/env are already Host-authorized. Shell/AST/workspace policy belongs to
@@ -196,7 +219,16 @@ export async function runBoundedProcess({ argv, cwd, env, settings: input = {}, 
   try {
     await stopping; clearTimeout(timer); signal?.removeEventListener('abort', abort);
     if (child.pid) {
-      groupSignal('SIGTERM'); await wait(200); groupSignal('SIGKILL');
+      groupSignal('SIGTERM');
+      const graceUntil = performance.now() + termGraceMs;
+      const naturalExit = exited && exitCode !== null && !canceled && !timedOut && !outputLimitExceeded && !cleanupErrors.size;
+      const completedControls = naturalExit ? controlReport(Buffer.concat(report).toString('utf8'), settings) : null;
+      if (!completedControls?.watcherPid || completedControls.status === 'failed'
+        || !await onlyOwnerWatchdog(child.pid, completedControls.watcherPid)) {
+        const remaining = graceUntil - performance.now();
+        if (remaining > 0) await wait(remaining);
+      }
+      groupSignal('SIGKILL');
       if (!exited) await boundedWait(exit, 1000);
       if (!exited && !spawnError) { cleanupErrors.add('process_reap_timeout'); try { child.kill('SIGKILL'); } catch { /* recorded below */ } }
     }
@@ -222,7 +254,7 @@ export async function runBoundedProcess({ argv, cwd, env, settings: input = {}, 
     if (!stream.truncated[channel]) emitPersisted(channel, stream.decoders[channel].end());
   }
   if (spawnError) throw new LocalProcessError(`local_process_spawn_failed:${spawnError.code ?? 'error'}`);
-  const controls = controlReport(Buffer.concat(report).toString('utf8'), settings);
+  const { watcherPid: _watcherPid, ...controls } = controlReport(Buffer.concat(report).toString('utf8'), settings);
   const code = exitCode ?? (exitSignal && osConstants.signals[exitSignal] ? -osConstants.signals[exitSignal] : null);
   // The verified launcher writes its complete control report before exec. A
   // canceled, reliably drained launcher with an empty report never dispatched.

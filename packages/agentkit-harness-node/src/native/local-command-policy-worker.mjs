@@ -1,16 +1,25 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { Workspace, PositionEncoding } from '@astral-sh/ruff-wasm-nodejs';
 import { NATIVE_PYTHON_SYNTAX } from './python-syntax.mjs';
 import { assertPythonGrammar } from './python-grammar.mjs';
 import { LOCAL_COMMAND_POLICY } from './local-command-policy.mjs';
 import { analyzeShellSource } from './shell-analysis.mjs';
 import { decodeRuffAst, ruffIdentifier, ruffNodes, ruffString, unwrapRuff } from './ruff-ast.mjs';
 
-if (Workspace.version() !== NATIVE_PYTHON_SYNTAX.parserVersion) throw Error('command_policy_parser_version_mismatch');
-const parser = new Workspace({ 'target-version': NATIVE_PYTHON_SYNTAX.targetVersion, lint: { select: [] } }, PositionEncoding.Utf32);
+const require = createRequire(import.meta.url);
+let pythonWorkspace;
+function pythonParser() {
+  if (pythonWorkspace) return pythonWorkspace;
+  // Keep the worker and shell policy for every command. Only commands that
+  // reach Python source inspection need to load and initialize Ruff.
+  const { Workspace, PositionEncoding } = require('@astral-sh/ruff-wasm-nodejs');
+  if (Workspace.version() !== NATIVE_PYTHON_SYNTAX.parserVersion) throw Error('command_policy_parser_version_mismatch');
+  pythonWorkspace = new Workspace({ 'target-version': NATIVE_PYTHON_SYNTAX.targetVersion, lint: { select: [] } }, PositionEncoding.Utf32);
+  return pythonWorkspace;
+}
 const blocked = new Set(['kill', 'killall', 'nohup', 'pkill', 'setsid']);
 const suffixes = new Set(['.py', '.sh', '.bash']);
 const subprocesses = new Set(['subprocess.call', 'subprocess.check_call', 'subprocess.check_output', 'subprocess.Popen', 'subprocess.run']);
@@ -122,6 +131,7 @@ function keywordTrue(args, name) {
 }
 function checkPython(source, path, depth) {
   limited(depth); if (Buffer.byteLength(source) > 2 * 1024 * 1024) throw Error('command_policy_source_limit');
+  const parser = pythonParser();
   let wire;
   try {
     assertPythonGrammar(parser, source);
@@ -195,4 +205,4 @@ try {
     ? finding('command_required', 'command is required') : null;
   parentPort.postMessage({ contract: LOCAL_COMMAND_POLICY, finding: required ?? (typeof command === 'string'
     ? checkShell(command, '', 0, workerData.governed, true) : checkTokens(command, '', null, 0) ?? scanScripts(command)) });
-} finally { parser.free(); parentPort.close(); }
+} finally { pythonWorkspace?.free(); parentPort.close(); }

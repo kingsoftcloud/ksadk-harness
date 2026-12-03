@@ -55,27 +55,64 @@ for (const sqlite of [false, true]) {
       assert.deepEqual(events.filter(event => event.kind === kind).map(event => event.payload.inputId), ['g1', 'g2']);
   });
 
-  test(`${backend}: a prepared original model is dispatched once before newly queued guidance`, async t => {
-    const run = setup(t, sqlite), lease = run.store.acquire(scope, 'run', 'preparer', 1, 1);
-    let snapshot = run.snapshot;
-    while (!snapshot.pendingIntent) snapshot = run.store.commit(scope, 'run', lease, 1, snapshot.revision,
-      plan(snapshot, run.config, {}));
-    const originalKey = snapshot.pendingIntent;
-    run.store.enqueue(scope, 'run', guide('g1'));
-    run.store.release(scope, 'run', lease); run.reopen();
-    let calls = 0;
-    const result = await run.kernel({ model: { generate: async request => {
-      if (++calls === 1) {
-        assert.equal(request.operationKey, originalKey);
+  test(`${backend}: batched guidance reaches the next model request in order and survives a retry`, async t => {
+    const run = setup(t, sqlite, { profile: { profileId: 'batch-retry', profileVersion: '1', providerFamily: 'fixture',
+      compatibilityDigest: 'batch-retry/v1', retryInitialDelayMs: 0, rateLimitCooldownMs: 0 } });
+    const entries = ['first', 'second'].map(id => {
+      const command = guide(id);
+      return { ...command, payload: { ...command.payload, coalesce: true } };
+    });
+    let models = 0, tools = 0;
+    const kernel = run.kernel({
+      model: { generate: async request => {
+        models++;
+        validateContextMessages(request.messages);
+        if (models === 1) return { ...final(''), kind: 'tool_calls', toolCalls: [{ callId: 'read', name: 'read', arguments: {} }] };
+        const ids = request.messages.filter(message => message.kind === 'guidance').map(message => message.inputId);
+        assert.deepEqual(ids, ['first', 'second']);
+        return models === 2 ? { ...final(''), kind: 'provider_retryable_error' } : final('Used both messages');
+      } },
+      tools: { execute: async () => {
+        tools++;
+        assert.deepEqual(kernel.submitGuidanceBatch(scope, 'run', entries).map(receipt => receipt.status), ['accepted', 'accepted']);
+        assert.deepEqual(kernel.submitGuidanceBatch(scope, 'run', entries).map(receipt => receipt.status), ['duplicate', 'duplicate']);
+        assert.throws(() => kernel.submitGuidanceBatch(scope, 'run', [
+          guide('uncommitted'), { ...entries[1], payload: { ...entries[1].payload, text: 'changed on replay' } },
+        ]), { code: 'command_replay_conflict' });
+        assert.deepEqual(run.store.pendingCommands(scope, 'run').map(command => command.commandId), ['first', 'second']);
+        return { status: 'ok', content: 'Sealed tool result' };
+      } },
+    });
+    const result = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(result.finalText, 'Used both messages');
+    assert.equal(models, 3);
+    assert.equal(tools, 1);
+    const events = run.store.events(scope, 'run');
+    const consumed = events.filter(event => event.kind === 'input.guidance_consumed');
+    assert.deepEqual(consumed.map(event => event.payload.inputId), ['first', 'second']);
+    assert.equal(new Set(consumed.map(event => event.payload.operationKey)).size, 1);
+  });
+
+  test(`${backend}: inline guidance preserves the result of a model request already in flight`, async t => {
+    const run = setup(t, sqlite);
+    const requests = [];
+    const kernel = run.kernel({ model: { generate: async request => {
+      requests.push(request.operationKey);
+      if (requests.length === 1) {
         assert.ok(!request.messages.some(message => message.inputId === 'g1'));
+        assert.equal(kernel.submit(scope, 'run', guide('g1')).status, 'accepted');
         return final('Original draft');
       }
       assert.ok(request.messages.some(message => message.content === 'Original draft'));
       assert.ok(request.messages.some(message => message.inputId === 'g1'));
       return final('Guided delivery');
-    } } }).runUntilIdle(scope, 'run');
-    assert.equal(result.phase, 'completed'); assert.equal(calls, 2);
-    assert.ok(!run.store.events(scope, 'run').some(event => event.kind === 'effect.not_dispatched'));
+    } } });
+    const result = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.equal(requests.length, 2);
+    const record = run.store.load(scope, 'run');
+    assert.equal(record.receipts.find(receipt => receipt.operationKey === requests[0]).status, 'committed');
+    assert.ok(!record.events.some(event => event.kind === 'effect.not_dispatched'));
   });
 
   test(`${backend}: retries and context overflow retain the first guidance until a meaningful response`, async t => {

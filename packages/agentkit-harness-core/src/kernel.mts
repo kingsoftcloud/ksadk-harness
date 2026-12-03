@@ -188,6 +188,12 @@ export class NativeKernel {
     }
     return result;
   }
+  submitGuidanceBatch(scope: RunScope, runId: string, commands: RunCommand[]) {
+    invariant(this.store.enqueueBatch && commands.every(command => command.kind === 'guide'), 'invalid_guidance_batch');
+    const receipts = this.store.enqueueBatch(scope, runId, commands);
+    if (receipts.some(receipt => receipt.status === 'accepted')) this.retryWaiters.get(runKey(scope, runId))?.();
+    return receipts;
+  }
   reconcileTool(scope: RunScope, runId: string, originalOperationKey: string, commandId: string) {
     return this.submit(scope, runId, { commandId, kind: 'reconcile_tool', payload: { originalOperationKey } });
   }
@@ -281,7 +287,7 @@ export class NativeKernel {
   }
   private drivingCommands(state: RunDrivingState): RunCommand[] {
     return runnableCommands({ configuration: state.configuration, snapshot: state.snapshot,
-      commands: state.pendingCommands.map(command => ({ command, consumed: false })) });
+      commands: state.pendingCommands.map(command => ({ command, consumed: false })) }, state.pendingIntent);
   }
   private startupPromotion(snapshot: RunSnapshot, config: RunConfiguration, results: ToolResult[], changes: Partial<RunSnapshot>) {
     if (results.length !== 1 || results[0]?.childBudgetSettlement

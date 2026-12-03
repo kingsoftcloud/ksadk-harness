@@ -214,6 +214,8 @@ test("web delivery prefers the committed manifest and supports earlier final ans
   assert.deepEqual(engineWebDeliveries(final), [{ path: "starark.html" }]);
   assert.deepEqual(engineWebDeliveries({ ...final, deliverables: [{ kind: "web", root: "site", path: "site/pages/index.html" }] }),
     [{ path: "site/pages/index.html", root: "site" }]);
+  assert.deepEqual(engineWebDeliveries({ ...final, deliverables: [{ kind: "file", path: "starark.html" }] }), [{ path: "starark.html" }]);
+  assert.deepEqual(engineWebDeliveries({ ...final, deliverables: [{ kind: "file", path: "README.md" }] }), []);
   assert.deepEqual(engineWebDeliveries({ ...final, title: "failed" }), []);
 });
 

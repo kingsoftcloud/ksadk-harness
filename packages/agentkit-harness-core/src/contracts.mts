@@ -658,6 +658,7 @@ export interface RunStore {
   /** Claim once; atomically charges a model attempt. Load the updated snapshot before reducing its result. */
   claim(scope: RunScope, runId: string, lease: Lease, now: number, operationKey: string): EffectIntent;
   enqueue(scope: RunScope, runId: string, command: RunCommand): CommandReceipt;
+  enqueueBatch?(scope: RunScope, runId: string, commands: RunCommand[]): CommandReceipt[];
   events(scope: RunScope, runId: string, after?: number): NativeEvent[];
   acknowledge(scope: RunScope, runId: string, projection: string, through: number): void;
   reviewBackgroundInterruption?(scope: RunScope, runId: string,

@@ -540,6 +540,7 @@ function ScrollEnd({ reducedMotion, renderChildren, type, props }) {
     const [preview, setPreview] = useState(null);
     const [pending, setPending] = useState(false);
     const [failed, setFailed] = useState(false);
+    const [copyStatus, setCopyStatus] = useState(null);
     const lifetime = useRef(null);
     useEffect(() => {
       const controller = new AbortController();
@@ -562,6 +563,18 @@ function ScrollEnd({ reducedMotion, renderChildren, type, props }) {
     };
     const newTab = (label, ariaLabel) => createElement('a', { href: preview.href, target: '_blank', rel: 'noopener noreferrer',
       'aria-label': ariaLabel }, label);
+    const copyLink = preview.browserUrl ? createElement('button', { type: 'button', disabled: copyStatus === 'pending',
+      onClick: async () => {
+        const signal = lifetime.current.signal;
+        setCopyStatus('pending');
+        try {
+          const url = await preview.browserUrl(signal);
+          signal.throwIfAborted();
+          await navigator.clipboard.writeText(url);
+          if (!signal.aborted) setCopyStatus('copied');
+        } catch { if (!signal.aborted) setCopyStatus('failed'); }
+      },
+    }, copyStatus === 'copied' ? (zh ? '已复制' : 'Copied') : (zh ? '复制链接' : 'Copy link')) : null;
     return createElement('div', { className: 'harness-delivery', 'data-testid': 'web-delivery' },
       createElement('span', { className: 'harness-delivery-icon' },
         createElement('svg', { viewBox: '0 0 24 24', width: 20, height: 20, fill: 'none', stroke: 'currentColor',
@@ -578,9 +591,12 @@ function ScrollEnd({ reducedMotion, renderChildren, type, props }) {
           createElement('summary', { 'aria-label': zh ? '更多打开方式' : 'More ways to open' },
             createElement('svg', { width: 14, height: 14, viewBox: '0 0 24 24', 'aria-hidden': true, fill: 'none', stroke: 'currentColor' },
               createElement('path', { d: 'm6 9 6 6 6-6', strokeWidth: 2 }))),
-          newTab(zh ? '在新标签页打开' : 'Open in a new tab')),
+          createElement('div', { className: 'harness-delivery-menu-options' },
+            newTab(zh ? '在新标签页打开' : 'Open in a new tab'), copyLink)),
         failed ? createElement('span', { role: 'status' }, zh ? '无法打开侧栏预览' : 'Could not open the sidebar preview') : null)
-        : newTab(zh ? '打开' : 'Open', openLabel));
+        : createElement('div', { className: 'harness-delivery-actions' }, newTab(zh ? '打开' : 'Open', openLabel), copyLink),
+      copyStatus === 'failed' ? createElement('span', { role: 'status' },
+        zh ? '复制链接失败' : 'Could not copy the link') : null);
   }
 
   function DeliveryEvidence({ seq, load, openFile, resolveWebDelivery, deliveries, zh }) {

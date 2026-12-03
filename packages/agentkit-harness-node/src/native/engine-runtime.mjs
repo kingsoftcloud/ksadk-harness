@@ -598,6 +598,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       return snapshot;
     },
     submit: (runId, command) => kernel.submit(scope, runId, command),
+    ...(store.enqueueBatch ? { submitGuidanceBatch: (runId, commands) => kernel.submitGuidanceBatch(scope, runId, commands) } : {}),
     pendingApproval(snapshot, configuration) {
       const pending = snapshot.pendingInteraction;
       if (!pending || pending.approvalPolicy !== DURABLE_APPROVAL && !snapshot.childApproval) return null;
@@ -615,9 +616,12 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         if (receipt?.status === 'committed')
           commandApproval = receipt.result.results?.find(result => result.interactionId === pending.hostInteractionId)?.content;
       }
+      const definition = tools.find(tool => tool.name === call.name);
+      const mandatory = commandApproval?.sandboxEscalation === true || definition?.hostEffectProtocol === ENGINE_HOST_EFFECT;
       return { interactionId: pending.interactionId, callId: pending.callId, tool: call.name,
-        ...(commandApproval?.sandboxEscalation === true || tools.some(tool => tool.name === call.name && (tool.hostApprovalRequired
-          || tool.hostEffectProtocol === ENGINE_HOST_EFFECT)) ? { requiresUserApproval: true } : {}),
+        approvalSource: mandatory ? 'required' : definition?.hostApprovalRequired ? 'agent' : 'workspace',
+        ...(definition?.readOnly === true ? { readOnly: true } : {}),
+        ...(mandatory || definition?.hostApprovalRequired ? { requiresUserApproval: true } : {}),
         ...(snapshot.childApproval ? { childRunId: snapshot.childApproval.childRunId } : {}),
         ...(!snapshot.childApproval && (commandApproval?.workspaceWriteSafe === true || route.get(call.name) === workspace
           && ['write_workspace_file', 'write_workspace_files', 'edit_workspace_file',

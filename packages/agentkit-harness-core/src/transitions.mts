@@ -4,7 +4,7 @@ import { canonical, copy, invariant, runKey } from './values.mjs';
 import { admitSteering } from './task-contract.mjs';
 import type { SteeringBindings } from './task-contract.mjs';
 import { admitChildPromotion, unsettledChildren } from './child-runtime.mjs';
-import { guidanceReason } from './guidance.mjs';
+import { guidanceCanReplaceModel, guidanceReason } from './guidance.mjs';
 import { bindOperatorInput } from './anthropic-context.mjs';
 import { APPROVAL_OUTCOME_POLICY, normalizeHostApprovalOutcome, approvalOutcomePauseReason, isApprovalDenialReason } from './approval-outcome.mjs';
 
@@ -67,23 +67,28 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
       kind: command.kind, reason: 'run_stopping' } }], { commandId: command.commandId, requireNoPendingCommands: false });
   }
   if (command.kind === 'guide' && bindings.configuration?.guidancePolicy === 'boundary-guide/v1') {
-    const reason = guidanceReason(snapshot, command, bindings.configuration);
+    const reason = guidanceReason(snapshot, command, bindings.configuration, pending);
+    const replaced = reason === 'applied' && guidanceCanReplaceModel(snapshot, pending) ? pending : null;
     const hookState = copy(snapshot.hookState);
     if (hookState) { hookState.stop = null; delete hookState.precompact; }
     return transition(snapshot, reason === 'applied' ? {
-      phase: 'preparing_context', messages: [...snapshot.messages, bindOperatorInput(snapshot.messages, { role: 'user', kind: 'guidance',
+      phase: 'preparing_context', pendingIntent: null, messages: [...snapshot.messages, bindOperatorInput(snapshot.messages, { role: 'user', kind: 'guidance',
         content: command.payload.text as string, inputId: command.commandId, inputGoalRevision: snapshot.goalRevision }, bindings.configuration.profile)],
-      pendingGuidanceIds: [command.commandId], preparedContext: null,
+      pendingGuidanceIds: [...(snapshot.pendingGuidanceIds ?? []), command.commandId], preparedContext: null,
       context: { ...snapshot.context, preparedCursor: null },
       contextState: snapshot.contextState ? { ...snapshot.contextState, compaction: null } : null,
       candidate: null, verification: null, verificationToolCalls: null,
       hookState, stopHookContinuations: 0, continuations: 0, retryNotBefore: snapshot.providerRetryNotBefore ?? 0,
       outcome: null, finalText: '', reason: null,
     } : {}, [
+      ...(replaced ? [{ kind: 'effect.not_dispatched', payload: {
+        operationKey: replaced.operationKey, kind: replaced.kind, commandId: command.commandId } }] : []),
       ...(reason === 'applied' ? [{ kind: 'input.guidance_applied', payload: {
         inputId: command.commandId, commandId: command.commandId, goalRevision: snapshot.goalRevision, delivery: 'guide' } }] : []),
       { kind: 'command.applied', payload: { commandId: command.commandId, kind: command.kind, reason } },
-    ], { commandId: command.commandId, requireNoPendingCommands: false });
+    ], { commandId: command.commandId, requireNoPendingCommands: false,
+      receipts: replaced ? [{ operationKey: replaced.operationKey, status: 'not_dispatched',
+        result: { code: 'superseded_before_dispatch', commandId: command.commandId, executed: false } }] : [] });
   }
   if (command.kind === 'steer' && ['effect_outcome_unknown', 'recovery_retry_exhausted', 'browser_session_unavailable'].includes(snapshot.reason ?? '')) {
     return transition(snapshot, {}, [{ kind: 'command.applied', payload: { commandId: command.commandId,

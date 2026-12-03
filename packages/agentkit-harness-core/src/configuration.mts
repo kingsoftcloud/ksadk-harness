@@ -431,7 +431,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && (policy.taskOutputBudget === undefined || policy.taskOutputBudget === 'remaining-context/v1')
       && (policy.continuityPlacement === undefined || ['after-history/v1', 'split-after-history/v1'].includes(policy.continuityPlacement)
         && profile.operatorGuidancePolicy === undefined)
-      && (policy.continuityProjection === undefined || policy.continuityProjection === 'decision-input/v1'
+      && (policy.continuityProjection === undefined || ['decision-input/v1', 'decision-input/v2'].includes(policy.continuityProjection)
         && config.modelSurface?.verificationProjection === 'readable-evidence/v1')
       && (policy.commandOutputProjection === undefined || policy.commandOutputProjection === 'receipt-preview/v1'
         && config.artifactPolicy === 'runtime-artifacts/v1')

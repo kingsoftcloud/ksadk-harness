@@ -213,7 +213,7 @@ export interface ContextPlanningPolicy {
    * the current, non-empty state after history. */
   continuityPlacement?: 'after-history/v1' | 'split-after-history/v1';
   /** Keep model-facing continuity focused on decisions; the Run retains full accounting. */
-  continuityProjection?: 'decision-input/v1';
+  continuityProjection?: 'decision-input/v1' | 'decision-input/v2';
   /** Archive large automatic command receipts and keep a bounded model-facing preview. */
   commandOutputProjection?: 'receipt-preview/v1';
   /** Replace older identical proven captured-source bodies in request views. */

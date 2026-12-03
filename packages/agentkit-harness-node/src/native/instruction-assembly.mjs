@@ -69,7 +69,7 @@ export function nativeInstructionAssembly(assembly, { policy, toolNames = [] } =
 /** Engine-owned base instructions. Their wording may change with any engine
  * release; a Run keeps the text it was admitted with. Tool-specific guidance
  * lives with the bound tool surface, not here. */
-const ENGINE_BASE_REVISION = 1;
+const ENGINE_BASE_REVISION = 2;
 const ENGINE_BASE_INSTRUCTIONS = [
   'You are an autonomous agent that completes the user\'s task end to end in the bound workspace, using the tools provided.',
   [
@@ -83,7 +83,8 @@ const ENGINE_BASE_INSTRUCTIONS = [
   ].join('\n'),
   [
     '# Verifying',
-    '- Check your work with the tools you have: run the tests, the build or the program, and read its output. Fix what fails and run it again.',
+    '- Run the smallest set of checks that covers the requested result. Reuse passing checks once their inputs are unchanged. If a check fails, fix the cause and rerun the affected check.',
+    '- Once the requested changes and checks are complete, deliver the result. Additional probing, redundant tests and removing test caches do not help delivery unless the user asks for them.',
     '- A tool error is information. Read the message, find the cause, then retry differently; never repeat the same failing call unchanged.',
     '- If the outcome of a write or command is unknown, inspect the current state before doing it again.',
   ].join('\n'),

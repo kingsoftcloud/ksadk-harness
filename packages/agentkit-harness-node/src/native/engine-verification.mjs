@@ -83,11 +83,37 @@ function verificationEvidence(record, definition) {
   return { calls, context };
 }
 
+function passedCommandCheckpoint(request, definition, workspaceRevision) {
+  const { snapshot, contract, candidate, runId } = request;
+  const report = snapshot.verification;
+  const item = contract.acceptance[0];
+  const check = report?.checks[0];
+  // The workspace-command verifier checks receipts independently of the
+  // candidate's answer. Other verifiers may inspect the final answer itself.
+  if (definition.verifierRef !== ENGINE_COMMAND_VERIFIER || definition.verifierVersion !== '1'
+    || definition.contextSourceId !== null || candidate.purpose === 'checkpoint'
+    || contract.acceptance.length !== 1 || !item.required || item.verificationMethod !== 'deterministic'
+    || !workspaceRevision || workspaceRevision !== candidate.workspaceRevision
+    || workspaceRevision !== snapshot.checkpointWorkspaceRevision || snapshot.workspaceDirtySinceCheckpoint
+    || snapshot.verificationToolCalls !== snapshot.usage.toolCalls
+    || !report || report.status !== 'passed' || report.checks.length !== 1
+    || report.contractRevision !== contract.revision || report.workspaceDependency !== 'required'
+    || report.workspaceRevision !== workspaceRevision
+    || !report.candidateId?.startsWith(`${runId}:checkpoint:${candidate.goalRevision}:`)
+    || report.binding?.environmentDigest !== candidate.binding.environmentDigest
+    || check?.id !== item.id || check.status !== 'passed' || !check.evidenceRefs?.length
+    || check.verifierId !== item.verifierRef || check.verifierVersion !== item.verifierVersion
+    || check.verificationMethod !== item.verificationMethod) return null;
+  return report;
+}
+
 export function engineVerificationPort(store, callHostVerification, digest, captureWorkspaceRevision) {
   return {
     available: configuration => !!configuration.hostVerification,
     async verify(request) {
-      const record = store.load(request.scope, request.runId);
+      const { scope, runId } = request;
+      const authority = request.snapshot.verification ? store.authority?.(scope, runId) : undefined;
+      const record = authority ?? store.load(scope, runId);
       const definition = record.configuration.hostVerification;
       const item = request.contract.acceptance[0];
       const candidate = request.candidate;
@@ -99,11 +125,16 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         try { workspaceRevision = captureWorkspaceRevision(request); }
         catch { request.signal.throwIfAborted(); }
       }
+      const checkpoint = commandVerifier && passedCommandCheckpoint(request, definition, workspaceRevision);
+      if (checkpoint) {
+        request.signal.throwIfAborted();
+        return { ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding };
+      }
       const input = { contract: ENGINE_VERIFICATION, runId: request.runId,
         operationKey: request.operationKey, definition, candidateId: candidate.candidateId,
         contractRevision: request.contract.revision, candidateBinding: candidate.binding,
         goal: request.snapshot.goal, goalRevision: request.snapshot.goalRevision,
-        evidence: verificationEvidence(record, definition),
+        evidence: verificationEvidence(authority ? store.load(scope, runId) : record, definition),
         ...(commandVerifier ? { workspaceRevision } : {}) };
       const inputDigest = digest(input);
       const base = { candidateId: candidate.candidateId, contractRevision: request.contract.revision,

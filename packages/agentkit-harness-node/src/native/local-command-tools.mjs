@@ -63,7 +63,7 @@ function utf8Preview(text, maxBytes) {
 export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionId, settings = {}, sourceEnv = {},
   authorize, resolveOwnedCommand, captureWorkspace, artifacts, assertAuthority = () => true,
   durableForeground = false, outputPolicy = null, environmentPolicy = null, shellPolicy = LOCAL_COMMAND_SHELL,
-  classifyApproval = false } = {}) {
+  classifyApproval = false, onTiming } = {}) {
   invariant(typeof authorize === 'function' && typeof resolveOwnedCommand === 'function'
     && typeof captureWorkspace === 'function' && typeof assertAuthority === 'function'
     && typeof durableForeground === 'boolean', 'local_command_host_capabilities_missing');
@@ -93,6 +93,21 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
   mkdirSync(lexicalState, { recursive: true, mode: 0o700 });
   const store = new LocalCommandStore({ stateRoot: realpathSync(lexicalState), workspaceRoot: root, sessionId });
   const checkRoot = () => invariant(realpathSync(workspaceRoot) === root, 'workspace_root_changed');
+  const startTiming = onTiming && ((request, stage) => {
+    const started = performance.now();
+    return () => {
+      try { onTiming({ runId: request.runId, stage, durationMs: performance.now() - started }); }
+      catch { /* Timing observations have no execution authority. */ }
+    };
+  });
+  const timed = startTiming && ((request, stage, operation) => {
+    const report = startTiming(request, stage);
+    let result;
+    try { result = operation(); } catch (error) { report(); throw error; }
+    if (result instanceof Promise) return result.finally(report);
+    report();
+    return result;
+  });
   function cwdFor(value) {
     const cwd = value ? isAbsolute(value) ? resolve(value) : resolve(root, value) : root;
     const rel = relative(root, cwd);
@@ -179,7 +194,8 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
         if (!command) return errorResult('command_required');
         if (!args.background && args.background_timeout != null) return errorResult('background_timeout_requires_background');
         cwd = cwdFor(args.cwd || args.env?.KSADK_COMMAND_CWD);
-        const finding = await checkGovernedCommand(command, { cwd, allowedRoots: [root], signal: request.signal });
+        const checkCommand = () => checkGovernedCommand(command, { cwd, allowedRoots: [root], signal: request.signal });
+        const finding = await (timed ? timed(request, 'command_policy', checkCommand) : checkCommand());
         guard();
         if (finding) return errorResult('command_policy_blocked', { finding, exit_code: 126, executed: false, retryable: false });
         if (request.planMode !== undefined && !await checkPlanMode(request))
@@ -191,7 +207,8 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
       guard();
       const sandboxedCommand = desktopSandbox && !escalation && request.call.name === 'run_command'
         && !args.env && !args.background && !request.definition.hostApprovalRequired;
-      const decision = await authorize(request, { readOnlyCommand, sandboxedCommand, escalation }); guard();
+      const approval = () => authorize(request, { readOnlyCommand, sandboxedCommand, escalation });
+      const decision = await (timed ? timed(request, 'command_authorize', approval) : approval()); guard();
       if (request.definition?.approvalPolicy === 'durable-preflight/v1' && decision?.status === 'error') return decision;
       if (decision !== 'allow') return decision?.status === 'approval_required' && typeof decision.interactionId === 'string'
         ? decision : errorResult('policy_denied');
@@ -226,8 +243,11 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
       request.signal.throwIfAborted(); checkRoot(); cwdFor(args.cwd || args.env?.KSADK_COMMAND_CWD);
       const env = buildScriptEnvironment({ ...environment, ...args.env }, { settings: policy, environmentPolicy: envPolicy });
       const observedChanges = request.definition?.workspaceChangePolicy === 'observed-command/v1';
-      const before = observedChanges ? await captureCommandWorkspace(captureWorkspace, request) : captureWorkspace(request);
+      const capture = () => observedChanges ? captureCommandWorkspace(captureWorkspace, request) : captureWorkspace(request);
+      const observeWorkspace = timed ? () => timed(request, 'command_capture', capture) : capture;
+      const before = observedChanges ? await observeWorkspace() : observeWorkspace();
       guard();
+      const stopExecutionTiming = startTiming?.(request, 'command_supervision');
       if (args.background || durableForeground) {
         dispatched = true;
         const operationKey = request.operationKey, expectedTaskId = store.commandId(operationKey);
@@ -273,9 +293,10 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
           observed = await handle.wait({ timeoutMs: 100 });
         const uncertain = observed.status === 'unknown' || observed.evidenceIncomplete
           || !args.background && !TERMINAL.has(observed.status);
+        const commandRecord = readRecord(handle.directory, store.owner, handle.commandId);
         known = { status: uncertain ? 'uncertain' : 'ok', content: { ok: !uncertain, backend: 'sandbox/local_process', sandbox_id: `local_process:${sessionId}`,
-          task_id: handle.commandId, ...output(observed), process_timeout_seconds: readRecord(handle.directory, store.owner, handle.commandId).timeoutMs / 1000,
-          ...(!args.background ? { command, controls: readRecord(handle.directory, store.owner, handle.commandId).controls ?? null } : {}),
+          task_id: handle.commandId, ...output(observed), process_timeout_seconds: commandRecord.timeoutMs / 1000,
+          ...(!args.background ? { command, controls: commandRecord.controls ?? null } : {}),
           instruction: 'Use read_command_output with task_id; stop_command cancels this task only. Do not relaunch unknown outcomes.' },
         // Persisted foreground output advertises the same cursor capability as
         // a background launch. Commit its owner too: a task_id in model-facing
@@ -300,8 +321,9 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
           observed_exit_code: incomplete ? result.exitCode : null, evidence_incomplete: incomplete, controls: result.controls,
           ...(incomplete ? { command_evidence: commandFailureEvidence('execute', { result }) } : {}) } };
       }
+      stopExecutionTiming?.();
       guard();
-      const after = observedChanges ? await captureCommandWorkspace(captureWorkspace, request) : captureWorkspace(request);
+      const after = observedChanges ? await observeWorkspace() : observeWorkspace();
       if (observedChanges) {
         Object.assign(known, commandWorkspaceChange(before, after));
         known.content.workspace_observation = known.workspaceChangeObservation;

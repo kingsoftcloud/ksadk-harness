@@ -439,6 +439,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
       runtimePromise ??= createEngineRuntime({ workspaceRoot: startup.workspace, stateDir: startup.stateDir, sessionId: startup.sessionId,
         scope: startup.scope, authorize, callHostTool, callHostContext, callHostHook, callHostVerification, callHostReceipt, fetchImpl, sourceEnv: env,
         commandSandbox: startup.commandSandbox, onStream: captureModelDisplay,
+        ...(env.AGENTKIT_ENGINE_TIMINGS === '1' ? { onTiming: sample => log('native-timing ' + JSON.stringify(sample)) } : {}),
         subAgents: studioChildRoles ? roles : detachOnShutdown ? startup.subAgents : undefined,
         defaultChildRoles: studioChildRoles,
         summaryReasoningEffort: startup.summaryReasoningEffort,

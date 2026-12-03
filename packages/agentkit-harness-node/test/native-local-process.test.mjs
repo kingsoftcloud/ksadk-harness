@@ -152,6 +152,21 @@ test('normal leader exit still cleans a descendant holding stdout open', async t
   assert.equal(result.exitCode, 0); assert.equal(result.stdout, 'done'); assert.equal(result.cleanupError, null);
   await waitFor(() => !alive(Number(readFileSync(join(directory, 'child.pid'), 'utf8'))));
 });
+test('a descendant with redirected output still has time to handle TERM after normal leader exit', async t => {
+  const directory = workspace(t);
+  const descendant = `trap '/bin/sleep 0.07; printf cleaned > cleaned; exit 0' TERM
+    printf '%s' "$$" > child.pid
+    while :; do /bin/sleep 1; done`;
+  const script = `/bin/sh -c "$1" </dev/null >/dev/null 2>&1 &
+    while [ ! -s child.pid ]; do /bin/sleep 0.01; done
+    printf done`;
+  const result = await run(directory, ['/bin/sh', '-c', script, 'leader', descendant]);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, 'done');
+  assert.equal(result.cleanupError, null);
+  assert.equal(readFileSync(join(directory, 'cleaned'), 'utf8'), 'cleaned');
+  await waitFor(() => !alive(readPid(join(directory, 'child.pid'))));
+});
 test('caller SIGKILL closes its private pipe and the C watchdog kills the target group', { timeout: 10_000 }, async t => {
   const directory = workspace(t), marker = join(directory, 'target.pid');
   const moduleUrl = new URL('../src/native/local-process.mjs', import.meta.url).href;

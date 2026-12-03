@@ -149,7 +149,7 @@ export function createNativeModelPort({
           observation.phase('http-error');
           const body = await readHttpError(response, maxBytes, combined);
           const result = classifyHttpError(response, body);
-          const gateway = httpGatewayDiagnostic(response, body);
+          const gateway = httpGatewayDiagnostic(response, body, result.failureKind);
           request.signal?.throwIfAborted();
           const code = response.status === 401 ? 'http_authentication' : response.status === 403 ? 'http_permission'
             : response.status === 429 ? (result.failureKind === 'quota_exhausted' ? 'http_quota_exhausted' : 'http_rate_limit') : response.status === 408 ? 'http_timeout'
@@ -341,12 +341,17 @@ async function readHttpError(response, maxBytes, signal) {
   } catch { return null; }
 }
 
-function httpGatewayDiagnostic(response, body) {
+function httpGatewayDiagnostic(response, body, failureKind) {
   const diagnostic = {};
   const error = body?.error && typeof body.error === 'object' ? body.error : body;
   if (MODEL_GATEWAY_ERROR_CODES.includes(error?.code)
     || Number.isInteger(error?.code) && error.code >= 400 && error.code <= 599) diagnostic.code = error.code;
   if (MODEL_GATEWAY_ERROR_TYPES.includes(error?.type)) diagnostic.type = error.type;
+  // Only retain the unit of a confirmed HTTP throttle. The gateway text can
+  // contain credentials or user data and never goes into the durable log.
+  if (response.status === 429 && failureKind === 'rate_limit' && typeof error?.message === 'string'
+    && /\b(?:tpm|tokens[ \t]+per[ \t]+minute)\b/i.test(error.message)
+    && !/\b(?:rpm|requests[ \t]+per[ \t]+minute)\b/i.test(error.message)) diagnostic.rateLimitUnit = 'tokens_per_minute';
   const requestId = ['x-request-id', 'request-id', 'x-ksc-request-id']
     .map(header => response.headers.get(header)).find(isModelGatewayRequestId);
   if (requestId) diagnostic.requestId = requestId;
@@ -368,7 +373,8 @@ function withFailure(result, binding, phase, code, fields = {}) {
     && !(result.kind === 'output_limit' && ['reasoning_repetition', 'stream_frame_limit', 'stream_output_limit'].includes(code))
     && !(result.kind === 'context_overflow' && fields.gateway)) return result;
   const protocol = ['openai-chat', 'openai-responses', 'anthropic-messages'].includes(binding?.protocol) ? binding.protocol : 'unknown';
-  return { ...result, failureDiagnostic: { contract: fields.gateway ? 'model-failure-diagnostic/v4'
+  return { ...result, failureDiagnostic: { contract: fields.gateway?.rateLimitUnit ? 'model-failure-diagnostic/v5'
+    : fields.gateway ? 'model-failure-diagnostic/v4'
     : fields.providerError ? 'model-failure-diagnostic/v3' : fields.usageConflict
     ? 'model-failure-diagnostic/v2' : 'model-failure-diagnostic/v1', protocol, phase, code, ...fields } };
 }

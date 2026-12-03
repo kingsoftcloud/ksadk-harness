@@ -31,3 +31,23 @@ test('the short rate-limit schedule adds bounded jitter and honors the upstream 
   assert.equal(retryDelay({ ...limited, retryAfterMs: 500 }, 3, config, 1), 8000);
   assert.equal(retryDelay({ ...limited, retryAfterMs: 901_000 }, 10, config, 1), 901_000);
 });
+
+test('reported minute token quota backs off after two probes while honoring an explicit provider wait', () => {
+  const { config } = fixture({ rateLimitRetryPolicy: 'short-exponential/v2' });
+  const limited = { kind: 'provider_retryable_error', failureKind: 'rate_limit', text: '', toolCalls: [], usage: emptyUsage(),
+    failureDiagnostic: { contract: 'model-failure-diagnostic/v5', phase: 'http-error', protocol: 'openai-chat',
+      code: 'http_rate_limit', httpStatus: 429, gateway: { rateLimitUnit: 'tokens_per_minute' } } };
+  assert.deepEqual([1, 2, 3, 4, 10].map(attempt => retryDelay(limited, attempt, config, 0)), [2000, 4000, 18000, 12000, 12000]);
+  assert.equal(retryDelay({ ...limited, retryAfterMs: 60000 }, 3, config, 1), 60000);
+  assert.equal(retryDelay({ ...limited, retryAfterMs: 500 }, 3, config, 1), 8000);
+  assert.equal(retryDelay({ ...limited, failureDiagnostic: undefined }, 3, config, 0), 8000);
+  const oldConfig = { ...config, rateLimitRetryPolicy: 'short-exponential/v1' };
+  assert.equal(retryDelay(limited, 3, oldConfig, 0), 8000);
+  const simulate = policy => {
+    let elapsed = 0, attempt = 0;
+    while (elapsed < 47000) elapsed += retryDelay(limited, ++attempt, policy, 0);
+    return { attempt, elapsed };
+  };
+  assert.deepEqual(simulate(oldConfig), { attempt: 7, elapsed: 54000 });
+  assert.deepEqual(simulate(config), { attempt: 5, elapsed: 48000 });
+});

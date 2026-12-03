@@ -1,8 +1,21 @@
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const LOCAL_COMMAND_SHELL = 'bash-execution/v1';
 export const ISOLATED_COMMAND_SHELL = 'bubblewrap-workspace/v1';
 export const DESKTOP_WORKSPACE_SHELL = 'seatbelt-workspace/v1';
+const DESKTOP_TEMP = '/private/tmp';
+
+/** Keep an inherited temporary path only if the existing sandbox permits it. */
+export function desktopCommandTempDirectory(inherited, workspaceRoot) {
+  if (!inherited || !isAbsolute(inherited)) return DESKTOP_TEMP;
+  try {
+    const canonical = realpathSync(inherited);
+    if ([workspaceRoot, DESKTOP_TEMP].some(root => canonical === root || canonical.startsWith(root + sep))
+      && statSync(canonical).isDirectory()) return canonical;
+  } catch { /* The ordinary system temporary directory remains available. */ }
+  return DESKTOP_TEMP;
+}
 
 function workspaceSeatbelt(workspaceRoot, cwd) {
   if (process.platform !== 'darwin' || !workspaceRoot || !cwd || !isAbsolute(workspaceRoot)

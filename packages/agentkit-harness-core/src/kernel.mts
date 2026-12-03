@@ -438,7 +438,7 @@ export class NativeKernel {
           const wallRemaining = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
           const providerAttempts = snapshot.phase === 'compacting'
             ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
-          const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy === 'short-exponential/v1'
+          const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy != null
             && (snapshot.providerRetryNotBefore ?? 0) > this.now();
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
             && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining) {

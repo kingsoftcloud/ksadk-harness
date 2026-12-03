@@ -350,7 +350,7 @@ export interface RunConfiguration {
   approvalOutcomePolicy?: 'owner-outcome/v1';
   /** v2 counts consecutive provider failures and pauses (resumable) instead of failing when they run out. */
   providerRecoveryPolicy?: 'provider-recovery/v2' | 'provider-recovery/v3' | null;
-  rateLimitRetryPolicy?: 'short-exponential/v1' | null;
+  rateLimitRetryPolicy?: 'short-exponential/v1' | 'short-exponential/v2' | null;
   /** v2 admits a ten-inference diagnostic allowance unless explicitly configured.
    * Frozen v1 configurations retain their original unbounded/default semantics. */
   toolErrorRecoveryPolicy?: 'diagnose-before-repeat/v1' | 'diagnose-before-repeat/v2' | null;

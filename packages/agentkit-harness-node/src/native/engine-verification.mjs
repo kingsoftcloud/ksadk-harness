@@ -75,7 +75,8 @@ function verificationEvidence(record, definition) {
           ...(call.arguments.env && Object.keys(call.arguments.env).length ? { hasEnvironmentOverride: true } : {}),
         } } : call, status: result.status,
         content: boundCommand ? { exit_code: result.content?.exit_code ?? null,
-          status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true }
+          status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
+          ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) });
     }
@@ -90,7 +91,7 @@ function passedCommandCheckpoint(request, definition, workspaceRevision) {
   const check = report?.checks[0];
   // The workspace-command verifier checks receipts independently of the
   // candidate's answer. Other verifiers may inspect the final answer itself.
-  if (definition.verifierRef !== ENGINE_COMMAND_VERIFIER || definition.verifierVersion !== '1'
+  if (definition.verifierRef !== ENGINE_COMMAND_VERIFIER || !['1', '2'].includes(definition.verifierVersion)
     || definition.contextSourceId !== null || candidate.purpose === 'checkpoint'
     || contract.acceptance.length !== 1 || !item.required || item.verificationMethod !== 'deterministic'
     || !workspaceRevision || workspaceRevision !== candidate.workspaceRevision
@@ -142,7 +143,7 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         workspaceDependency: commandVerifier ? 'required' : 'none' };
       const unavailable = { status: 'blocked', reason: 'host_verification_unavailable',
         safeSummary: 'The bound host could not verify the requested result.', evidenceRefs: [] };
-      let result = unavailable;
+      let result = unavailable, needsCommandEvidence = false;
       try {
         const reply = await callHostVerification({ ...input, inputDigest }, TIMEOUT_MS, request.signal);
         if (reply?.contract === ENGINE_VERIFICATION && reply.operationKey === request.operationKey
@@ -153,16 +154,24 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
           && reply.evidenceRefs.every(ref => typeof ref === 'string' && ref.trim() && ref.length <= 256)
           && (reply.status === 'blocked' || reply.evidenceRefs.length > 0)) {
           if (!commandVerifier || reply.status === 'blocked'
-            || workspaceRevision && workspaceRevision === captureWorkspaceRevision(request)) result = reply;
+            || workspaceRevision && workspaceRevision === captureWorkspaceRevision(request)) {
+            result = reply;
+            // The verifier's full-workspace revision and the candidate's
+            // delivery-subject revision are separate observations.
+            needsCommandEvidence = commandVerifier && definition.verifierVersion === '2' && reply.status === 'blocked'
+              && reply.reason === 'acceptance_command_not_observed' && !!workspaceRevision
+              && workspaceRevision === captureWorkspaceRevision(request);
+          }
         }
       } catch {
         request.signal.throwIfAborted();
       }
       return { ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
         reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason]),
-        checks: [{ id: item.id, status: result.status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
-          verificationMethod: item.verificationMethod, evidence: { reason: result.reason }, evidenceRefs: result.evidenceRefs,
-          safeSummary: result.safeSummary, repairable: result.status === 'failed' }] };
+        checks: [{ id: item.id, status: needsCommandEvidence ? 'not_run' : result.status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
+          verificationMethod: item.verificationMethod, evidence: { reason: result.reason },
+          evidenceRefs: needsCommandEvidence ? [`workspace-revision:${workspaceRevision}`] : result.evidenceRefs,
+          safeSummary: result.safeSummary, repairable: needsCommandEvidence || result.status === 'failed' }] };
     },
   };
 }

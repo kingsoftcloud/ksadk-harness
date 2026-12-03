@@ -5,7 +5,7 @@ import { invariant } from './values.mjs';
  * rate-limit budget also tracks 429s separately from other provider failures. */
 export function providerRetryBudget(result: ModelResult, attempts: number, priorRateLimits: number, config: RunConfiguration) {
   const maxProviderRetries = config.profile.maxProviderRetries;
-  if (config.rateLimitRetryPolicy !== 'short-exponential/v1') {
+  if (config.rateLimitRetryPolicy == null) {
     return { exhausted: attempts > maxProviderRetries, delayAttempt: attempts };
   }
   const rateLimited = result.failureKind === 'rate_limit';
@@ -30,7 +30,12 @@ export function retryDelay(result: ModelResult, attempts: number, config: RunCon
     invariant(Number.isFinite(retryAfter) && retryAfter >= 0, 'invalid_retry_after');
   }
   if (result.kind === 'provider_retryable_error' && result.failureKind === 'rate_limit'
-    && config.rateLimitRetryPolicy === 'short-exponential/v1') {
+    && config.rateLimitRetryPolicy != null) {
+    const tokenWindow = config.rateLimitRetryPolicy === 'short-exponential/v2' && retryAfter === undefined
+      && result.failureDiagnostic?.gateway?.rateLimitUnit === 'tokens_per_minute';
+    // Probe short throttles as before. After two unsuccessful probes, skip
+    // the early retries and sample the remainder of the quota minute.
+    if (tokenWindow && attempts >= 3) return (attempts === 3 ? 18000 : 12000) + 1000 * random;
     const floor = 1000 * Math.min(10, 2 ** Math.min(attempts, 4));
     return retryAfter === undefined ? floor + floor * 0.25 * random : Math.max(floor, retryAfter);
   }
@@ -56,7 +61,7 @@ export function retryDeadline(now: number, delay: number): number {
 
 export function providerRetryDeadline(result: ModelResult, now: number, config?: RunConfiguration, delay?: number): number | undefined {
   if (result.kind === 'provider_retryable_error' && result.failureKind === 'rate_limit'
-    && config?.rateLimitRetryPolicy === 'short-exponential/v1' && delay !== undefined) return retryDeadline(now, delay);
+    && config?.rateLimitRetryPolicy != null && delay !== undefined) return retryDeadline(now, delay);
   return result.kind === 'provider_retryable_error' && result.retryAfterMs !== undefined
     ? retryDeadline(now, result.retryAfterMs) : undefined;
 }

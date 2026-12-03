@@ -11,7 +11,7 @@ import { checkGovernedCommand, LOCAL_COMMAND_POLICY, GOVERNED_COMMAND_POLICY } f
 import { checkPlanCommand, PLAN_COMMAND_POLICY } from './command-plan.mjs';
 import { commandFailureEvidence, commandExceptionCause } from './local-command-evidence.mjs';
 import { captureCommandWorkspace, commandWorkspaceChange } from './command-workspace-observation.mjs';
-import { DESKTOP_WORKSPACE_SHELL, ISOLATED_COMMAND_SHELL, LOCAL_COMMAND_SHELL, shellCommandArgv } from './command-shell.mjs';
+import { DESKTOP_WORKSPACE_SHELL, ISOLATED_COMMAND_SHELL, LOCAL_COMMAND_SHELL, desktopCommandTempDirectory, shellCommandArgv } from './command-shell.mjs';
 
 export const LOCAL_COMMAND_TOOLS_CONTRACT = 'agentkit.local-command-tools/v1';
 export const LOCAL_COMMAND_PROGRESS_CONTRACT = 'agentkit.local-command-progress/v1';
@@ -242,6 +242,9 @@ export function createLocalCommandTransport({ workspaceRoot, stateRoot, sessionI
       }
       request.signal.throwIfAborted(); checkRoot(); cwdFor(args.cwd || args.env?.KSADK_COMMAND_CWD);
       const env = buildScriptEnvironment({ ...environment, ...args.env }, { settings: policy, environmentPolicy: envPolicy });
+      if (executionShell === DESKTOP_WORKSPACE_SHELL && !Object.hasOwn(args.env ?? {}, 'TMPDIR')) {
+        env.TMPDIR = desktopCommandTempDirectory(env.TMPDIR, root);
+      }
       const observedChanges = request.definition?.workspaceChangePolicy === 'observed-command/v1';
       const capture = () => observedChanges ? captureCommandWorkspace(captureWorkspace, request) : captureWorkspace(request);
       const observeWorkspace = timed ? () => timed(request, 'command_capture', capture) : capture;

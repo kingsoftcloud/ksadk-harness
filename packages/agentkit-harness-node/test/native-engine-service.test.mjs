@@ -73,7 +73,7 @@ test('resuming a claimed local command recovers its ungranted approval without a
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
   runtime.start({ runId, objective: 'Run the fixture.', durableApprovals: true });
   const { snapshot, configuration } = store.authority(scope, runId);
-  assert.equal(configuration.rateLimitRetryPolicy, 'short-exponential/v1');
+  assert.equal(configuration.rateLimitRetryPolicy, 'short-exponential/v2');
   assert.equal(configuration.profile.maxProviderRetries, 3);
   assert.equal(configuration.profile.maxRateLimitRetries, 10);
   assert.equal(configuration.tools.find(item => item.name === 'run_command').approvalPolicy, 'durable-preflight/v1');

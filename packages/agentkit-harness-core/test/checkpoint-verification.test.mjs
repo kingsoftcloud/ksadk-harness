@@ -223,7 +223,7 @@ test('a command-only task can run its missing check inside the model reserve and
   assert.equal(commands, 1);
 });
 
-test('the last model slot can repair a failed workspace receipt and deliver only after a fresh pass', async () => {
+for (const cutoff of [false, true]) test(`the last model slot repairs a failed workspace receipt after ${cutoff ? 'a slow cutoff' : 'an ordinary failure'}`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const item = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -231,20 +231,33 @@ test('the last model slot can repair a failed workspace receipt and deliver only
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null },
     tools: ['write', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false })),
-    limits: { maxModelCalls: 2, finalizationReserveModelCalls: 1, maxRepairs: 1 },
+    ...(cutoff ? { outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+      profile: { ...fixture().config.profile, requestTimeoutMs: 210_000 } } : {}),
+    limits: { maxModelCalls: cutoff ? 3 : 2, finalizationReserveModelCalls: 1, maxRepairs: 1,
+      ...(cutoff ? { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 220_000 } : {}) },
   });
   const store = new MemoryRunStore();
-  let models = 0, revision = 0;
+  let models = 0, revision = 0, elapsed = 0;
   const tests = [];
-  const kernel = new NativeKernel({ store, owner: 'last-slot', digest, ports: {
+  const kernel = new NativeKernel({ store, owner: 'last-slot', digest, monotonicNow: () => elapsed, ports: {
     model: { async generate(request) {
       models++;
       assert.equal(request.finalizationOnly, false);
       assert.ok(request.tools.some(tool => tool.name === 'write'));
-      if (models > 1) {
+      if (models > (cutoff ? 2 : 1)) {
         const feedback = request.messages.filter(message => message.kind === 'verification_observation').at(-1);
         assert.deepEqual(JSON.parse(feedback.content).failed.map(check => check.id), [item.id]);
         assert.deepEqual(tests, [1]);
+      }
+      if (cutoff && models === 2) {
+        elapsed = 182_340;
+        return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
+          outputBoundary: 'no-visible-output/v1', usageReported: true,
+          usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+      }
+      if (cutoff && models === 3) {
+        assert.match(request.messages.findLast(message => message.kind === 'output_limit_reasoning_observation')?.content ?? '', /repair the workspace/);
+        elapsed = 206_000;
       }
       const response = call('write');
       response.toolCalls[0].callId = 'edit-' + models;
@@ -274,9 +287,9 @@ test('the last model slot can repair a failed workspace receipt and deliver only
   } });
   kernel.start(snapshot, config);
   const result = await kernel.runUntilIdle(scope, 'run');
-  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, models, tests, revision, events: store.events(scope, 'run').slice(-25).map(event => event.kind) }));
-  assert.equal(result.usage.modelCalls, 2);
-  assert.equal(models, 2);
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, models, tests, elapsed, revision, events: store.events(scope, 'run').slice(-25).map(event => event.kind) }));
+  assert.equal(result.usage.modelCalls, cutoff ? 3 : 2);
+  assert.equal(models, cutoff ? 3 : 2);
   assert.equal(revision, 2);
   assert.deepEqual(tests, [1, 2]);
   assert.equal(result.verification.workspaceRevision, 'workspace-2');

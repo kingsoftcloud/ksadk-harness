@@ -718,12 +718,15 @@ test('Responses reasoning truncation keeps the full budget and can recover on th
     .includes(message.kind)).length, 1);
 });
 
-for (const [attemptMs, pause, usageReported] of [[167_000, true, true], [167_000, true, false], [45_000, false, true]]) {
-  test(`bounded reasoning cutoff (${attemptMs}ms, usage=${usageReported}) defers only when the next attempt cannot fit; reopening retains receipts`, async t => {
+for (const [attemptMs, pause, usageReported] of [
+  [167_000, false, true], [167_000, false, false], [45_000, false, true], [191_000, true, true],
+]) {
+  test(`bounded reasoning cutoff (${attemptMs}ms, usage=${usageReported}) continues inside the execution window and retains receipts on reopen`, async t => {
     let active = 0, calls = 0, writes = 0;
     const run = setup(t, { sqlite: true, options: {
       outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
-      limits: { maxWallMs: 220_000, effectTimeoutMs: 210_000 }, tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
+      limits: { maxWallMs: 220_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 210_000 },
+      tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
       contract: { objective: 'Write once and check', acceptance: [acceptance()] },
       profile: { ...fixture().config.profile, requestTimeoutMs: 200_000, contextWindow: 65_536, maxOutputTokens: 16_384 },
     }, model: async request => {
@@ -753,3 +756,115 @@ for (const [attemptMs, pause, usageReported] of [[167_000, true, true], [167_000
     assert.equal(run.store.load(scope, 'run').intents.filter(intent => intent.kind === 'tool').length, 1);
   });
 }
+
+
+test('the 11 recorded slow cutoffs admit repair while leaving the original 30s verification reserve', () => {
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v8',
+    outputRestartPolicy: 'per-response/v2',
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000 },
+  });
+  const result = response('', 'output_limit', {
+    textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
+    usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 },
+  });
+  const samples = [
+    [182_340, 31_241], [180_695, 29_479], [157_251, 68_988], [161_747, 76_317],
+    [180_589, 30_935], [194_255, 32_560], [193_609, 32_860], [192_175, 30_810],
+    [178_938, 33_443], [190_683, 30_015], [149_986, 73_225],
+  ];
+  for (const [elapsedMs, previousAttemptMs] of samples) {
+    assert.ok(elapsedMs + previousAttemptMs >= 210_000, '0.0.51 would pause');
+    for (const continuations of [0, 1]) {
+      const changes = reduceModel({ ...snapshot, continuations }, result, config, 1, 0, digest,
+        undefined, undefined, { elapsedMs });
+      assert.equal(changes.phase, 'preparing_context', `elapsed=${elapsedMs} continuations=${continuations}`);
+      assert.equal(changes.continuations, continuations + 1);
+      assert.equal(changes.reasoningStallRetry, true);
+    }
+  }
+});
+
+test('a late recovery tool batch is discarded at the verification reserve; reopen reuses committed receipts', async t => {
+  let active = 0, calls = 0;
+  const effects = [];
+  const run = setup(t, { sqlite: true, options: {
+    outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 220_000 },
+    profile: { ...fixture().config.profile, maxOutputTokens: 8192, requestTimeoutMs: 210_000, streamTimeoutPolicy: 'idle/v1' },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    contract: { objective: 'Apply and verify repair', acceptance: [acceptance()] },
+  }, model: async (request, onStream) => {
+    calls++;
+    if (calls === 2) {
+      active = 182_340;
+      return response('', 'output_limit', {
+        textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+        usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 },
+      });
+    }
+    if (calls === 3) {
+      assert.match(request.messages.at(-1).content, /next concrete step/);
+      assert.equal(request.profile.maxOutputTokens, 8192);
+      active = 209_000;
+      onStream({ kind: 'tool_delta', text: 'partial' });
+      active = 210_001;
+    }
+    return response('', 'tool_calls', {
+      toolCalls: [{ callId: `call-${calls}`, name: 'run_command', arguments: {} }],
+    });
+  }, tools: async request => {
+    effects.push(request.call.callId);
+    return { status: 'ok', content: 'Committed once' };
+  }, verification: async () => assert.fail('An unapplied repair cannot be verified') });
+  const clock = { monotonicNow: () => active };
+  const paused = await run.kernel(clock).runUntilIdle(scope, 'run');
+  assert.equal(paused.phase, 'paused', JSON.stringify({ calls, effects, active, reason: paused.reason,
+    events: run.store.events(scope, 'run').slice(-25).map(event => [event.kind, event.payload?.reason]) }));
+  assert.equal(paused.reason, 'output_recovery_deadline');
+  assert.equal(paused.activeElapsedMs, 210_001);
+  assert.deepEqual(effects, ['call-1']);
+  assert.equal(paused.verification, null);
+  const receipts = run.store.load(scope, 'run').receipts;
+  run.reopen();
+  assert.equal((await run.kernel(clock).runUntilIdle(scope, 'run')).phase, 'paused');
+  assert.equal(calls, 3);
+  assert.deepEqual(effects, ['call-1']);
+  assert.deepEqual(run.store.load(scope, 'run').receipts, receipts);
+});
+
+for (const retryAfterMs of [5_000, 25_000]) test(`a ${retryAfterMs}ms Retry-After respects the recovery window and its separate counter`, async t => {
+  let active = 0, now = 1_000_000, calls = 0;
+  const run = setup(t, { options: {
+    outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+    providerRecoveryPolicy: 'provider-recovery/v3',
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 220_000 },
+    profile: { ...fixture().config.profile, maxOutputTokens: 8192, requestTimeoutMs: 210_000 },
+  }, model: async () => {
+    if (++calls === 1) {
+      active = 190_000;
+      return response('', 'output_limit', {
+        textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+        usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 }, usageReported: true,
+      });
+    }
+    if (calls === 2) return response('', 'provider_retryable_error', { failureKind: 'rate_limit', retryAfterMs });
+    return response('Recovered after the provider wait.');
+  } });
+  const kernel = run.kernel({ monotonicNow: () => active, now: () => now });
+  const waiting = await kernel.runUntilIdle(scope, 'run', { waitForRetry: false });
+  assert.equal(calls, 2);
+  assert.equal(waiting.continuations, 1);
+  assert.equal(waiting.providerRetryNotBefore, now + retryAfterMs);
+  if (retryAfterMs > 20_000) {
+    assert.equal(waiting.phase, 'paused');
+    assert.equal(waiting.reason, 'provider_unavailable');
+    return;
+  }
+  assert.equal(waiting.phase, 'preparing_context');
+  now += retryAfterMs;
+  const resumed = await kernel.runUntilIdle(scope, 'run', { waitForRetry: false });
+  assert.equal(calls, 3);
+  assert.equal(resumed.phase, 'completed');
+  assert.equal(resumed.finalText, 'Recovered after the provider wait.');
+});

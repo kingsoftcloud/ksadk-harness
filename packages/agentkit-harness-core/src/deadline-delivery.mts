@@ -19,6 +19,11 @@ export function isWallBudgetStopBatch(snapshot: RunSnapshot, config: RunConfigur
 
 const claimed = (s: RunSnapshot, kind: 'model' | 'tool') => s.usage[kind === 'model' ? 'modelCalls' : 'toolCalls']
   + s.descendantUsage[kind === 'model' ? 'modelCalls' : 'toolCalls'] + outstandingChildCalls(s, kind);
+export function reasoningRecoveryReserve(snapshot: RunSnapshot, config: RunConfiguration): number {
+  const route = snapshot.executionRoutingTakeover?.active;
+  const routingReserve = route?.budgetRunId === snapshot.runId ? route.limits?.deliveryReserveMs ?? 0 : 0;
+  return Math.max(config.limits.finalizationReserveWallMs, routingReserve);
+}
 export function wallDeliveryOnly(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const quote = snapshot.executionBudgetObservation, reserve = config.limits.finalizationReserveWallMs;
   return reserve > 0 && config.limits.maxWallMs !== null && !!quote && quote.runId === snapshot.runId

@@ -43,6 +43,7 @@ import { collectContextContributions, contextSourceUnavailable, expiredHostContr
 import { validateInstructionScopes } from './instruction-scopes.mjs';
 import { refreshContextSources } from './context-source-refresh.mjs';
 import { outputRestartPayload, reasoningStallRetryTokens } from './output-recovery.mjs';
+import { responseContinuationPending } from './response-continuation.mjs';
 import { reduceTurnInput } from './turn-input.mjs';
 import { modelStreamCapture } from './model-stream.mjs';
 import { browserRecoveryTransition } from './browser-runtime.mjs';
@@ -57,7 +58,7 @@ import type { ChildLifecycleResult, ChildTaskControlState } from './child-contra
 import { childControlDelivery } from './child-control.mjs';
 import type { BackgroundCommandObservation, BackgroundCommandRequest } from './background-contract.mjs';
 import { toolResourceUsageFacts, unknownToolResourceUsageFacts } from './tool-resource-usage.mjs';
-import { deliverySummaryAllowed, deliveryTaskMessages, wallBudgetStop } from './deadline-delivery.mjs';
+import { deliverySummaryAllowed, deliveryTaskMessages, reasoningRecoveryReserve, wallBudgetStop } from './deadline-delivery.mjs';
 
 export interface RunTiming {
   runId: string;
@@ -526,7 +527,7 @@ export class NativeKernel {
         }
         if (route?.active?.budgetRunId === snapshot.runId && snapshot.phase === 'preparing_context'
           && snapshot.pendingIntent === null && !snapshot.pendingTools.length
-          && (snapshot.reasoningStallRetry || snapshot.usage.modelCalls === route.active.startedModelCalls)
+          && snapshot.usage.modelCalls === route.active.startedModelCalls
           && !hasRoutingDeliveryTime(route.active.limits, config.limits.maxWallMs === null
             ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot))) {
           this.commit(snapshot, lease, transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context',
@@ -540,8 +541,11 @@ export class NativeKernel {
             ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
           const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy != null
             && (snapshot.providerRetryNotBefore ?? 0) > this.now();
+          const recoveryReserve = snapshot.reasoningStallRetry && config.outputRecoveryPolicy === 'response-boundary/v8'
+            && snapshot.phase === 'preparing_context' && !responseContinuationPending(snapshot, config)
+            ? reasoningRecoveryReserve(snapshot, config) : 0;
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
-            && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining) {
+            && snapshot.pendingIntent === null && snapshot.retryNotBefore - this.now() >= wallRemaining - recoveryReserve) {
             this.commit(snapshot, lease, transition(snapshot, { phase: 'paused', resumePhase: snapshot.phase,
               reason: 'provider_unavailable', providerRetryNotBefore: snapshot.retryNotBefore },
               [{ kind: 'model.retry_exhausted', payload: { reason: 'provider_unavailable', retryAt: snapshot.retryNotBefore,
@@ -874,13 +878,17 @@ export class NativeKernel {
       && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
       && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
     const routing = snapshot.executionRoutingTakeover?.active;
+    const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
+      && intent.payload.finalizationOnly !== true && configuration.outputRecoveryPolicy === 'response-boundary/v8'
+      && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
-    const normalReserve = handoff ? reserve : 0;
+    const normalReserve = handoff || taskRecovery ? reserve : 0;
     const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve));
     const boundaryCode = () => routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
-      : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
+      : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'
+        : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
     const timeoutMs = Math.min(portTimeout, wallBoundary() - started);
     let deadline = started + timeoutMs;
     let timeoutCode = wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
@@ -893,7 +901,7 @@ export class NativeKernel {
       const now = this.monotonicNow();
       // Late progress cannot revive the expired attempt or its wall allowance.
       if (now >= deadline) { abort.abort(new NativeError(timeoutCode)); return; }
-      if (event.kind === 'tool_delta' || event.kind === 'text' && event.text.trim()) routingReserve = 0;
+      if (!taskRecovery && (event.kind === 'tool_delta' || event.kind === 'text' && event.text.trim())) routingReserve = 0;
       const wallDeadline = wallBoundary();
       deadline = Math.min(now + portTimeout, wallDeadline);
       timeoutCode = wallDeadline <= now + portTimeout ? boundaryCode() : 'effect_timeout';
@@ -1001,7 +1009,7 @@ export class NativeKernel {
             request.messages, request.tools, request.profile, this.digest), this.digest);
           const settledAt = this.monotonicNow();
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
-            { elapsedMs: this.elapsed(snapshot, settledAt), attemptMs: settledAt - started });
+            { elapsedMs: this.elapsed(snapshot, settledAt) });
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
@@ -1356,6 +1364,12 @@ export class NativeKernel {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'finalizing', outcome: 'blocked', reason: code };
         if (this.policies.forRun(configuration).review.reviewPending(snapshot)) changes = this.policies.forRun(configuration).review.unavailableReview(snapshot, code);
+      } else if (taskRecovery && abort.signal.aborted && error === abort.signal.reason && !signal.aborted
+        && code === 'output_recovery_deadline') {
+        raw = { code }; status = 'failed';
+        changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',
+          outcome: null, reason: code, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
+        facts.push({ kind: 'run.paused', payload: { reason: code } });
       } else if (handoff && abort.signal.aborted && error === abort.signal.reason && !signal.aborted
         && code === 'wall_finalization_reserved') {
         raw = { code }; status = 'failed';

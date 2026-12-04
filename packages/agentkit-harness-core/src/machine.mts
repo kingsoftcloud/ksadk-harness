@@ -21,7 +21,7 @@ import { responseBoundaryRecovery, responseContinuationPending, responseScopedOu
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
-import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, rememberDeliveryWrite, scopedDeliveryReader, wallDeliveryOnly } from './deadline-delivery.mjs';
+import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, wallDeliveryOnly } from './deadline-delivery.mjs';
 import { executionContinuityView, nextContinuityState } from './context-planning.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -396,7 +396,7 @@ export function validateModelResult(input: ModelResult): ModelResult {
 }
 export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: RunConfiguration, now: number, random: number,
   digest: (value: unknown) => string = canonical, responseId = `${snapshot.runId}:review:${snapshot.usage.modelCalls}`, policies = new NativePolicyRegistry(),
-  timing?: { elapsedMs: number; attemptMs: number }): Partial<RunSnapshot> {
+  timing?: { elapsedMs: number }): Partial<RunSnapshot> {
   const validated = validateModelResult(input);
   const result = validated.kind === 'tool_calls' && !policies.forRun(config).review.reviewPending(snapshot)
     ? { ...validated, toolCalls: resolveDiscoveredCalls(snapshot, config, validated.toolCalls) } : validated;
@@ -560,12 +560,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         ? { phase: 'paused', resumePhase: 'preparing_context', outcome: null, reason: 'output_budget_exhausted',
           messages: result.text ? continuation().messages : snapshot.messages }
         : { phase: 'finalizing', outcome: 'unverified', reason: 'continuation_budget_exhausted' };
-      // Use a sealed empty stop even when the provider omitted reasoning
-      // usage. The previous attempt estimates another full-budget request.
-      if (fullBudgetRecovery && resumable && emptyCutoff && result.textCommitVersion === 'provider-finished-text/v1'
-        && snapshot.continuations < continuationLimit && !responseContinuationPending(snapshot, config)
-        && timing && config.limits.maxWallMs !== null
-        && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
+      const timedEmptyCutoff = fullBudgetRecovery && resumable && emptyCutoff
+        && result.textCommitVersion === 'provider-finished-text/v1' && !responseContinuationPending(snapshot, config)
+        && timing !== undefined && config.limits.maxWallMs !== null;
+      // The last response duration is not the cost of a smaller next action.
+      // Admit recovery inside the actual execution window and enforce its
+      // deadline when the model call is dispatched.
+      if (timedEmptyCutoff && snapshot.continuations < continuationLimit && config.limits.maxWallMs !== null
+        && timing.elapsedMs + reasoningRecoveryReserve(snapshot, config) >= config.limits.maxWallMs)
         return { ...base, ...exhausted(), reason: snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
           ? 'routing_delivery_time_unavailable' : 'output_recovery_deadline', messages: continuation().messages };
       // A provider may clamp generation to the remaining window and report
@@ -581,7 +583,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         return { ...base, phase: 'compacting', continuations: snapshot.continuations + 1,
           context: { ...snapshot.context, preparedCursor: null }, messages: continuation().messages };
       }
-      if (stalled) {
+      if (stalled || timedEmptyCutoff) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
         if (fullBudgetRecovery ? snapshot.continuations >= Math.min(continuationLimit, 2)
@@ -593,8 +595,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'
-              : snapshot.executionRoutingTakeover?.active
-                ? 'Start with one executable step toward the first unmet requirement. Use the retained evidence and make one tool call now. Leave the rest for later.'
+              : timedEmptyCutoff
+                ? 'The previous response spent its output budget without taking action. Start from the last committed state. Take only the next concrete step now and finish its tool arguments. If an existing check failed, use its evidence to repair the workspace before checking again. Leave completed commands untouched. If the task needs no tool, provide the answer directly.'
+                : snapshot.executionRoutingTakeover?.active
+                  ? 'Start with one executable step toward the first unmet requirement. Use the retained evidence and make one tool call now. Leave the rest for later.'
                 : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];

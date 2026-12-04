@@ -42,6 +42,32 @@ function commandDisplay(name, value) {
     ...(typeof value.cwd === 'string' ? { cwd: value.cwd } : {}) };
 }
 
+function applyEngineTimeline(task, event, options) {
+  let next = task;
+  for (const frame of engineEventToTimeline(event, options)) next = reduce(next, frame);
+
+  const modelRequest = event.category === 'model' && event.title === 'request';
+  const settled = modelRequest && event.kind === 'effect.settled';
+  const discard = next.taskState !== 'running' || event.kind === 'run.terminal'
+    || event.kind === 'model.completed' && (event.title !== 'final_candidate' || !event.detail || event.calls?.length)
+    || ['model.retry_scheduled', 'model.stream_interrupted', 'run.paused'].includes(event.kind)
+    || modelRequest && event.kind === 'effect.prepared';
+  if (!settled && !discard) return next;
+  const preview = task.items.findLast(item => item.kind === 'text' && item.preview);
+  if (!preview) return next;
+
+  // The model receipt can reach Studio a poll before the committed answer.
+  // Keep already-visible text in that gap, retiring it if the run moves on.
+  if (settled && !discard && task.modelThinkingId === preview.responseId && !next.items.includes(preview)) {
+    const following = task.items.slice(task.items.indexOf(preview) + 1)
+      .find(item => item.kind !== 'tool-preview');
+    const anchor = following ? next.items.findIndex(item => item.id === following.id) : -1;
+    return { ...next, items: next.items.toSpliced(anchor < 0 ? next.items.length : anchor, 0, preview) };
+  }
+
+  return discard ? { ...next, items: next.items.filter(item => !item.preview) } : next;
+}
+
 /** Transport adapter only. The package owns lifecycle and presentation. */
 function admittedContextMarker(event, sessionId) {
   const data = event.data, marker = data?.marker;
@@ -108,8 +134,8 @@ export function createSessionTaskProjector({ sessionId } = {}) {
           ...(data.event.title === 'completed' ? { deliverySeq: event.seq } : {}) } : {}) });
       if (Number.isSafeInteger(data.settledThinkingBlock) && data.settledThinkingBlock >= 0)
         settledEngineThoughts.add(engineBlock(data.settledThinkingBlock));
-      for (const frame of engineEventToTimeline(data.event, { runId: data.runId, time: event.time, startedAt: task.taskStartedAt ?? event.time }))
-        task = reduce(task, frame);
+      if (!task.runId) task = { ...task, runId: data.runId };
+      task = applyEngineTimeline(task, data.event, { runId: data.runId, time: event.time, startedAt: task.taskStartedAt ?? event.time });
       tasks.set(turn, task);
       return;
     }
@@ -213,6 +239,7 @@ export function createSessionTaskProjector({ sessionId } = {}) {
       const reason = data.reason;
       if (replies.has(turn)) replies.set(turn, { ...replies.get(turn), time: event.time, seq: event.seq,
         branchable: reason?.kind === 'completed' });
+      if (task.items.some(item => item.preview)) task = { ...task, items: task.items.filter(item => !item.preview) };
       if (engine?.terminal) {
         const finalAnswerId = finalAnswers.get(turn);
         if (!task.finalAnswerId && finalAnswerId && reason?.kind === 'completed'
@@ -279,6 +306,8 @@ export function nativeTaskState(state, status, running) {
     : status.phase === 'interrupted' || !active && !['paused', 'awaiting_interaction', 'awaiting_reconciliation'].includes(status.phase)
         ? 'interrupted' : status.phase === 'paused' ? 'paused'
           : ['awaiting_interaction', 'awaiting_reconciliation'].includes(status.phase) ? 'waiting' : 'running';
+  if (status.phase === 'completed' && taskState !== 'blocked' && !status.error
+    && state.taskState === 'running' && state.items.some(item => item.preview)) taskState = 'running';
   const toolStates = status.toolStates?.contract === 'agentkit.native-tool-states/v1' && status.toolStates.runId === status.runId
     ? new Map(status.toolStates.calls.map(call => [call.callId, call.status])) : new Map();
   const observations = status.commandPreviews;
@@ -291,7 +320,7 @@ export function nativeTaskState(state, status, running) {
       && new TextEncoder().encode(call.display.stdout + call.display.stderr).length <= 65536)
       .map(call => [call.callId, { display: { kind: 'command_preview', stdout: call.display.stdout, stderr: call.display.stderr },
         truncated: call.truncated === true }])) : new Map();
-  let presented = { ...state, items: state.items.map(item => item.kind === 'tool' && item.name === 'run_command'
+  let presented = { ...state, items: state.items.filter(item => !item.preview || taskState === 'running').map(item => item.kind === 'tool' && item.name === 'run_command'
       && !['completed', 'failed'].includes(item.status) && previews.has(item.callId)
       ? { ...item, status: 'running', display: previews.get(item.callId).display,
         progress: previews.get(item.callId).truncated ? '运行中的输出预览已截断' : null } : item.kind === 'tool' && toolStates.has(item.callId)

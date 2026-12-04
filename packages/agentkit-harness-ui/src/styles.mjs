@@ -19,6 +19,7 @@ export const styles = `
   --harness-thought: color-mix(in srgb, currentColor 40%, transparent);
   --harness-thinking-filter: grayscale(1) contrast(2) invert(1) brightness(1.2);
   --harness-thinking-blend: multiply;
+  --harness-thinking-highlight: brightness(.15);
   --harness-verification-warning: #875718;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: var(--ui-font-size, 14px);
@@ -33,12 +34,14 @@ export const styles = `
 .harness-timeline-shell[data-theme="dark"] {
   --harness-thinking-filter: grayscale(1) contrast(2) brightness(.83);
   --harness-thinking-blend: screen;
+  --harness-thinking-highlight: brightness(1.8);
   --harness-verification-warning: #dfbe8c;
 }
 @media (prefers-color-scheme: dark) {
   .harness-timeline-shell:not([data-theme="light"]) {
     --harness-thinking-filter: grayscale(1) contrast(2) brightness(.83);
     --harness-thinking-blend: screen;
+    --harness-thinking-highlight: brightness(1.8);
     --harness-verification-warning: #dfbe8c;
   }
 }
@@ -74,17 +77,6 @@ export const styles = `
 .harness-plan-label { color: var(--harness-fg-muted); }
 .harness-plan-current { color: var(--harness-running); }
 .harness-thinking-placeholder { color: var(--harness-fg-muted); padding: 4px 2px; }
-.harness-shimmer {
-  background: linear-gradient(90deg, var(--harness-fg-muted), var(--harness-fg), var(--harness-fg-muted));
-  background-size: 200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: harness-shimmer 1.4s linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .harness-shimmer { animation: none; color: var(--harness-fg-muted); }
-}
 @keyframes harness-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .harness-text { white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .harness-thought, .harness-tool {
@@ -110,7 +102,23 @@ export const styles = `
 .harness-icon { width: 16px; height: 16px; display: inline-block; flex: 0 0 auto; vertical-align: -0.15em; }
 .harness-tool-kind-icon, .harness-file-icon { color: var(--harness-fg-muted); }
 .harness-thought-icon { color: var(--harness-thought); }
-.harness-thinking-mark { filter: var(--harness-thinking-filter); mix-blend-mode: var(--harness-thinking-blend); object-fit: contain; }
+.harness-thinking-mark-frame { position: relative; }
+.harness-thinking-mark-frame > img {
+  /* The original artwork includes space around its cloud silhouette. */
+  position: absolute; width: 23px; height: 23px; top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  mix-blend-mode: var(--harness-thinking-blend);
+}
+.harness-thinking-mark { filter: var(--harness-thinking-filter); }
+.harness-thinking-sweep {
+  filter: var(--harness-thinking-filter) var(--harness-thinking-highlight);
+  animation: harness-thinking-sweep 1.8s ease-in-out infinite;
+}
+@keyframes harness-thinking-sweep {
+  0% { clip-path: inset(0 100% 0 0); }
+  16% { clip-path: inset(0 80% 0 0); }
+  62%, 100% { clip-path: inset(0 0 0 100%); }
+}
 .harness-tool-chevron, .harness-thought-chevron {
   color: var(--harness-fg-muted); flex: 0 0 auto; transition: transform 0.2s ease-out, opacity 0.2s ease-out;
   opacity: 0;
@@ -134,10 +142,15 @@ export const styles = `
   animation: harness-retry-blink 1s step-end infinite;
 }
 @keyframes harness-retry-blink { 50% { opacity: .2; } }
-@media (prefers-reduced-motion: reduce) { .harness-retry-caret { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .harness-thinking-sweep { display: none; animation: none; }
+  .harness-retry-caret { animation: none; }
+}
+.harness-timeline-shell[data-reduced-motion="true"] .harness-thinking-sweep { display: none; animation: none; }
+.harness-timeline-shell[data-reduced-motion="true"] .harness-retry-caret { animation: none; }
 .harness-thought-preview {
   color: var(--harness-fg-muted); font-style: normal; overflow: hidden; white-space: nowrap;
-  text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; max-width: 60ch;
+  text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; max-width: 60ch;
 }
 .harness-thought-preview-text { display: inline-block; min-width: 100%; }
 .harness-tool-title { font-weight: 500; color: var(--harness-fg-muted); flex-shrink: 0; white-space: nowrap; }

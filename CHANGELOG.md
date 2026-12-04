@@ -18,6 +18,11 @@
   sent to the model. Preserve paging handles after completion, including the task ID and
   output cursors. Workspace results, external tool payloads, and stored receipts are preserved.
 
+## 0.0.48 - 2026-12-04
+
+- Use a consistent monochrome Kingsoft Cloud mark for thinking, model retries and context compaction. Show live reasoning beside the mark, keep retry information readable, and respect reduced-motion preferences.
+- Keep live answer text visible until the committed answer replaces it. Closing a model request no longer briefly clears the response.
+
 ## 0.0.47 - 2026-12-04
 
 - Show thinking with a monochrome Kingsoft Cloud mark and show verification status for runs with required checks.

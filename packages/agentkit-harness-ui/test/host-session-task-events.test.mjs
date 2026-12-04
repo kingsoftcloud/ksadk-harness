@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildViewModel } from '../src/view.mjs';
+import { findByTestId } from './helpers.mjs';
 import { createSessionTaskProjector, nativeTaskState, nativeHistoricalToolState } from '../src/host/session-task-events.mjs';
 
 const entry = (seq, type, data) => ({ type: 'event', event: { seq, type, time: 1000 + seq, data: { turn: 1, step: 1, ...data } } });
+const assistantRow = view => findByTestId(view, 'harness-timeline-list').children
+  .find(row => row.props?.['data-testid'] === 'text-block' && row.props['data-role'] === 'assistant');
 const window = (revision, entries, change = { kind: 'replace', entries }) => ({ revision, entries, change });
 
 test('the Studio turn end keeps the engine verification outcome and reason', () => {
@@ -307,10 +311,37 @@ test('independent model text previews update in place and retire on retry, settl
     preview(7, 'late stale output'), preview(8, 'Successful', nextId));
   state = projector.project(window(3, rows))[0].state;
   assert.deepEqual(state.items.filter(item => item.preview).map(item => item.text), ['Successful']);
-  rows.push(engine(9, 'effect.settled', { category: 'model', title: 'request', requestId: nextId }),
-    engine(10, 'run.terminal', { title: 'completed', status: 'unverified', detail: 'Successful answer' }));
-  const settled = projector.project(window(4, rows));
+  const streamingRow = assistantRow(buildViewModel(state));
+  const receipt = engine(9, 'effect.settled', { category: 'model', title: 'request', requestId: nextId });
+  const completion = engine(10, 'model.completed', { title: 'final_candidate', requestId: nextId, detail: 'Successful answer' });
+  rows.push(receipt);
+  const received = projector.project(window(4, rows, { kind: 'append', entries: [receipt] }))[0].state;
+  assert.equal(received.modelRequestActive, false);
+  assert.equal(received.finalAnswerId, null);
+  assert.equal(received.items.find(item => item.preview)?.text, 'Successful');
+  rows.push(completion);
+  const candidate = projector.project(window(5, rows, { kind: 'append', entries: [completion] }))[0].state;
+  assert.equal(candidate.finalAnswerId, null);
+  const earlyStatus = nativeTaskState(candidate, { runId, phase: 'completed', outcome: 'verified' }, false);
+  assert.equal(earlyStatus.taskState, 'running', 'the status poll can arrive ahead of the committed answer');
+  assert.equal(assistantRow(buildViewModel(earlyStatus)).props.key, streamingRow.props.key);
+  const terminal = engine(11, 'run.terminal', { title: 'completed', status: 'unverified', detail: 'Successful answer' });
+  const settled = projector.project(window(6, [...rows, terminal], { kind: 'append', entries: [terminal] }));
   assert.equal(settled[0].state.items.some(item => item.preview), false);
   assert.deepEqual(settled[0].state.items.filter(item => item.kind === 'text').map(item => item.text), ['Successful answer']);
-  assert.deepEqual(createSessionTaskProjector({ sessionId: 'session' }).project(window(5, rows)), settled);
+  assert.equal(assistantRow(buildViewModel(settled[0].state)).props.key, streamingRow.props.key);
+  assert.deepEqual(createSessionTaskProjector({ sessionId: 'session' }).project(window(7, [...rows, terminal])), settled);
+  const committed = [...rows, terminal].filter(row => row.event.type !== 'agentkit/native-engine-text');
+  const reloaded = createSessionTaskProjector({ sessionId: 'session' }).project(window(8, committed))[0].state;
+  assert.equal(assistantRow(buildViewModel(reloaded)).props.key, streamingRow.props.key);
+  for (const abandoned of [
+    engine(11, 'model.retry_scheduled', { attempt: 1, retryAt: 5000, httpStatus: 429 }),
+    engine(11, 'model.stream_interrupted', {}),
+    engine(11, 'run.terminal', { title: 'failed', status: 'failed' }),
+    engine(11, 'model.completed', { title: 'tool_calls', detail: 'Using a tool', calls: [{ callId: 'read', name: 'read_workspace_file' }] }),
+  ]) {
+    const state = createSessionTaskProjector({ sessionId: 'session' }).project(window(1, [...rows, abandoned]))[0].state;
+    assert.equal(state.items.some(item => item.preview), false);
+    assert.equal(state.finalAnswerId, null);
+  }
 });

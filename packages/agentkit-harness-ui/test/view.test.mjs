@@ -56,8 +56,9 @@ test("thought block is collapsed by default, shows a preview while streaming, an
   assert.equal(attr(details, "open"), false, "thoughts default to collapsed");
   assert.equal(attr(details, "data-item-id"), "th-1");
   assert.equal(attr(details, "aria-expanded"), false);
-  // streaming label + preview present; no token/char count ever rendered
-  assert.equal(textOf(findByTestId(thought, "thought-label")), "Thinking…");
+  // The live line follows the mark; the status remains available to assistive technology.
+  assert.equal(findByTestId(thought, "thought-label"), null);
+  assert.equal(attr(findByTestId(thought, "thought-toggle"), "aria-label"), "Thinking…");
   assert.ok(findByTestId(thought, "thought-preview"), "collapsed streaming thought shows a bounded preview");
   assert.match(textOf(thought), /Step 2: plan/);
   assert.doesNotMatch(textOf(thought), /\d+\s*(token|char)/i, "no invented token/char count");
@@ -79,11 +80,13 @@ test("thought summary carries the monochrome cloud mark, motion text, and reason
   const tree = viewFor(streamScenario());
   const thought = findByTestId(tree, "thought-block");
   const toggle = findByTestId(thought, "thought-toggle");
-  assert.equal(toggle.children[0].type, 'img');
-  assert.match(attr(toggle.children[0], 'className'), /harness-thinking-mark/);
-  assert.equal(attr(toggle.children[0], 'alt'), '');
+  const [mark, line, caret] = toggle.children;
+  assert.equal(attr(mark.children[0], 'className'), 'harness-thinking-mark');
+  assert.equal(attr(mark.children[0], 'alt'), '');
+  assert.equal(attr(mark.children[1], 'className'), 'harness-thinking-sweep');
+  assert.equal(attr(line, 'data-testid'), 'thought-preview');
+  assert.equal(attr(caret, 'className'), 'harness-retry-caret');
   assert.equal(toggle.children.at(-1).type, 'svg');
-  assert.match(JSON.stringify(findByTestId(toggle, "thought-label")), /harness-shimmer/);
   // Streaming preview declares the horizontal mask hook (binding fills it in).
   const preview = findByTestId(thought, "thought-preview");
   assert.equal(attr(preview, "data-reasoning-streaming-mask"), "none");

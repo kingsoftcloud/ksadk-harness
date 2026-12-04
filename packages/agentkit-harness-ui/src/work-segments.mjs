@@ -19,8 +19,10 @@ export function conversationWorkSegments(state, items) {
     const candidate = rows.find(item => item.id === state.finalAnswerId)
       ?? (state.taskState === 'completed' && index === segments.length - 1 ? rows.at(-1) : null);
     const final = closed && candidate?.kind === 'text' && candidate.role !== 'user' && !candidate.streaming ? candidate : null;
+    // A live answer uses the same top-level slot as its committed replacement.
     const answerIndex = final ? rows.findIndex(item => item.kind === 'text' && (item.id === final.id
-      || final.sourceMessageId && item.sourceMessageId === final.sourceMessageId)) : -1;
+      || final.sourceMessageId && item.sourceMessageId === final.sourceMessageId))
+      : !ended && rows.at(-1)?.preview === true ? rows.length - 1 : -1;
     const process = answerIndex >= 0 ? rows.slice(0, answerIndex) : rows;
     return { ...segment, process, following: answerIndex >= 0 ? rows.slice(answerIndex) : [],
       collapsible: ended && process.length > 0, showDuration: ended && rows.length > 0 };

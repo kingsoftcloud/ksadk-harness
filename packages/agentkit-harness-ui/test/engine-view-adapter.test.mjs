@@ -144,7 +144,7 @@ test("a compaction request uses its own activity label and never looks like ordi
   const compacting = reduceAll(initialState(), engineEventsToTimeline(events.slice(0, -1)));
   const visible = state => JSON.stringify(buildViewModel(state, { locale: "zh-CN" }));
   assert.match(visible(compacting), /正在压缩上下文/);
-  assert.doesNotMatch(visible(compacting), /harness-thinking-mark/);
+  assert.match(visible(compacting), /harness-thinking-sweep/);
   assert.doesNotMatch(visible(compacting), /model-thinking/);
   assert.doesNotMatch(visible(reduceAll(compacting, engineEventsToTimeline(events))), /model-compaction/);
 });

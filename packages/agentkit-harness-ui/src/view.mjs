@@ -79,8 +79,14 @@ export function brainIcon(className) {
   ], className);
 }
 
-function thinkingMark() {
-  return h('img', { src: KINGSOFT_CLOUD_MARK, alt: '', 'aria-hidden': 'true', className: 'harness-icon harness-thinking-mark' });
+function thinkingMark(active = false) {
+  return h('span', { className: 'harness-icon harness-thinking-mark-frame', 'aria-hidden': 'true' },
+    h('img', { src: KINGSOFT_CLOUD_MARK, alt: '', className: 'harness-thinking-mark' }),
+    active ? h('img', { src: KINGSOFT_CLOUD_MARK, alt: '', className: 'harness-thinking-sweep' }) : null);
+}
+
+function activityCaret() {
+  return h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' });
 }
 
 /** Disclosure chevron (lucide `chevron-right`); rotated to point down when open. */
@@ -165,6 +171,7 @@ export function buildViewModel(state, options = {}) {
   // destructure must not clobber the defaults.
   opts.labels = { ...DEFAULT_LABELS, ...(options.labels || {}) };
   const items = visibleItems(state);
+  opts.runId = state.runId;
   opts.resolvedDelegateAttempts = resolvedDelegateAttempts(items);
   opts.subagentRoleColors = subagentRoleColors(items);
   const plan = planProgress(state);
@@ -195,7 +202,8 @@ function timelineList(state, items, opts) {
   const verification = verificationStatus(state, opts.locale);
   for (const [index, segment] of segments.entries()) {
     const showModelActivity = modelActive && index === segments.length - 1
-      && !segment.process.some(item => item.streaming && ["text", "thought", "tool-preview"].includes(item.kind));
+      && !segment.process.some(item => item.streaming && ["text", "thought", "tool-preview"].includes(item.kind))
+      && !segment.following.some(item => item.streaming);
     kids.push(...renderTimelineItems(segment.inputs, opts));
     if (segment.collapsible) {
       const open = Boolean(opts.historyOpen?.get(segment.id));
@@ -265,21 +273,22 @@ function contextMarker(item, opts) {
   return h('div', { className: 'harness-context-marker', 'data-testid': 'context-marker', 'data-item-id': item.id,
     'data-status': item.status, role: 'status' },
     h('span', { className: 'harness-context-rule', 'aria-hidden': true }),
-    item.status === 'running' ? null : h('svg', { viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
+    item.status === 'running' ? thinkingMark(true) : h('svg', { viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
       strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
       h('rect', { x: 2, y: 3, width: 20, height: 5, rx: 1 }),
       h('path', { d: 'M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8' }), h('path', { d: 'M10 12h4' })),
     h('span', { className: item.status === 'running' ? 'harness-thought-label-streaming' : undefined }, label),
+    item.status === 'running' ? activityCaret() : null,
     h('span', { className: 'harness-context-rule', 'aria-hidden': true }));
 }
 
 function waitingPlaceholder(opts) {
   return h("div", {
-    className: "harness-thinking-placeholder",
+    className: "harness-thinking-placeholder harness-thought-summary harness-model-activity",
     role: "status",
     "data-testid": "task-waiting",
     "aria-live": "polite",
-  }, h("span", { className: "harness-shimmer" }, opts.labels.thinking));
+  }, thinkingMark(true), h("span", { className: "harness-thought-label-streaming" }, opts.labels.thinking), activityCaret());
 }
 
 function textBlock(item, opts) {
@@ -289,6 +298,7 @@ function textBlock(item, opts) {
     className: item.role === "user" ? "harness-user-input" : "harness-text",
     "data-role": item.role || "assistant",
     "data-testid": "text-block",
+    key: item.preview && opts.runId ? `${opts.runId}:final` : item.id,
     "data-item-id": item.id,
     "data-streaming": streaming ? "true" : "false",
   }, ...(item.role === 'user' && item.images?.length ? [h('div', { className: 'harness-user-images', 'data-testid': 'user-images' },
@@ -309,10 +319,10 @@ function modelActivity(opts, state) {
     const number = attempt ? (zh ? ` · 第 ${attempt} 次重试` : ` · Attempt ${attempt}`) : '';
     return h('div', { className: 'harness-thought-summary harness-model-activity', role: 'status',
       'data-testid': 'model-backoff', 'data-retry-at': retryAt },
-      brainIcon('harness-thought-icon'),
+      thinkingMark(true),
       h('span', {}, h('span', { 'data-testid': 'model-activity-label' }, stage + label), number),
       h('span', { 'data-testid': 'model-retry-countdown', 'data-retry-at': retryAt, 'data-retry-language': zh ? 'zh' : 'en' }),
-      h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' }));
+      activityCaret());
   }
   const zh = String(opts.locale ?? '').startsWith('zh');
   const compacting = state.modelRequestPurpose === 'compaction', retry = state.modelRequestRetry;
@@ -323,10 +333,10 @@ function modelActivity(opts, state) {
   const number = retry && attempt ? (zh ? ` · 第 ${attempt} 次重试` : ` · Attempt ${attempt}`) : '';
   return h("div", { className: "harness-thought-summary harness-model-activity", role: "status",
     "data-testid": compacting ? "model-compaction" : retry ? "model-retry" : "model-thinking" },
-    compacting || retry ? brainIcon("harness-thought-icon") : thinkingMark(),
+    thinkingMark(true),
     h("span", { className: "harness-thought-label harness-thought-label-streaming" },
-      h('span', compacting || retry ? { 'data-testid': 'model-activity-label' } : { className: 'harness-shimmer' }, label), number),
-    compacting || retry ? h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' }) : null);
+      h('span', { 'data-testid': 'model-activity-label' }, label), number),
+    activityCaret());
 }
 
 function thoughtBlock(item, opts) {
@@ -341,18 +351,19 @@ function thoughtBlock(item, opts) {
   const text = item.text || "";
   const hasText = text.trim().length > 0;
   const label = thoughtLabel(item, opts);
+  const showPreview = !open && streaming && hasText;
   const summaryKids = [
-    thinkingMark(),
-    h("span", {
+    thinkingMark(streaming),
+    ...(showPreview ? [] : [h("span", {
       className: streaming ? "harness-thought-label harness-thought-label-streaming" : "harness-thought-label",
       role: streaming ? "status" : undefined,
       "data-testid": "thought-label",
-    }, streaming ? h('span', { className: 'harness-shimmer' }, label) : label),
+    }, label)]),
   ];
   // Collapsed streaming thought shows the latest non-empty line as a live,
   // horizontally-scrolling summary (matches the desktop reasoning trigger). The
   // binding pins the trailing edge and applies a fade mask when it overflows.
-  if (!open && streaming && hasText) {
+  if (showPreview) {
     summaryKids.push(h("span", {
       className: "harness-thought-preview",
       "data-testid": "thought-preview",
@@ -366,6 +377,7 @@ function thoughtBlock(item, opts) {
       "data-reasoning-streaming-text": "true",
     }, latestSummaryLine(text).text)));
   }
+  if (streaming) summaryKids.push(activityCaret());
   // Disclosure chevron (hidden until hover when collapsed, rotated when open).
   summaryKids.push(chevronIcon("harness-thought-chevron"));
   const body = (open && hasText)
@@ -389,7 +401,8 @@ function thoughtBlock(item, opts) {
     "data-testid": "thought-details",
     "data-item-id": item.id,
     "aria-expanded": open,
-  }, h("summary", { className: "harness-thought-summary", "data-testid": "thought-toggle" }, ...summaryKids), ...body));
+  }, h("summary", { className: "harness-thought-summary", "data-testid": "thought-toggle",
+    ...(showPreview ? { "aria-label": label } : {}) }, ...summaryKids), ...body));
 }
 
 function thoughtLabel(item, opts) {

@@ -55,10 +55,15 @@ test('a host embeds the engine view and relays events; the view renders the time
     const textColor = locator => locator.evaluate(el => getComputedStyle(el).color);
     const compactionLabel = compaction.getByTestId('model-activity-label');
     assert.notEqual(await textColor(compactionLabel), 'rgba(0, 0, 0, 0)');
+    const iconSweep = locator => locator.locator('.harness-thinking-sweep').evaluate(el => getComputedStyle(el).animationName);
+    const iconSize = locator => locator.locator('.harness-thinking-mark').evaluate(el => el.getBoundingClientRect().width);
+    assert.equal(await iconSize(compaction), 23);
+    assert.equal(await iconSweep(compaction), 'harness-thinking-sweep');
     assert.equal(await compaction.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'harness-retry-blink');
     await page.emulateMedia({ reducedMotion: 'reduce' });
     assert.notEqual(await textColor(compactionLabel), 'rgba(0, 0, 0, 0)');
     assert.equal(await compaction.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'none');
+    assert.equal(await iconSweep(compaction), 'none');
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     // After tool work, the normal model request can enter a visible backoff.
     await page.evaluate(events => window.send({ type: 'events', runId: 'r1', events }), [
@@ -75,6 +80,8 @@ test('a host embeds the engine view and relays events; the view renders the time
       await frame.locator(`[data-theme="${theme}"]`).waitFor();
       assert.notEqual(await textColor(backoffLabel), 'rgba(0, 0, 0, 0)');
     }
+    assert.equal(await iconSweep(backoff), 'harness-thinking-sweep');
+    assert.equal(await iconSize(backoff), 23);
     assert.notEqual(await backoff.locator('.harness-retry-caret').evaluate(el => getComputedStyle(el).animationName), 'none');
     const firstLabel = await countdown.textContent();
     assert.match(firstLabel, /[1-5] 秒后|in [1-5]s/);
@@ -84,6 +91,7 @@ test('a host embeds the engine view and relays events; the view renders the time
     ]);
     const retry = frame.getByTestId('model-retry');
     await retry.getByText(/第 4 次重试|Attempt 4/).waitFor();
+    assert.equal(await iconSweep(retry), 'harness-thinking-sweep');
     assert.notEqual(await textColor(retry.getByTestId('model-activity-label')), 'rgba(0, 0, 0, 0)');
     await countdown.waitFor({ state: 'detached' });
     // A compaction request has its own retry sequence and stage label.
@@ -119,10 +127,10 @@ test('a host embeds the engine view and relays events; the view renders the time
       assert.equal(await mark.evaluate(img => getComputedStyle(img).mixBlendMode), blend);
       assert.equal(await mark.evaluate(img => getComputedStyle(img).animationName), 'none');
     }
-    const thinkingText = thinking.locator('.harness-shimmer');
-    assert.equal(await thinkingText.evaluate(el => getComputedStyle(el).animationName), 'harness-shimmer');
+    await thinking.getByText(/思考中|Thinking/).waitFor();
+    assert.equal(await iconSweep(thinking), 'harness-thinking-sweep');
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    assert.equal(await thinkingText.evaluate(el => getComputedStyle(el).animationName), 'none');
+    assert.equal(await iconSweep(thinking), 'none');
     await sendVerificationRun([
       e(3, 'effect.settled', { category: 'model', title: 'request' }),
       e(4, 'model.completed', { title: 'initial_plan', detail: 'Check the workspace.' }),

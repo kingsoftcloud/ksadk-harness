@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover from empty output-limit responses within the actual time left for execution.
+  Leave the verification reserve available and ignore incomplete recovery tool calls.
 - Give context summaries their own admitted model route and context-fitted output allowance.
 - Preview long successful historical tool results in summary input and keep full receipts available for recovery.
 

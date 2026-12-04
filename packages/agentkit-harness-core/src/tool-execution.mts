@@ -18,11 +18,12 @@ export interface ToolFailureObservation {
  * effect and run wall limits still bound preflight; cancellation still aborts
  * it. Only a negotiated host boundary may prove that dispatch has not begun.
  * A crash without a receipt remains uncertain under normal recovery rules. */
-export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifecycleAvailable, now, execute, dispatchProof, onFailure, startTiming }: {
+export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifecycleAvailable, now, execute, dispatchProof, onFailure, startTiming, safeRead }: {
   signal: AbortSignal; timeoutMs: number; dispatchTimed: boolean; lifecycleAvailable: boolean;
   now: () => number;
   execute: (signal: AbortSignal, lifecycle?: ToolExecutionLifecycle) => Promise<ToolResult>;
   dispatchProof?: ToolDispatchProof | undefined;
+  safeRead?: boolean;
   onFailure?: (observation: ToolFailureObservation) => void | Promise<void>;
   startTiming?: (stage: 'tool_preflight' | 'tool_execution') => (() => void) | undefined;
 }): Promise<ToolResult> {
@@ -62,9 +63,11 @@ export async function executeTimedTool({ signal, timeoutMs, dispatchTimed, lifec
     try { void Promise.resolve(onFailure?.({ cause: effectFailureCause(isNativeError(error) ? error.code : 'effect_port_error', isNativeError(error)),
       signalAborted: toolSignal.aborted, dispatchEvidence: !dispatchProof ? 'unavailable' : dispatchProof.dispatched ? 'some_dispatched' : 'none_dispatched' })).catch(() => {}); }
     catch { /* Observation cannot change settlement or grant replay. */ }
-    return dispatchTimed && !dispatched
-      ? { status: 'error', content: { code: signal.aborted ? 'tool_preflight_aborted' : 'tool_preflight_failed', executed: false } }
-      : { status: 'uncertain', content: { code: 'tool_outcome_unknown' } };
+    if (dispatchTimed && !dispatched) return { status: 'error',
+      content: { code: signal.aborted ? 'tool_preflight_aborted' : 'tool_preflight_failed', executed: false } };
+    if (safeRead && !signal.aborted) return { status: 'error',
+      content: { code: isNativeError(error) && error.code === 'tool_timeout' ? 'tool_timeout' : 'tool_read_failed' } };
+    return { status: 'uncertain', content: { code: 'tool_outcome_unknown' } };
   } finally {
     clearTimeout(timer); toolSignal.removeEventListener('abort', onAbort);
     stopTiming?.();

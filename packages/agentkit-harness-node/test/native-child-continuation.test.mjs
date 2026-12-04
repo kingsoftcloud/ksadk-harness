@@ -18,7 +18,7 @@ const write = tool({ name: 'write_evidence', readOnly: false, concurrentSafe: fa
 const response = (text, toolCalls = []) => ({ kind: toolCalls.length ? 'tool_calls' : 'final_candidate', text, toolCalls, usage: emptyUsage() });
 const start = (extra = {}) => ({ name: 'native_start_child', arguments: { role: 'worker', task: 'Write initial evidence', background: false, ...extra } });
 
-function setup(t, backend, { hold = false, unknown = false } = {}) {
+function setup(t, backend, { hold = false, unknown = false, readiness } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'native-child-continuation-')), database = join(dir, 'runs.sqlite');
   let store = backend === 'sqlite' ? new SqliteRunStore(database) : new MemoryRunStore();
   let owner, resolveCount = 0, release;
@@ -40,6 +40,10 @@ function setup(t, backend, { hold = false, unknown = false } = {}) {
         contract: { objective: request.task }, instructions: `Fresh grants ${resolveCount}`, tools: [write],
         hostBindingDigest: `fresh-${resolveCount}`, limits: { maxModelCalls: 3, maxToolCalls: 2 } }), ports: childPorts };
     }, restoreChild: async () => childPorts });
+    if (readiness) {
+      const observe = owner.readyChildren.bind(owner);
+      owner = { ...owner, readyChildren: request => readiness(request, observe) };
+    }
   };
   install();
   t.after(async () => { release(); await owner.releaseRun({ scope, runId: 'parent' }); store.close?.(); rmSync(dir, { force: true, recursive: true }); });
@@ -192,3 +196,19 @@ for (const backend of ['memory', 'sqlite']) {
     assert.deepEqual(f.writes(), [source, child.snapshot.runId]);
   });
 }
+
+test('two transient readiness failures pause the parent and keep its original child', async t => {
+  let observations = 0;
+  const f = setup(t, 'sqlite', { hold: true, readiness: async () => {
+    observations++;
+    throw Object.assign(Error('storage busy'), { code: 'SQLITE_BUSY' });
+  } });
+  const result = await f.run('parent', [start({ background: true })]);
+  assert.equal(observations, 2);
+  assert.equal(result.phase, 'paused');
+  assert.equal(result.reason, 'child_readiness_unavailable');
+  assert.equal(f.resolves(), 1);
+  assert.equal(result.childRunIds.length, 1);
+  assert.ok(f.store.load(scope, 'parent').receipts.some(receipt =>
+    receipt.status === 'not_dispatched' && receipt.result.code === 'child_readiness_unavailable'));
+});

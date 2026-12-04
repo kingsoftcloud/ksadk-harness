@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, finishCheckpoint } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -123,6 +123,12 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       return prepareEffect(snapshot, 'workspace', 'finalizing', { cursor: snapshot.candidate.candidateId, purpose: 'terminal' });
     }
     if (snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification && snapshot.outcome === null && snapshot.reason === null) {
+      const text = !config.hooks.some(hook => hook.events.includes('Stop')) && !unsettledChildren(snapshot).length
+        ? commandOnlyFinalText(snapshot, config) : null;
+      if (text) return transition(snapshot, {
+        candidate: { ...snapshot.candidate, text }, outcome: 'verified', reason: 'required_acceptance_verified',
+        messages: [...snapshot.messages, { role: 'assistant', content: text, kind: 'final_candidate' }],
+      }, [{ kind: 'verification.command_only_delivery', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
       return transition(snapshot, finishCheckpoint(snapshot, config), [{ kind: 'verification.checkpoint_observed',
         payload: { candidateId: snapshot.candidate.candidateId, toolCalls: snapshot.verificationToolCalls } }]);
     }
@@ -217,6 +223,18 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       if (modelRoom(snapshot, config) <= 0) return finalizing(snapshot, 'budget_exhausted', 'model_budget_exhausted');
       return prepareEffect(snapshot, 'model', 'compacting', { purpose: 'compaction', finalizationOnly: false });
     }
+    if (snapshot.phase === 'preparing_context' && capabilities.workspace && capabilities.verification
+      && (!toolErrorStreakExhausted(snapshot) || snapshot.toolErrorRecovery)
+      && !policies.forRun(config).review.reviewPending(snapshot)) {
+      const reserved = finalizationOnly(snapshot, config) || wallDeliveryOnly(snapshot, config);
+      const candidate = checkpointCandidate(snapshot, config, digest, reserved);
+      if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
+        [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
+      const check = reserved && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
+      if (check) return transition(snapshot, { phase: 'executing_tools', pendingTools: [check], preparedContext: null,
+        messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [check] }] },
+      [{ kind: 'verification.command_scheduled', payload: { callId: check.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+    }
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {
       // Adopt the new view at a fresh context boundary. Prepared model effects
       // and in-progress compactions keep their admitted transcript and receipts.
@@ -234,11 +252,6 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       return finalizing(snapshot, 'blocked', 'repeated_tool_error_no_progress');
     }
     if (modelRoom(snapshot, config) <= 0) return finalizing(snapshot, 'budget_exhausted', 'model_budget_exhausted');
-    if (!policies.forRun(config).review.reviewPending(snapshot) && snapshot.phase === 'preparing_context' && capabilities.workspace && capabilities.verification) {
-      const candidate = checkpointCandidate(snapshot, config, digest);
-      if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
-        [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
-    }
     if (initialPlanPending(snapshot, config)) return prepareEffect(snapshot, 'model', 'requesting_model',
       { purpose: 'initial_plan', finalizationOnly: false });
     return prepareEffect(snapshot, 'model', 'requesting_model', policies.forRun(config).review.reviewPending(snapshot)
@@ -540,6 +553,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         && timing && config.limits.maxWallMs !== null
         && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
         return { ...base, ...exhausted(), reason: 'output_recovery_deadline', messages: continuation().messages };
+      // A provider may clamp generation to the remaining window and report
+      // length, even though the local estimate admitted a much larger output.
+      const admission = snapshot.preparedContext?.admission;
+      const measuredContextLimit = fullBudgetRecovery && config.contextPolicy?.enabled
+        && emptyCutoff && result.usageReported === true && !result.failureDiagnostic
+        && admission && result.usage.inputTokens > admission.countedInputTokens
+        && result.usage.outputTokens > 0 && result.usage.outputTokens < admission.maxOutputTokens
+        && result.usage.inputTokens + result.usage.outputTokens >= admission.contextWindow;
+      if (measuredContextLimit) {
+        if (snapshot.continuations >= continuationLimit) return { ...base, ...exhausted() };
+        return { ...base, phase: 'compacting', continuations: snapshot.continuations + 1,
+          context: { ...snapshot.context, preparedCursor: null }, messages: continuation().messages };
+      }
       if (stalled) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;

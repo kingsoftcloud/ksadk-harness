@@ -263,3 +263,17 @@ test('error identity uses media blocks while browser semantic identity ignores c
   assert.equal(advanceToolErrorStreak(snapshot, { ...call, name: 'browser', arguments: { capture: 'other' } },
     { ...first, context: failed('second.png').context }, browser, config, digest).count, 2);
 });
+
+for (const parallel of [false, true]) test(`safe read timeout settles separately (parallel=${parallel})`, async t => {
+  const readTool = tool({ timeoutMs: 30, recoveryPolicy: 'safe-read/v1' });
+  const batch = [action('slow', 'read'), ...(parallel ? [action('fast', 'read')] : [])];
+  const run = setup(t, { sqlite: true, options: { tools: [readTool] }, script: [calls(...batch), final()],
+    execute: async request => request.call.callId === 'call-slow' ? new Promise(() => {}) : { status: 'ok', content: 'kept' } });
+  const result = await run.worker().runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(run.effects.length, batch.length);
+  const results = run.requests[1].messages.filter(message => message.role === 'tool');
+  assert.deepEqual(results.map(result => result.callId), batch.map(call => call.callId));
+  assert.equal(JSON.parse(results[0].content).code, 'tool_timeout');
+  if (parallel) assert.equal(JSON.parse(results[1].content), 'kept');
+});

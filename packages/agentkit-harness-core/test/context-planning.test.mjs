@@ -633,3 +633,58 @@ test('the same million-token history compacts with a bounded recent suffix and i
   t.diagnostic(`Same pre-compaction input ${count(snapshot.messages, run.config.tools)}; retained request ${legacy} -> ${candidate} tokens (tool schema included, before summary)`);
   assert(candidate < legacy / 10);
 });
+
+test('upstream length with observed window exhaustion compacts instead of repeating the same task request', async t => {
+  const { profile } = fixture().config;
+  const run = setup(t, { contextPolicy: { taskOutputBudget: 'remaining-context/v1', summaryRecoveryPolicy: 'adaptive-budget/v1' },
+    profile: { ...profile, contextWindow: 8000, maxOutputTokens: 1024 },
+    outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2' });
+  let calls = 0, summaries = 0, reads = 0;
+  run.ports.tools.execute = async () => {
+    reads++;
+    return { status: 'ok', content: 'Recorded observation '.repeat(45) };
+  };
+  run.ports.model.generate = async request => {
+    if (request.purpose === 'compaction') { summaries++; return final('Retained the previous observations.'); }
+    calls++;
+    if (calls <= 2) return { ...toolResponse(), toolCalls: [{ callId: 'read-' + calls, name: 'read', arguments: {} }] };
+    if (calls === 3) return { ...final(''), kind: 'output_limit', outputBoundary: 'no-visible-output/v1',
+      textCommitVersion: 'provider-finished-text/v1', usageReported: true,
+      usage: { ...emptyUsage(), inputTokens: 7950, outputTokens: 50, reasoningTokens: 50 } };
+    assert.ok(summaries > 0);
+    return final('Continued with space to act.');
+  };
+  const result = await run.worker().runUntilIdle(scope, 'run');
+  assert.equal(result.finalText, 'Continued with space to act.');
+  assert.equal(calls, 4);
+  assert.equal(reads, 2);
+});
+
+test('a summary filled by reasoning narrows the next source quote before increasing the budget', async t => {
+  const profile = fixture().config.profile;
+  const run = setup(t, { contextPolicy: { summaryRecoveryPolicy: 'adaptive-budget/v1', summaryOutputCeiling: 160,
+    summaryProfile: { profileId: 'summary', profileVersion: '1', compatibilityDigest: 'summary/v1',
+      providerFamily: 'openai-chat', contextWindow: 16000, maxOutputTokens: 160, requestTimeoutMs: profile.requestTimeoutMs } } });
+  const quotes = [];
+  let taskCalls = 0, reads = 0;
+  run.ports.tools.execute = async () => { reads++; return { status: 'ok', content: 'Observation '.repeat(1300) }; };
+  run.ports.model.generate = async request => {
+    if (request.purpose !== 'compaction') return ++taskCalls === 1 ? toolResponse() : final();
+    const { start, stop } = JSON.parse(request.messages[1].content).source;
+    const outputTokens = request.profile.maxOutputTokens;
+    quotes.push({ start, stop, outputTokens });
+    if (quotes.length > 2) return final('Working notes.');
+    return { ...final(''), kind: 'output_limit', outputBoundary: 'no-visible-output/v1',
+      textCommitVersion: 'provider-finished-text/v1', usageReported: true,
+      usage: { ...emptyUsage(), inputTokens: 1000, outputTokens, reasoningTokens: outputTokens } };
+  };
+  const result = await run.worker().runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(quotes[1].start, quotes[0].start);
+  assert.ok(quotes[1].stop < quotes[0].stop);
+  assert.equal(quotes[1].outputTokens, quotes[0].outputTokens);
+  assert.equal(quotes[2].start, quotes[1].start);
+  assert.equal(quotes[2].stop, quotes[1].stop);
+  assert.equal(quotes[2].outputTokens, quotes[1].outputTokens * 2);
+  assert.equal(reads, 1);
+});

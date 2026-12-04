@@ -469,13 +469,15 @@ test('cumulative usage HTTP and SQLite: a sealed tool batch executes once and it
 test('failure diagnostic HTTP: buffered framing, transport limits and HTTP authentication stay distinct', async () => {
   const cases = [
     [{ headers: JSON_HEADERS, body: '{private' }, {}, 'buffered', 'json_invalid'],
-    [{ headers: SSE_HEADERS, body: 'data: {"private":1}' }, {}, 'stream', 'framing_invalid'],
+    [{ headers: SSE_HEADERS, body: 'data: {"private":1}' }, {}, 'stream', 'stream_incomplete', 'provider_retryable_error'],
+    [{ headers: SSE_HEADERS, body: sse(ochunk({ content: 'Delivered prefix' })) + 'data: {"private":1}' }, {},
+      'stream', 'stream_incomplete'],
     [{ headers: SSE_HEADERS, body: sse(ochunk({ content: 'x'.repeat(500) })) }, { maxResponseBytes: 50 }, 'stream', 'body_limit'],
     [{ status: 401, headers: JSON_HEADERS, body: '{"error":"private"}' }, {}, 'http-error', 'http_authentication'],
   ];
-  for (const [wire, opts, phase, code] of cases) {
+  for (const [wire, opts, phase, code, expected = 'provider_terminal_error'] of cases) {
     const { result } = await collect(null, 'openai-chat', () => wire, makeRequest(), opts);
-    assert.equal(result.kind, 'provider_terminal_error');assert.equal(result.failureDiagnostic.phase, phase);
+    assert.equal(result.kind, expected);assert.equal(result.failureDiagnostic.phase, phase);
     assert.equal(result.failureDiagnostic.code, code);
     assert.doesNotMatch(JSON.stringify(result), /"private"|fake-key/);
   }

@@ -180,3 +180,45 @@ test('a real process lost inside a checkpoint verifier is never redispatched', a
     assert.equal(readFileSync(join(directory, 'observations.txt'), 'utf8'), 'once');
   } finally { store.close(); }
 });
+
+test('a command-only task can run its missing check inside the model reserve and finish using the receipt', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const item = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    contract: { objective: '验收命令：`npm test`', acceptance: [item] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    limits: { maxModelCalls: 1, finalizationReserveModelCalls: 1 },
+  });
+  const store = new MemoryRunStore();
+  let commands = 0, verifications = 0;
+  const kernel = new NativeKernel({ store, owner: 'acceptance', digest, ports: {
+    model: { async generate() { assert.fail('The explicitly required command is the whole deliverable'); } },
+    workspace: { async observe() { return { status: 'ok', revision: 'same-workspace', changedPaths: [] }; } },
+    tools: { async execute({ call }) {
+      commands++;
+      assert.equal(call.name, 'run_command');
+      assert.deepEqual(call.arguments, { command: 'npm test' });
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: 0 } };
+    } },
+    verification: { async verify(request) {
+      verifications++;
+      assert.equal(request.candidate.purpose, 'checkpoint');
+      const status = commands ? 'passed' : 'not_run';
+      return verificationReport(request, { status: commands ? 'passed' : 'unverified', workspaceDependency: 'required',
+        checks: [{ id: item.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          repairable: !commands, safeSummary: 'Current command status', evidenceRefs: ['observed'] }] });
+    } },
+  } });
+  kernel.start(snapshot, config);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(commands, 1);
+  assert.equal(verifications, 2);
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.outcome, 'verified');
+  assert.match(result.finalText, /npm test.*已通过/);
+  assert.equal(result.usage.modelCalls, 0);
+  assert.equal((await kernel.runUntilIdle(scope, 'run')).finalText, result.finalText);
+  assert.equal(commands, 1);
+});

@@ -20,7 +20,8 @@ export function estimateNativeText(text) {
 }
 
 /** Estimate actual provider fields, charging image bytes separately from text. */
-export function estimateNativeWireInput(body, protocol = Array.isArray(body.input) && !body.messages ? 'openai-responses' : 'openai-chat') {
+export function estimateNativeWireInput(body, protocol = Array.isArray(body.input) && !body.messages ? 'openai-responses' : 'openai-chat',
+  maxTokensPerImage) {
   const wire = structuredClone(body);
   for (const key of ['model', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens', 'max_output_tokens']) delete wire[key];
   if (protocol === 'anthropic-messages') {
@@ -28,7 +29,7 @@ export function estimateNativeWireInput(body, protocol = Array.isArray(body.inpu
     // Deferred definitions are HTTP catalog data, not initial model context.
     if (wire.tools) wire.tools = wire.tools.filter(tool => tool.defer_loading !== true);
   }
-  return priceWireSurface(wire, protocol === 'openai-responses' ? wire.input : wire.messages);
+  return priceWireSurface(wire, protocol === 'openai-responses' ? wire.input : wire.messages, maxTokensPerImage);
 }
 function expandToolReferences(messages = [], tools = []) {
   const catalog = new Map(tools.map(tool => [tool.name, tool]));
@@ -46,11 +47,12 @@ function expandToolReferences(messages = [], tools = []) {
     }
   }
 }
-function priceWireSurface(surface, messages = []) {
+function priceWireSurface(surface, messages = [], maxTokensPerImage) {
   let images = 0;
   const reserve = url => {
     invariant(typeof url === 'string' && url, 'context_counter_image_invalid');
-    images += url.startsWith('data:image/') ? Math.max(2048, Math.ceil(url.slice(url.indexOf(',') + 1).length / 8)) : 8192;
+    images += maxTokensPerImage ?? (url.startsWith('data:image/')
+      ? Math.max(2048, Math.ceil(url.slice(url.indexOf(',') + 1).length / 8)) : 8192);
   };
   const visit = value => {
     if (value === null || typeof value !== 'object') return;
@@ -108,7 +110,7 @@ export function estimateNativeMessage(binding, request) {
   }
   invariant(projected.length > 0, 'context_counter_message_invalid');
   if (binding.protocol === 'anthropic-messages') expandToolReferences(projected, body.tools);
-  return priceWireSurface(projected.length === 1 ? projected[0] : projected, projected);
+  return priceWireSurface(projected.length === 1 ? projected[0] : projected, projected, request.profile.maxTokensPerImage);
 }
 
 export function createNativeContextPort({ protocol, model, parameters = {} } = {}) {
@@ -131,7 +133,7 @@ export function createNativeContextPort({ protocol, model, parameters = {} } = {
       await setImmediate();
       request.signal.throwIfAborted();
       const built = buildNativeModelRequest(binding, { ...request, finalizationOnly: false });
-      const count = estimateNativeWireInput(JSON.parse(built.body), binding.protocol);
+      const count = estimateNativeWireInput(JSON.parse(built.body), binding.protocol, request.profile.maxTokensPerImage);
       request.signal.throwIfAborted(); return count;
     },
   }) };

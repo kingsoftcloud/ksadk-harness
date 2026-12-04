@@ -1263,3 +1263,31 @@ test('explicit summary endpoint uses its own credential reference', () => {
   assert.equal(different.summaryModel.apiKeyEnv, 'AGENTKIT_ENGINE_SUMMARY_MODEL_API_KEY');
   assert.equal(different.summaryReasoningEffort, 'low');
 });
+
+test('new engine Runs freeze the default recent budget and use the bound route image accounting', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'native-context-retention-'));
+  const workspaceRoot = join(root, 'workspace');
+  mkdirSync(workspaceRoot);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const official = { name: 'deepseek-flash', protocol: 'anthropic-messages', baseUrl: 'https://api.deepseek.com/anthropic',
+    contextWindow: 1_000_000, images: true, apiKey: async () => 'fixture' };
+  const relay = { ...official, baseUrl: 'https://model.example.test/anthropic', contextWindow: 128_000 };
+  const prepare = async (sessionId, model, options = {}) => {
+    const runtime = await createEngineRuntime({ scope, sessionId, workspaceRoot, stateDir: join(root, sessionId),
+      model, authorize: async () => 'deny', ...options });
+    try { return runtime.prepareRun({ runId: sessionId, objective: 'Inspect the workspace' }).configuration; }
+    finally { await runtime.close(); }
+  };
+  const large = await prepare('large', official, { summaryModel: relay });
+  assert.equal(large.contextPolicy.keepRecentTokens, 20_000);
+  assert.equal(large.profile.maxTokensPerImage, 1024);
+  assert.equal(large.contextPolicy.summaryProfile.maxTokensPerImage, 1372);
+  const small = await prepare('small', relay, { summaryModel: official });
+  assert.equal(small.contextPolicy.keepRecentTokens, 20_000);
+  assert.equal(small.profile.maxTokensPerImage, 1372);
+  assert.equal(small.contextPolicy.summaryProfile.maxTokensPerImage, 1024);
+  const override = await prepare('override', { ...relay, maxTokensPerImage: 2048 }, { keepRecentTokens: 15_000 });
+  assert.equal(override.contextPolicy.keepRecentTokens, 15_000);
+  assert.equal(override.profile.maxTokensPerImage, 2048);
+});

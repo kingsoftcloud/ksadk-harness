@@ -38,7 +38,13 @@ test('local-development/v3 commands are not capped at 1 GiB of virtual address s
 test('new openai-chat Runs split continuity; admitted Runs keep their placement', () => {
   const description = { protocol: 'openai-chat', modelName: 'fixture', parameters: {}, contextWindow: 1048576, maxOutputTokens: 134144, requestOutputTokens: 8192 };
   const fresh = bindNativeContext({ description, ...nativeContextDefaults(undefined) });
-  assert.equal(fresh.policy.keepRecentTokens, undefined);
+  assert.equal(fresh.policy.keepRecentTokens, 20_000);
+  assert.equal(bindNativeContext({ description: { ...description, contextWindow: 128_000, maxOutputTokens: 8192 },
+    ...nativeContextDefaults(undefined) }).policy.keepRecentTokens, 20_000);
+  assert.equal(bindNativeContext({ description, ...nativeContextDefaults(undefined),
+    context: { maxInputTokens: 999_999 } }).policy.keepRecentTokens, 20_000);
+  assert.equal(bindNativeContext({ description, ...nativeContextDefaults({ contextPolicy: { keepRecentTokens: 15_000 } }) })
+    .policy.keepRecentTokens, 15_000);
   assert.equal(bindNativeContext({ description, ...nativeContextDefaults(undefined),
     context: { compaction: { targetRatio: .4 } } }).policy.keepRecentTokens, undefined);
   assert.equal(bindNativeContext({ description, ...nativeContextDefaults(undefined),

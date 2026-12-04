@@ -104,6 +104,17 @@ function admitExecutionPolicy(policy, legacyMaxModelCalls) {
   return { maxWallMs: policy.maxWallMs, maxModelCalls: policy.maxModelCalls, maxToolCalls: policy.maxToolCalls };
 }
 
+/** Keep visual estimation separate from encoded payload size. Pi uses an
+ * estimated 4,800 characters at 3.5 characters per token for each image. */
+function engineImageBudget(description) {
+  if (!description.input.includes('image')) return {};
+  if (description.maxTokensPerImage !== undefined) return { maxTokensPerImage: description.maxTokensPerImage };
+  const officialDeepSeekFlash = URL.canParse(description.baseUrl)
+    && new URL(description.baseUrl).origin === 'https://api.deepseek.com'
+    && ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(description.modelName);
+  return { maxTokensPerImage: officialDeepSeekFlash ? 1024 : Math.ceil(4800 / 3.5) };
+}
+
 /** Validate the model binding a host supplies. The API key never enters a Run. */
 export function admitEngineModel(model) {
   invariant(model && typeof model === 'object' && text(model.name) && text(model.baseUrl)
@@ -112,12 +123,15 @@ export function admitEngineModel(model) {
     && (model.maxOutputTokens == null || Number.isSafeInteger(model.maxOutputTokens) && model.maxOutputTokens > 0)
     && (model.requestOutputTokens == null || Number.isSafeInteger(model.requestOutputTokens) && model.requestOutputTokens > 0)
     && (model.images === undefined || typeof model.images === 'boolean')
+    && (model.maxTokensPerImage === undefined || model.images === true
+      && Number.isSafeInteger(model.maxTokensPerImage) && model.maxTokensPerImage > 0)
     && (model.compatibilityRule === undefined || isProviderCompatibilityRule(model.compatibilityRule))
     && (model.reasoningEffort === undefined || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(model.reasoningEffort))
     && typeof model.apiKey === 'function', 'engine_model_invalid');
   const contextWindow = model.contextWindow ?? 128000;
   return { protocol: model.protocol ?? 'openai-chat', modelName: model.name, baseUrl: model.baseUrl, parameters: {},
     ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort }),
+    ...(model.maxTokensPerImage === undefined ? {} : { maxTokensPerImage: model.maxTokensPerImage }),
     ...(model.compatibilityRule === undefined ? {} : { compatibilityRule: model.compatibilityRule }),
     input: model.images ? ['text', 'image'] : ['text'], contextWindow,
     maxOutputTokens: presetRequestOutputTokens({ configured: model.requestOutputTokens ?? null,
@@ -369,7 +383,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   // Z.ai thinking switch. An explicitly bound provider takes precedence.
   const providerRule = engineProviderCompatibilityRule(description);
   const profile = { profileId: 'engine', profileVersion: digest(description), providerFamily: description.protocol,
-    compatibilityDigest: digest(description), supportsImages, discoveredToolExposure: 'direct-after-search/v1', streamTimeoutPolicy: 'idle/v1',
+    compatibilityDigest: digest(description), supportsImages, ...engineImageBudget(description), discoveredToolExposure: 'direct-after-search/v1', streamTimeoutPolicy: 'idle/v1',
     ...(chatUsage ? { chatUsagePolicy: chatUsage } : {}), maxRetries: 2, ...context.profile,
     ...(description.reasoningEffort === undefined ? {} : { reasoningEffort: description.reasoningEffort }),
     maxOutputTokens: description.maxOutputTokens, contextWindow: description.contextWindow,
@@ -397,6 +411,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const summaryUsage = admitChatUsagePolicy(summaryDescription.protocol);
   const summaryProfile = { profileId: 'engine-summary', profileVersion: summaryDigest, compatibilityDigest: summaryDigest,
     providerFamily: summaryDescription.protocol, supportsImages: summaryDescription.input.includes('image'),
+    ...engineImageBudget(summaryDescription),
     contextWindow: summaryDescription.contextWindow, maxOutputTokens: summaryDescription.maxOutputTokens,
     requestTimeoutMs: summaryDescription.requestTimeoutMs, providerCompatibilityPolicy: summaryCompatibility,
     ...(summaryEffort === undefined ? {} : { reasoningEffort: summaryEffort }),

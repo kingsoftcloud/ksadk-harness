@@ -298,7 +298,7 @@ function verifyCoverage(compaction: ContextCompaction, complete = false): void {
 export function contextSummaryProfile(config: RunConfiguration): RunConfiguration['profile'] {
   const summary = config.contextPolicy?.summaryProfile;
   if (!summary) return config.profile;
-  const { reasoningEffort, thinkingMode, providerCompatibilityPolicy, chatUsagePolicy, ...base } = config.profile;
+  const { reasoningEffort, thinkingMode, providerCompatibilityPolicy, chatUsagePolicy, maxTokensPerImage, ...base } = config.profile;
   return { ...base, ...summary, providerReplayMode: 'none' };
 }
 

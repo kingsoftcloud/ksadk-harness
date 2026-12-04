@@ -33,9 +33,10 @@ test('provider compatibility admission: all wires retain explicit non-stream and
 });
 
 test('provider compatibility admission: final submission is forced and Kimi projection retains its schema', () => {
-  for (const model of ['glm-5.3-flash', 'kimi-k2.7-code']) {
-    const built = buildNativeModelRequest({ protocol: 'openai-chat', model, baseUrl: 'https://kspmas.invalid/v1', apiKey: 'fake' }, {
-      profile: { maxOutputTokens: 8192, providerReplayMode: 'none', providerCompatibilityPolicy: admitProviderCompatibilityPolicy() },
+  for (const model of ['glm-5.3-flash', 'kimi-k2.7-code', 'kimi-k3.1-pro-highspeed', 'kimi-next']) {
+    const binding = { protocol: 'openai-chat', model, baseUrl: 'https://kspmas.ksyun.com/v1', apiKey: 'fake' };
+    const built = buildNativeModelRequest(binding, {
+      profile: { maxOutputTokens: 8192, providerReplayMode: 'none', providerCompatibilityPolicy: admitProviderCompatibilityPolicy(undefined, binding) },
       messages: [{ role: 'user', content: 'task' }], finalizationOnly: true,
       tools: [{ name: 'forbidden' }, { name: 'submit_final_output', parameters: { type: 'object', required: ['answer'] } }],
     });

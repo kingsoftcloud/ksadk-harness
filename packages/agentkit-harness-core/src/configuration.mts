@@ -239,6 +239,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
   invariant(Number.isSafeInteger(limits.verificationIdleToolCalls) && limits.verificationIdleToolCalls >= 0, 'invalid_limit:verificationIdleToolCalls');
   invariant(limits.maxModelCalls === null || limits.maxModelCalls > 0, 'invalid_model_budget');
   invariant(limits.maxWallMs === null || limits.maxWallMs > 0, 'invalid_wall_budget');
+  invariant(limits.deadlineAt === undefined || Number.isSafeInteger(limits.deadlineAt) && limits.deadlineAt > 0,
+    'invalid_execution_deadline');
   invariant(limits.effectTimeoutMs > 0 && limits.leaseMs >= 30 && limits.maxParallelTools >= 1
     && limits.maxParallelTools <= 16 && limits.maxSubagentDepth <= 16, 'invalid_execution_limits');
   for (const key of ['maxOutputTokens', 'contextWindow', 'maxRetries', 'maxProviderRetries', 'maxContinuations',
@@ -266,7 +268,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     const policy = profile.providerCompatibilityPolicy;
     invariant(policy !== null && typeof policy === 'object' && !Array.isArray(policy)
       && Object.keys(policy).every(key => ['contract', 'rule'].includes(key))
-      && ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8'].includes(policy.contract)
+      && ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9'].includes(policy.contract)
       && ['auto', 'permissive', 'openai', 'strict-openai', 'cerebras', 'groq', 'deepseek',
         'zai', 'kspmas-gateway', 'moonshot', 'mimo'].includes(policy.rule), 'invalid_provider_compatibility_policy');
   }

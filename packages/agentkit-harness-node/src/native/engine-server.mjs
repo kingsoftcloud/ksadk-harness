@@ -32,7 +32,7 @@ import { canonical, currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDe
   validateModelFailure } from '@kingsoftcloud/agentkit-harness-core';
 import { publicErrorMessage } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { createEngineRuntime, engineApprovalSubject, ENGINE_APPROVAL_CONTRACT, ENGINE_EXECUTION_POLICY,
-  ENGINE_INPUT_IMAGES } from './engine-runtime.mjs';
+  ENGINE_INPUT_IMAGES, studioRouteMindGateway } from './engine-runtime.mjs';
 import { ENGINE_VIEW_CONTRACT } from './engine-view-store.mjs';
 import { ENGINE_TOOL_POLICY } from './engine-tool-policy.mjs';
 import { ENGINE_CONTEXT } from './engine-context.mjs';
@@ -53,6 +53,7 @@ const METHODS = ['initialize', 'run/start', 'run/status', 'run/events', 'run/res
 const DURABLE_APPROVAL_METHOD = 'run/approve';
 const GUIDE_BATCH_METHOD = 'run/guide-batch';
 const HOST_OBSERVATIONS_METHOD = 'run/host-observations';
+const ROUTING_ADVISOR = 'agentkit.engine-routing-advisor/v1';
 const ERRORS = { parse: -32700, request: -32600, method: -32601, params: -32602, internalError: -32603,
   notInitialized: -32010, runNotFound: -32011, runBusy: -32012 };
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -130,6 +131,16 @@ export function projectEngineEvent(event, requiredVerification = false, thinking
     case 'tool.completed': return { ...base, category: 'tool', title: payload.name, status: payload.status,
       ...(text(payload.callId) ? { callId: payload.callId } : {}),
       ...(payload.content === undefined ? {} : { result: boundedToolResult(payload.name, payload.content) }) };
+    case 'routing.advisor_started':
+    case 'routing.advisor_completed':
+    case 'routing.advisor_unconfirmed':
+    case 'routing.return_compaction_started':
+    case 'routing.return_activated':
+    case 'routing.return_deferred':
+    case 'routing.takeover_compaction_started':
+    case 'routing.takeover_activated':
+    case 'routing.takeover_deferred':
+      return { ...base, category: 'model', title: event.kind, detail: payload.modelId ?? payload.previousModelId ?? payload.reason };
     case 'approval.requested': return { ...base, category: 'approval', title: payload.name, status: 'pending',
       callId: payload.callId, interactionId: payload.interactionId,
       ...(payload.source === 'child_tool' ? { approvalContract: ENGINE_APPROVAL_CONTRACT,
@@ -450,12 +461,30 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           context: params.services?.context === ENGINE_CONTEXT,
           hooks: params.services?.hooks === ENGINE_HOOKS,
           verification: params.services?.verification === ENGINE_VERIFICATION,
+          routingAdvisor: !observeOnly && params.services?.routingAdvisor === ROUTING_ADVISOR,
           toolEffects: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT,
           toolReceipts: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT
             && params.services?.toolReceipts === TOOL_RECEIPT_OBSERVATION_CONTRACT,
           durableApprovals: detachOnShutdown && params.services?.durableApprovals === true } };
       runtimePromise ??= createEngineRuntime({ workspaceRoot: startup.workspace, stateDir: startup.stateDir, sessionId: startup.sessionId,
         scope: startup.scope, authorize, callHostTool, callHostContext, callHostHook, callHostVerification, callHostReceipt, fetchImpl, sourceEnv: env,
+        routingAdvisor: {
+          enabled: () => host?.services?.routingAdvisor === true,
+          select: (runId, evidence, signal) => callHost('host/routingAdvisor', { runId, phase: 'select',
+            evidence: { failedEdits: evidence.failedEdits } }, 1800, signal),
+          consult: ({ signal, ...request }) => callHost('host/routingAdvisor',
+            { ...request, phase: 'consult' }, 28000, signal),
+        },
+        routingTakeover: {
+          returnsToDefault: () => startup.model.protocol === 'openai-chat' && startup.model.name === 'auto'
+            && studioRouteMindGateway(startup.model.baseUrl),
+          enabled: () => host?.services?.routingAdvisor === true,
+          select: (runId, evidence, signal, envelope) => callHost('host/routingAdvisor', { runId, phase: 'takeover',
+            envelope: { ...envelope, explicitOutputTokens: startup.model.requestOutputTokens ?? null },
+            evidence: { boundary: evidence.boundary, failedEdits: evidence.failure?.failedEdits ?? 0,
+              ...(evidence.repeatedVerificationFailure ? { repeatedVerificationFailure: true } : {}),
+              pureCutoffsWithoutProgress: evidence.pureCutoffsWithoutProgress } }, 4500, signal),
+        },
         commandSandbox: startup.commandSandbox, keepRecentTokens: startup.keepRecentTokens, onStream: captureModelDisplay,
         ...(env.AGENTKIT_ENGINE_TIMINGS === '1' ? { onTiming: sample => log('native-timing ' + JSON.stringify(sample)) } : {}),
         subAgents: studioChildRoles ? roles : detachOnShutdown ? startup.subAgents : undefined,
@@ -475,11 +504,12 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           ...(runtime.submitGuidanceBatch ? { interruptModelForGuidance: true } : {}),
           eventSchema: ENGINE_EVENT_SCHEMA, liveThinking: true, liveToolDrafts: true, liveText: true, hostServices: ['approvals', 'tools'],
           approvals: host.services.durableApprovals ? 'durable' : host.services.approvals ? 'host' : startup.approval,
-          hostTools: host.services.tools, toolPolicy: ENGINE_TOOL_POLICY, executionPolicy: ENGINE_EXECUTION_POLICY,
+          hostTools: host.services.tools, toolPolicy: ENGINE_TOOL_POLICY, executionPolicy: ENGINE_EXECUTION_POLICY, executionDeadline: true,
           ...(detachOnShutdown ? { scopedHostRequests: true, livePermissionApprovals: true } : {}),
           ...(studioChildRoles ? { sessionChildRoles: 'agentkit.session-child-roles/v1' } : {}),
           ...(host.services.context ? { hostContext: ENGINE_CONTEXT } : {}),
           ...(host.services.hooks ? { hostHooks: ENGINE_HOOKS } : {}),
+          ...(host.services.routingAdvisor ? { routingAdvisor: ROUTING_ADVISOR } : {}),
           ...(host.services.verification ? { hostVerification: ENGINE_VERIFICATION, workspaceCommandVerification: ENGINE_COMMAND_VERIFIER } : {}),
           ...(host.services.toolEffects ? { hostToolEffects: ENGINE_HOST_EFFECT } : {}),
           ...(host.services.toolReceipts ? { hostToolReceipts: TOOL_RECEIPT_OBSERVATION_CONTRACT } : {}),

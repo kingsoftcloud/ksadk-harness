@@ -3,6 +3,7 @@ import { terminal } from './contracts.mjs';
 import { canonical, copy, invariant, runKey } from './values.mjs';
 import { admitSteering } from './task-contract.mjs';
 import type { SteeringBindings } from './task-contract.mjs';
+import type { RoutingTakeoverState } from './execution-routing-takeover.mjs';
 import { admitChildPromotion, unsettledChildren } from './child-runtime.mjs';
 import { guidanceCanReplaceModel, guidanceReason } from './guidance.mjs';
 import { bindOperatorInput } from './anthropic-context.mjs';
@@ -52,7 +53,7 @@ export function prepareEffect(snapshot: RunSnapshot, kind: EffectKind, phase: Ph
     { intents: [{ operationKey, kind, payload: copy(payload), status: 'prepared' }] });
 }
 export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pending: EffectIntent | null = null,
-  bindings: SteeringBindings = {}): CommitBatch {
+  bindings: SteeringBindings & { routingRepair?: RoutingTakeoverState | null } = {}): CommitBatch {
   if (snapshot.toolReconciliation && !['cancel', 'policy_revoked', 'pause', 'resume'].includes(command.kind)) {
     return transition(snapshot, {}, [{ kind: 'command.applied', payload: { commandId: command.commandId,
       kind: command.kind, reason: 'recovery_required' } }], { commandId: command.commandId, requireNoPendingCommands: false });
@@ -158,6 +159,7 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
       break;
     case 'resume':
       if (snapshot.phase !== 'paused') reason = 'not_paused';
+      else if (bindings.routingRepair === null) reason = 'repair_budget_unavailable';
       else changes = { phase: snapshot.resumePhase ?? 'preparing_context', resumePhase: null,
         ...(['output_budget_exhausted', 'output_recovery_deadline'].includes(snapshot.reason ?? '') && bindings.configuration?.outputRestartPolicy === 'per-response/v2'
           ? { reason: null, continuations: 0, outputRestarts: 0,
@@ -167,6 +169,10 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
         ...(['provider_unavailable', 'context_summary_unavailable', 'context_source_unavailable', 'child_paused', 'child_readiness_unavailable',
           'delivery_no_progress', 'delivery_repair_budget_exhausted']
           .includes(snapshot.reason ?? '') ? { reason: null } : {}) };
+      if (bindings.routingRepair) {
+        changes.executionRoutingTakeover = bindings.routingRepair;
+        facts.push({ kind: 'routing.repair_budget_resumed', payload: { modelCalls: bindings.routingRepair.active!.repairModelCalls! } });
+      }
       break;
     case 'submit_interaction': {
       const pending = snapshot.pendingInteraction;

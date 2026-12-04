@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -947,7 +947,9 @@ test('the network service owns Runs, host callbacks and durable session state', 
   assert.equal(calls, 7);
 });
 
-for (const restricted of [false, true]) test(`a child keeps its original approval and committed effects when the service restarts (${restricted ? 'custom policy' : 'original policy'})`, { timeout: 30000 }, async t => {
+for (const mode of ['original policy', 'custom policy', 'RouteMind leadership'])
+  test(`a child keeps its original approval and committed effects when the service restarts (${mode})`, { timeout: 30000 }, async t => {
+  const restricted = mode === 'custom policy', leadership = mode === 'RouteMind leadership';
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'native-engine-child-')));
   const workspace = join(root, 'work');
   mkdirSync(workspace);
@@ -955,19 +957,33 @@ for (const restricted of [false, true]) test(`a child keeps its original approva
   const token = 'fixture-child-service-credential';
   const startup = { workspace, stateDir, approval: 'deny', approvalTimeoutMs: 4000,
     scope: { tenantId: 'fixture', workspaceId: 'workspace', userId: 'user', agentId: 'agent' },
-    model: { name: 'fixture', baseUrl: 'https://example.test/v1', apiKeyEnv: 'ENGINE_TEST_MODEL_KEY' },
-    subAgents: [{ name: 'writer', instructions: 'Perform the fixture child writes.', tools: ['write_workspace_file', 'read_workspace_file'], maxTurns: 4 }] };
-  let service, origin, next = 0, parentCalls = 0, childCalls = 0;
+    ...(leadership ? { studioChildRoles: true } : {}),
+    model: { name: leadership ? 'glm-5.3' : 'fixture', protocol: 'openai-chat',
+      baseUrl: leadership ? 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1' : 'https://example.test/v1',
+      apiKeyEnv: 'ENGINE_TEST_MODEL_KEY' },
+    subAgents: [{ name: 'writer', instructions: 'Perform the fixture child writes.', tools: ['write_workspace_file', 'read_workspace_file', ...(leadership ? ['list_workspace_files',
+        'search_workspace_files', 'edit_workspace_file', 'run_command', 'read_command_output'] : [])],
+      maxTurns: 4, ...(leadership ? { modelProfileId: 'routemind-role:executor|glm-5.3-flash' } : {}) }] };
+  let service, origin, childRunId, next = 0, parentCalls = 0, childCalls = 0;
   t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true }); });
   const call = (id, name, args) => ({ tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
-  const model = async (_url, options) => {
+  const model = async (url, options) => {
     const request = JSON.parse(options.body);
     const child = request.messages.some(message => typeof message.content === 'string' && message.content.includes('Perform the fixture child writes.'));
+    if (leadership) {
+      assert.match(url, child ? /routemind-role%3Aexecutor\/v1/ : /routemind-role%3Alead\/v1/);
+      assert.equal(request.model, child ? 'glm-5.3-flash' : 'glm-5.3');
+      assert.notEqual(request.thinking?.type, 'disabled');
+    }
     if (child) assert.equal(request.tools.some(tool => tool.function.name === 'read_workspace_file'), !restricted);
     const step = child ? ++childCalls : ++parentCalls;
+    if (leadership && !child && step === 1) assert.equal(request.tool_choice, 'required');
     let delta;
     if (child && step <= 2) delta = call('child-write-' + step, 'write_workspace_file', { path: `child-${step}.txt`, content: `saved ${step}` });
-    else if (!child && step === 1) delta = call('delegate', 'native_delegate', { role: 'writer', task: 'Write the two files.' });
+    else if (leadership && !child && step === 1)
+      delta = call('bad-delegate', 'native_delegate', { role: 'writer', task: 'Write the two files.', output_contract: 'parent' });
+    else if (!child && step === (leadership ? 2 : 1)) delta = call('delegate', 'native_delegate', { role: 'writer', task: 'Write the two files.' });
+    else if (leadership && !child && step === 3) delta = call('merge', 'native_child_merge', { child_run_id: childRunId });
     else delta = { content: child ? 'Child finished.' : 'Parent finished.' };
     const frames = [{ id: 'reply', choices: [{ index: 0, delta }] },
       { id: 'reply', choices: [{ index: 0, delta: {}, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }],
@@ -975,7 +991,7 @@ for (const restricted of [false, true]) test(`a child keeps its original approva
     return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n',
       { headers: { 'content-type': 'text/event-stream' } });
   };
-  const runId = 'parent-run';
+  const runId = 'parent-run', deadlineAt = Date.now() + 25_000;
   async function rpc(method, params) {
     const response = await fetch(origin + '/v1/sessions/child-proof/rpc', { method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
@@ -1004,12 +1020,15 @@ for (const restricted of [false, true]) test(`a child keeps its original approva
   }
   const approve = interactionId => rpc('run/approve', { runId, interactionId, decision: 'allow' });
   await start();
-  await rpc('run/start', { runId, objective: 'Delegate file writing to the child.', ...(restricted ? { toolPolicy: {
+  await rpc('run/start', { runId, objective: 'Delegate file writing to the child.',
+    ...(leadership ? { executionPolicy: { contract: 'agentkit.engine-execution-policy/v1',
+      strategy: 'direct', maxWallMs: 25_000, maxModelCalls: null, maxToolCalls: null, deadlineAt } } : {}), ...(restricted ? { toolPolicy: {
     contract: 'agentkit.native-agent-policy/v1', mode: 'custom',
     rules: { native_delegate: 'inherit', write_workspace_file: 'ask', read_workspace_file: 'deny' },
   } } : {}) });
   const first = (await waitFor(status => status.pendingApproval?.subject === 'child-1.txt')).pendingApproval;
   assert.ok(first.childRunId);
+  childRunId = first.childRunId;
   assert.equal(first.requiresUserApproval, restricted ? true : undefined);
   assert.equal((await approve(first.interactionId)).status, 'accepted');
   const second = (await waitFor(status => status.pendingApproval?.subject === 'child-2.txt')).pendingApproval;
@@ -1022,6 +1041,13 @@ for (const restricted of [false, true]) test(`a child keeps its original approva
     finally { ledger.close(); }
   };
   const firstChild = inspectChild();
+  if (leadership) {
+    assert.equal(firstChild.configuration.limits.deadlineAt, deadlineAt - 10_000);
+    const [brief] = firstChild.configuration.inputMessages;
+    assert.equal(brief.role, 'user');
+    assert.ok(brief.content.includes('Assigned implementation plan:\nWrite the two files.'));
+    assert.ok(!firstChild.configuration.instructions.includes('Original user goal and constraints:'));
+  }
   const childBinding = firstChild.configuration.hostRecoveryBinding.childWorkspace;
   const { createStudioNativeChildWorkspaces } = await import('../src/native/child-workspace-binding.mjs');
   const childRoot = createStudioNativeChildWorkspaces({ workspaceRoot: workspace, stateDir: state }).files.load(childBinding.isolationId).root;
@@ -1035,11 +1061,17 @@ for (const restricted of [false, true]) test(`a child keeps its original approva
   const { events } = await rpc('run/events', { runId, follow: true });
   assert.equal(events.find(event => event.interactionId === second.interactionId)?.approvalContract, 'agentkit.engine-approval/v1');
   assert.equal((await approve(second.interactionId)).status, 'accepted');
+  if (leadership) {
+    const merge = (await waitFor(status => status.pendingApproval?.tool === 'native_child_merge')).pendingApproval;
+    assert.equal(existsSync(join(workspace, 'child-1.txt')), false);
+    assert.equal((await approve(merge.interactionId)).status, 'accepted');
+  }
   assert.equal((await waitFor(status => status.terminal)).phase, 'completed');
   assert.equal((await approve(second.interactionId)).status, 'duplicate');
   assert.equal(readFileSync(join(childRoot, 'child-2.txt'), 'utf8'), 'saved 2');
   assert.equal(statSync(firstFile, { bigint: true }).mtimeNs, firstStamp);
-  assert.equal(existsSync(join(workspace, 'child-1.txt')), false);
+  if (leadership) assert.equal(readFileSync(join(workspace, 'child-1.txt'), 'utf8'), 'saved 1');
+  else assert.equal(existsSync(join(workspace, 'child-1.txt')), false);
   const restoredChild = inspectChild();
   assert.equal(restoredChild.snapshot.phase, 'completed');
   assert.equal(restoredChild.snapshot.pendingInteraction, null);
@@ -1290,4 +1322,60 @@ test('new engine Runs freeze the default recent budget and use the bound route i
   const override = await prepare('override', { ...relay, maxTokensPerImage: 2048 }, { keepRecentTokens: 15_000 });
   assert.equal(override.contextPolicy.keepRecentTokens, 15_000);
   assert.equal(override.profile.maxTokensPerImage, 2048);
+});
+
+test('RouteMind compacts on the original endpoint before sending a compatible request to the incoming model', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-compaction-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace);
+  mkdirSync(stateDir, { mode: 0o700 });
+  writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const runId = 'route-compaction';
+  const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
+  const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
+  const requests = [];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
+    model: { name: 'auto', baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
+    authorize: async () => 'deny', routingTakeover: { async select(id, evidence) {
+      assert.equal(id, runId);
+      if (evidence.pureCutoffsWithoutProgress < 2) return null;
+      assert.equal(evidence.pureCutoffsWithoutProgress, 2);
+      return { modelId: 'glm-5.3', profileId: 'glm-production' };
+    } }, fetchImpl: async (url, request) => {
+      const body = JSON.parse(request.body);
+      requests.push({ url, body });
+      let finish = 'stop', delta = { content: 'The verification task is finished.' }, reasoningTokens = 0;
+      if (body.model === 'glm-5.3') {
+        assert.match(url, /routemind-role%3Aglm-production\/v1\//);
+        assert.notEqual(body.thinking?.type, 'disabled');
+        assert.ok(body.messages.some(message => message.content?.includes('Observations retained across compaction.')));
+        assert.ok(store.events(scope, runId).some(event => event.kind === 'routing.takeover_activated'));
+      } else if (!body.tools?.length) {
+        assert.equal(url, baseUrl + '/chat/completions');
+        delta = { content: JSON.stringify({ objective: ['Summarize notes'], constraints: [], completed: [], pending: [],
+          evidence: ['Observations retained across compaction.'], failures: [], artifacts: [], nextSteps: [] }) };
+      } else if (requests.length <= 2) {
+        finish = 'tool_calls';
+        delta = { tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
+          function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
+      } else {
+        finish = 'length';
+        reasoningTokens = 128;
+        delta = { reasoning_content: 'Working through the requested reasoning.' };
+      }
+      const frame = { id: 'fixture', choices: [{ index: 0, delta, finish_reason: finish }],
+        usage: { prompt_tokens: 100, completion_tokens: reasoningTokens || 10,
+          completion_tokens_details: { reasoning_tokens: reasoningTokens } } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  runtime.start({ runId, objective: 'Read the recorded observations and report a summary.' });
+  const snapshot = await runtime.run(runId);
+  assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
+  assert.equal(snapshot.executionRoutingTakeover.active.modelId, 'glm-5.3');
+  const target = requests.findIndex(row => row.body.model === 'glm-5.3');
+  assert.ok(target > 4);
+  assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });

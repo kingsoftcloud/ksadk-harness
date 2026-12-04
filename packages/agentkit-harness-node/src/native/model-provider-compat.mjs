@@ -15,6 +15,7 @@ const automaticThinkingOffModels = new Map([
 ]);
 const ranks = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 5 };
 const normalized = model => String(model ?? '').trim().toLowerCase().replaceAll('_', '-');
+const gatewayKimi = (rule, model) => rule === 'kspmas-gateway' && /^kimi(?:-|$)/.test(normalized(model));
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 // Provider capability, independent of text streaming. Without tool_stream,
 // these services may buffer a large argument until generation completes.
@@ -57,6 +58,7 @@ export function admitProviderCompatibilityPolicy(override, binding) {
     const name = String(binding.model ?? '').trim().toLowerCase();
     if (provider === 'kspmas-gateway' && gatewayMandatoryGlm.has(name))
       return { contract: 'provider-compat/v6', rule };
+    if (gatewayKimi(provider, name)) return { contract: 'provider-compat/v9', rule };
     const models = automaticThinkingOffModels.get(provider);
     // Freeze the safer default at admission. Recovered runs retain their
     // versioned projection, even when the provider catalog changes.
@@ -67,7 +69,7 @@ export function admitProviderCompatibilityPolicy(override, binding) {
 
 export function resolveProviderCompatibility(policy, binding) {
   if (!policy) return null;
-  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8'].indexOf(policy.contract) + 1;
+  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9'].indexOf(policy.contract) + 1;
   if (!version) throw new ProtocolError('invalid_provider_compatibility_policy');
   const rule = resolveCompatibilityRule(policy.rule, binding);
   const name = String(binding.model ?? '').trim().toLowerCase();
@@ -95,7 +97,7 @@ export function resolveProviderCompatibility(policy, binding) {
       && ['minimax-m3', 'minimax-m2.5'].includes(name),
     supportsEffort: !kimi, toolThinkingOff: automaticThinkingOff && ['zai', 'kspmas-gateway'].includes(rule) && !kimi,
     thinkingBudget: automaticThinkingOff && rule === 'zai' && !kimi && !disabledEfforts ? 32000 : null,
-    disabledEfforts, requiredAuto: kimi || requiredAuto.has(name),
+    disabledEfforts, requiredAuto: kimi || version >= 9 && gatewayKimi(rule, name) || requiredAuto.has(name),
     echo: kimi || ['deepseek', 'mimo'].includes(rule) ? 'preserve' : strict.has(rule) ? 'strip' : 'thinking',
     hints: kimi ? ['kimi-k2.7-code'] : { moonshot: ['kimi'], deepseek: ['deepseek'],
       zai: ['glm', 'zai', 'bigmodel'], 'kspmas-gateway': ['glm', 'deepseek'], mimo: ['mimo'] }[rule] ?? [] };

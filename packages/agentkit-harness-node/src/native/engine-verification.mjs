@@ -1,4 +1,5 @@
 import { CONTEXT_CONTRIBUTION_CONTRACT, canonical, invariant } from '@kingsoftcloud/agentkit-harness-core';
+import { redactDiagnosticText } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 
 export const ENGINE_VERIFICATION = 'agentkit.engine-verification/v1';
 export const ENGINE_COMMAND_VERIFIER = 'engine.workspace-command-receipt';
@@ -21,6 +22,18 @@ export function admitEngineVerification(input) {
   'engine_verification_binding_invalid');
   const { contract: _contract, ...binding } = input;
   return binding;
+}
+
+function failedTestNames(output) {
+  if (typeof output !== 'string') return [];
+  const names = new Set();
+  for (const line of output.slice(0, 16384).split(/\r?\n/)) {
+    const name = /^\s*not ok \d+ - (.+?)\s*$/.exec(line)?.[1]
+      ?? /^\s*✖ (.+?) \(\d+(?:\.\d+)?(?:ms|s)\)\s*$/.exec(line)?.[1];
+    if (name) names.add(redactDiagnosticText(name.replace(/\s+#.*$/, ''), 120));
+    if (names.size >= 4) break;
+  }
+  return [...names].sort();
 }
 
 function verificationEvidence(record, definition, goal) {
@@ -84,6 +97,7 @@ function verificationEvidence(record, definition, goal) {
         } } : call, status: result.status,
         content: boundCommand ? { exit_code: result.content?.exit_code ?? null,
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
+          ...(result.content?.exit_code > 0 ? { failedChecks: failedTestNames(result.content?.stdout) } : {}),
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
@@ -196,12 +210,16 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       } catch {
         request.signal.throwIfAborted();
       }
+      const failedChecks = commandVerifier && result.status === 'failed' ? [...new Set(input.evidence.calls
+        .filter(call => result.evidenceRefs.includes(call.eventId)).flatMap(call => call.content?.failedChecks ?? []))].sort() : [];
+      const safeSummary = failedChecks.length
+        ? (result.safeSummary + ' 失败测试：' + failedChecks.join('、')).slice(0, 2048) : result.safeSummary;
       return { ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
-        reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason]),
+        reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason, failedChecks]),
         checks: [{ id: item.id, status: needsCommandEvidence ? 'not_run' : result.status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
           verificationMethod: item.verificationMethod, evidence: { reason: result.reason },
           evidenceRefs: needsCommandEvidence ? [`workspace-revision:${workspaceRevision}`] : result.evidenceRefs,
-          safeSummary: result.safeSummary, repairable: needsCommandEvidence || result.status === 'failed' }] };
+          safeSummary, repairable: needsCommandEvidence || result.status === 'failed' }] };
     },
   };
 }

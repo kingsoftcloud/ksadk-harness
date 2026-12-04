@@ -132,7 +132,9 @@ export function createNativeContextPort({ protocol, model, parameters = {} } = {
       // runtime's lease and cancellation timers a turn between projections.
       await setImmediate();
       request.signal.throwIfAborted();
-      const built = buildNativeModelRequest(binding, { ...request, finalizationOnly: false });
+      const selected = request.routingModel && binding.protocol === 'openai-chat'
+        ? { ...binding, model: request.routingModel.modelId } : binding;
+      const built = buildNativeModelRequest(selected, { ...request, finalizationOnly: false });
       const count = estimateNativeWireInput(JSON.parse(built.body), binding.protocol, request.profile.maxTokensPerImage);
       request.signal.throwIfAborted(); return count;
     },

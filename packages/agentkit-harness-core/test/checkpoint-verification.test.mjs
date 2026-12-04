@@ -222,3 +222,64 @@ test('a command-only task can run its missing check inside the model reserve and
   assert.equal((await kernel.runUntilIdle(scope, 'run')).finalText, result.finalText);
   assert.equal(commands, 1);
 });
+
+test('the last model slot can repair a failed workspace receipt and deliver only after a fresh pass', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const item = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Repair the implementation.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [item] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: ['write', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false })),
+    limits: { maxModelCalls: 2, finalizationReserveModelCalls: 1, maxRepairs: 1 },
+  });
+  const store = new MemoryRunStore();
+  let models = 0, revision = 0;
+  const tests = [];
+  const kernel = new NativeKernel({ store, owner: 'last-slot', digest, ports: {
+    model: { async generate(request) {
+      models++;
+      assert.equal(request.finalizationOnly, false);
+      assert.ok(request.tools.some(tool => tool.name === 'write'));
+      if (models > 1) {
+        const feedback = request.messages.filter(message => message.kind === 'verification_observation').at(-1);
+        assert.deepEqual(JSON.parse(feedback.content).failed.map(check => check.id), [item.id]);
+        assert.deepEqual(tests, [1]);
+      }
+      const response = call('write');
+      response.toolCalls[0].callId = 'edit-' + models;
+      return response;
+    } },
+    workspace: { async observe() {
+      return { status: 'ok', revision: 'workspace-' + revision, changedPaths: [] };
+    } },
+    tools: { async execute({ call }) {
+      if (call.name === 'write') {
+        revision++;
+        return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['solution.js'] };
+      }
+      assert.equal(call.name, 'run_command');
+      assert.equal(call.arguments.command, 'npm test');
+      assert.ok(!tests.includes(revision), 'never replay a test on the same revision');
+      tests.push(revision);
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision < 2 ? 1 : 0 } };
+    } },
+    verification: { async verify(request) {
+      const observed = tests.includes(revision);
+      const status = observed ? revision < 2 ? 'failed' : 'passed' : 'not_run';
+      return verificationReport(request, { status: observed ? status : 'unverified', workspaceDependency: 'required',
+        checks: [{ id: item.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          repairable: status !== 'passed', safeSummary: 'Current command status', evidenceRefs: ['observed'] }] });
+    } },
+  } });
+  kernel.start(snapshot, config);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, models, tests, revision, events: store.events(scope, 'run').slice(-25).map(event => event.kind) }));
+  assert.equal(result.usage.modelCalls, 2);
+  assert.equal(models, 2);
+  assert.equal(revision, 2);
+  assert.deepEqual(tests, [1, 2]);
+  assert.equal(result.verification.workspaceRevision, 'workspace-2');
+  assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, 'verified');
+  assert.deepEqual(tests, [1, 2]);
+});

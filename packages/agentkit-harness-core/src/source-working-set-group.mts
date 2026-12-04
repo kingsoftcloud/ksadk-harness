@@ -51,9 +51,10 @@ export function sourceWorkingSetGroup(messages: Message[], definitions: ToolDefi
         identities.add(canonical(['artifact-search', args, uris.map(uri => artifacts.find(ref => ref.uri === uri)!.digest)]));
         continue;
       }
-      if (receipt.status !== 'ok') return null;
-      if (definition.contextRole === 'task_planning') continue;
-      const content = receipt.content;
+      const workspaceReceipt = receipt.status === 'ok' ? receipt.content
+        : message.toolOutcome === 'ok' && ['workspace_read', 'workspace_search'].includes(definition.contextRole ?? '') ? receipt : null;
+      if (definition.contextRole === 'task_planning' && receipt.status === 'ok') continue;
+      const content = workspaceReceipt;
       if (!object(content) || content.ok !== true) return null;
       if (definition.contextRole === 'workspace_read') {
         if (typeof args.path !== 'string' || !args.path || content.path !== args.path || content.source_state === 'unread'

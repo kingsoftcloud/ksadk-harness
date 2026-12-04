@@ -63,6 +63,25 @@ export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfigura
 /** A passing checkpoint may close a workspace delivery when we already know
  * which result to deliver. A test receipt alone does not establish a required
  * model answer, undeclared artifacts, or external work. */
+function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
+  return config.contract.constraints.length === 0 && config.contract.finalSubmissionSchema === null
+    && config.contract.finalOutputFormat === 'text'
+    && /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
+}
+
+/** Explicit receipt delivery can use the final available model call to repair
+ * the workspace. A fresh independently verified receipt still gates delivery. */
+export function workspaceReceiptRepairPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const report = snapshot.verification;
+  return !!workspaceAcceptanceCommand(snapshot, config) && workspaceReceiptDeliveryRequested(snapshot, config)
+    && snapshot.workspaceRevision !== null && snapshot.checkpointWorkspaceRevision === snapshot.workspaceRevision
+    && report?.workspaceDependency === 'required' && report.workspaceRevision === snapshot.workspaceRevision
+    && report.contractRevision === config.contract.revision && snapshot.repairs < config.limits.maxRepairs
+    && report.checks.some(check => check.status === 'failed' && check.repairable
+      && check.verifierId === workspaceCommandVerifier && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length);
+}
+
 export function verifiedWorkspaceFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const command = workspaceAcceptanceCommand(snapshot, config), candidate = snapshot.candidate, report = snapshot.verification;
   const [required] = config.contract.acceptance.filter(check => check.required);
@@ -85,10 +104,8 @@ export function verifiedWorkspaceFinalText(snapshot: RunSnapshot, config: RunCon
     || snapshot.messages.some(message => !message.history && message.kind === 'guidance')) return null;
 
   const manifest = currentDeliveryManifest(snapshot);
-  const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
-  const workspaceRequested = /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
   const artifacts = manifest?.artifacts ?? [];
-  if (!workspaceRequested || (manifest
+  if (!workspaceReceiptDeliveryRequested(snapshot, config) || (manifest
     ? !candidate.workspaceSubject || candidate.workspaceSubject !== snapshot.workspaceObservationSubject
       || !artifacts.length || artifacts.some(artifact => artifact.kind !== 'file')
     : !snapshot.workspaceModifiedPaths.length)) return null;
@@ -131,15 +148,15 @@ function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfigura
 export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfiguration,
   digest: (value: unknown) => string, finalizationBoundary = false): CompletionCandidate | null {
   const receiptBoundary = hasNewRepositoryTestReceipt(snapshot, config);
-  const mustCheckBeforeFinalization = finalizationBoundary && !!workspaceAcceptanceCommand(snapshot, config)
-    && snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision;
-  // A declared command verifies the workspace, even when the final delivery
-  // artifacts have not been selected. Other checkpoints need their subjects.
-  if (!receiptBoundary && !mustCheckBeforeFinalization && deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
   const remaining = config.limits.maxModelCalls === null ? Infinity
     : config.limits.maxModelCalls - snapshot.usage.modelCalls - snapshot.descendantUsage.modelCalls - outstandingChildCalls(snapshot, 'model');
   const reserve = config.limits.verificationReserveModelCalls, idle = config.limits.verificationIdleToolCalls ?? 0;
   const budgetBoundary = reserve > 0 && Number.isFinite(remaining) && remaining <= reserve;
+  const mustCheckBeforeFinalization = (finalizationBoundary || budgetBoundary) && !!workspaceAcceptanceCommand(snapshot, config)
+    && snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision;
+  // A declared command verifies the workspace, even when the final delivery
+  // artifacts have not been selected. Other checkpoints need their subjects.
+  if (!receiptBoundary && !mustCheckBeforeFinalization && deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
   const idleBoundary = idle > 0 && snapshot.lastWorkspaceMutationToolCall != null
     && snapshot.usage.toolCalls - snapshot.lastWorkspaceMutationToolCall >= idle;
   const browserBoundary = !!config.workspaceObservationPolicy && snapshot.lastWebMutationToolCall != null
@@ -164,12 +181,15 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
+    ...(snapshot.providerRetryNotBefore === undefined ? {} : { retryNotBefore: Math.max(snapshot.retryNotBefore, snapshot.providerRetryNotBefore) }),
     checkpointWorkspaceRevision: snapshot.workspaceRevision, checkpointWebMutationToolCall: snapshot.lastWebMutationToolCall,
     workspaceDirtySinceCheckpoint: false,
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
       instruction: verified
         ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
-        : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
+        : config && workspaceReceiptRepairPending({ ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision }, config)
+          ? 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.'
+          : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
       ...(verified ? { passed: required.map(item => item.id) } : {}),
       contractRevision: snapshot.verification.contractRevision,
       failed: checks.filter(check => check.status === 'failed').map(modelFeedbackItem), blocked: checks.filter(check => check.status === 'blocked').map(modelFeedbackItem),

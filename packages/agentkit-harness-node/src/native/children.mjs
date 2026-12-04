@@ -112,7 +112,7 @@ export function nativeChildRoles(spec = {}, { childAllocationPolicy } = {}) {
 
 /** Bind every child to a declared role and its own scoped tool state. */
 export async function createNativeChildren({ roles, scope, sessionId, store, tools, hasSkills, hasMcp, mcpBinding, skillBinding, skillInstructions, workspaceContext, instructionTimeoutRecovery,
-  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools }) {
+  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools, parentDeliveryReserve }) {
   if (!roles.length) return null;
   if (workspaceContext !== undefined) {
     validateNativeWorkspaceContext(workspaceContext);
@@ -187,7 +187,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
   const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
-  const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store,
+  const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store, parentDeliveryReserve,
     ...(childCapabilityPolicy ? { admitRequirements: args => admitChildCapabilities(
       [...bindings].map(([role, bound]) => ({ role, tools: bound.tools.map(tool => tool.name).sort() })), args.role, args.required_tools) } : {}),
     ...(childAllocationPolicy ? { childAllocationPolicy } : {}),
@@ -205,6 +205,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       invariant(!refs.length || bound.model.supportsImages, 'studio_native_child_model_image_unavailable');
       const media = refs.map(ref => structuredClone(mediaSources.get(ref.index)));
       const child = childScope(role), contract = goalContractFactory({ sessionId: request.childSessionId, goal: request.task });
+      const originalGoal = parentDeliveryReserve && request.parentContract?.objective
+        ? `Original user goal and constraints:\n${request.parentContract.objective}` : '';
       if (args.continuation_of !== undefined) {
         const source = store.load(child, args.continuation_of).snapshot;
         const inheritedMedia = [...source.messages, ...source.queuedGuidance].some(message => message.media?.length);
@@ -280,7 +282,9 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(artifactPolicy ? { artifactPolicy } : {}),
         ...(sourceReadPolicy ? { sourceReadPolicy } : {}),
         guidancePolicy: 'boundary-guide/v1',
-        ...(media.length ? { inputMessages: [{ role: 'user', kind: 'user_input', content: request.task, media }] } : {}),
+        ...((media.length || originalGoal) ? { inputMessages: [{ role: 'user', kind: 'user_input',
+          content: originalGoal ? originalGoal + '\n\nAssigned implementation plan:\n' + request.task : request.task,
+          ...(media.length ? { media } : {}) }] } : {}),
         instructions: [conversationPresentationInstructions(conversationPresentation), role.instructions, ...(childSkills ? [skillInstructions] : [])].filter(Boolean).join('\n\n'), contract, tools: bound.tools,
         modelRecoveryPolicy: bound.model.modelRecoveryPolicy ?? 'manual',
         ...(isolated || childSkills || childContext ? { hostRecoveryBinding: {

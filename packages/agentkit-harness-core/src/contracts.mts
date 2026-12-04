@@ -219,6 +219,8 @@ export interface ContextPlanningPolicy {
   /** Replace older identical proven captured-source bodies in request views. */
   sourceReusePolicy?: 'captured-source/v1';
   triggerRatio: number; targetRatio: number; summaryMaxTokens: number;
+  /** Optional token budget for recent history beyond mandatory and protected groups. */
+  keepRecentTokens?: number;
   maxCompactions: number | null; maxCompactionsWithoutProgress: number; minModelTurnsBetween: number;
   maxSummaryRetries: number;
   /** Optional for restored runs; count source identities, retaining complete protocol groups. */

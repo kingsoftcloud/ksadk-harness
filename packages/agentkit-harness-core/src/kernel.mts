@@ -851,7 +851,9 @@ export class NativeKernel {
           const request = this.taskModelRequest(context, snapshot, configuration, intent);
           const result = normalizeToolIdentities(snapshot, this.policies.forRun(configuration).providerContext.bindAnthropicReplayInput(raw as unknown as ModelResult,
             request.messages, request.tools, request.profile, this.digest), this.digest);
-          changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies);
+          const settledAt = this.monotonicNow();
+          changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
+            { elapsedMs: this.elapsed(snapshot, settledAt), attemptMs: settledAt - started });
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
             // Counting cannot discard a known model result or trigger a second
             // generation. Cancellation/timeout closes this read-only quote only.

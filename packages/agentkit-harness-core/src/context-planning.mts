@@ -672,7 +672,9 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   }
   const countRetained = async (proposed: number[]) => checkedCount(await counters.countRequest(
     view(proposed, placeholder), copy(tools), 'task', config.profile.maxOutputTokens));
-  if (policy.recentToolBatchCount !== undefined) {
+  if (policy.recentToolBatchCount !== undefined || policy.keepRecentTokens !== undefined) {
+    const suffixTarget = policy.keepRecentTokens === undefined ? target : Math.min(
+      await countRetained(retained) + policy.keepRecentTokens, target);
     // Search contiguous suffixes over whole groups. Every accepted suffix is
     // priced through the full projection, including protocol and source reuse.
     const fixed = new Set(retained);
@@ -682,7 +684,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const size = Math.floor((low + high) / 2);
       const included = new Set([...fixed, ...suffix.slice(-size).flat()]);
       const proposed = indexes.filter(index => included.has(index));
-      if (proposed.length < indexes.length && await countRetained(proposed) <= target) {
+      if (proposed.length < indexes.length && await countRetained(proposed) <= suffixTarget) {
         retained = proposed;
         low = size + 1;
       } else high = size - 1;

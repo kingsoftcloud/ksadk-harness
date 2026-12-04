@@ -236,7 +236,7 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, subAgents, defaultChildRoles = false, runStore, onStream, onTiming } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, subAgents, defaultChildRoles = false, runStore, onStream, onTiming } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
@@ -362,7 +362,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     },
     repairWorkspace: request => workspace.repairWorkspace(request),
   };
-  const context = bindNativeContext({ description, context: {}, ...nativeContextDefaults(undefined) });
+  const context = bindNativeContext({ description,
+    context: keepRecentTokens === undefined ? {} : { compaction: { keepRecentTokens } }, ...nativeContextDefaults(undefined) });
   const chatUsage = admitChatUsagePolicy(description.protocol);
   // On opaque proxies the model name alone does not establish support for the
   // Z.ai thinking switch. An explicitly bound provider takes precedence.

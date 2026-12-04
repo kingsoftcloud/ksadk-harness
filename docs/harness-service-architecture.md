@@ -47,6 +47,7 @@ Harness 作为独立的 Runtime 工作负载和镜像部署，初期一个服务
 - 协商 `agentkit.engine-context/v1` 后，宿主可在 `run/start.hostContext` 声明已锁定的上下文来源。宿主订阅 Run 后，引擎在准备模型上下文时发出 `host/readContext`，宿主核对来源、绑定摘要及授权，并返回限额内的片段。引擎使用本次模型的计数器核对完整内容，按来源的跳过、告警或失败策略处理异常。默认按资料呈现，只有冻结的指令授权可进入模型的系统层。
 - 协商 `agentkit.engine-hooks/v1` 后，宿主可在 `run/start.hostHooks` 声明锁定的钩子。引擎在相应的持久执行步骤中发出 `host/invokeHook`，宿主使用已认证的会话身份和已绑定的授权策略运行回调。引擎核对操作标识和输入摘要，再决定是否应用参数变更或继续执行。写入型钩子失联时保留结果未知状态。
 - `run/start.executionPolicy` 支持按 Build 固定模型调用次数、工具次数和运行时限。使用 `plan-act-observe` 时，引擎先记录一次无工具规划，再在同一 Run 执行；恢复时继续使用已提交的计划。
+- 引擎进程可设置 `AGENTKIT_ENGINE_KEEP_RECENT_TOKENS=20000`，为新 Run 的压缩保留额外近期历史。计数包括完整的工具调用和回执组，必需消息和受保护的工作集有各自的保留规则。未配置时沿用现有压缩目标。
 - 协商 `agentkit.engine-verification/v1` 后，宿主可为适用的目标声明必需验收。引擎通过 `host/verifyGoal` 传递当前候选的身份和限额内的已提交证据。回调仅执行读取验证，必须回传同一操作与输入摘要。修复由同一 Run 调度，验收通过后才投影最终回复。
 - KSADK PluginHost 保留插件配置、MCP 凭据和平台资源授权。引擎只接收已绑定资源的工具定义，通过回调调用资源。平台记忆沿用绑定的 MCP Worker，读取和写入分别由资源租约及宿主写入授权控制。
 - `GET /v1/views/{sha256}` 返回经过摘要校验的已归档视图。Run 持久保存自己的视图摘要。Studio 的本机路由和 KSADK 的 `/_ksadk/harness/v1/views/{sha256}` 同源代理都保留这个引用，浏览器只接收视图和公开展示事件。

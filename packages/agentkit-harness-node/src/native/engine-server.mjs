@@ -455,7 +455,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           durableApprovals: detachOnShutdown && params.services?.durableApprovals === true } };
       runtimePromise ??= createEngineRuntime({ workspaceRoot: startup.workspace, stateDir: startup.stateDir, sessionId: startup.sessionId,
         scope: startup.scope, authorize, callHostTool, callHostContext, callHostHook, callHostVerification, callHostReceipt, fetchImpl, sourceEnv: env,
-        commandSandbox: startup.commandSandbox, onStream: captureModelDisplay,
+        commandSandbox: startup.commandSandbox, keepRecentTokens: startup.keepRecentTokens, onStream: captureModelDisplay,
         ...(env.AGENTKIT_ENGINE_TIMINGS === '1' ? { onTiming: sample => log('native-timing ' + JSON.stringify(sample)) } : {}),
         subAgents: studioChildRoles ? roles : detachOnShutdown ? startup.subAgents : undefined,
         defaultChildRoles: studioChildRoles,
@@ -724,6 +724,10 @@ export function engineStartupFromArgs(argv, env) {
     session: { type: 'string' }, approval: { type: 'string' }, tenant: { type: 'string' }, user: { type: 'string' }, agent: { type: 'string' } } });
   const need = (value, name) => { if (!text(value)) throw new Error(`${name} is required`); return value; };
   const number = name => env[name] === undefined ? undefined : Number(env[name]);
+  const recent = env.AGENTKIT_ENGINE_KEEP_RECENT_TOKENS;
+  const keepRecentTokens = recent === undefined ? undefined : Number(recent);
+  if (recent !== undefined && (!/^\d+$/.test(recent) || !Number.isSafeInteger(keepRecentTokens)))
+    throw new Error('AGENTKIT_ENGINE_KEEP_RECENT_TOKENS must be a non-negative safe integer');
   const approval = values.approval ?? 'deny';
   if (!['allow', 'deny'].includes(approval)) throw new Error('--approval must be allow or deny');
   let subAgents;
@@ -749,6 +753,7 @@ export function engineStartupFromArgs(argv, env) {
   return { workspace: need(values.workspace, '--workspace'), stateDir: need(values['state-dir'], '--state-dir'),
     subAgents, ...(summaryModel ? { summaryModel } : {}),
     ...(env.AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT === undefined ? {} : { summaryReasoningEffort: env.AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT }),
+    ...(keepRecentTokens === undefined ? {} : { keepRecentTokens }),
     ...(env.AGENTKIT_ENGINE_STUDIO_CHILD_ROLES === '1' ? { studioChildRoles: true } : {}),
     sessionId: values.session ?? 'engine-session', approval, approvalTimeoutMs: number('AGENTKIT_ENGINE_APPROVAL_TIMEOUT_MS') ?? 600000,
     scope: { tenantId: values.tenant ?? 'local', workspaceId: 'local', userId: values.user ?? 'local-user', agentId: values.agent ?? 'engine' },

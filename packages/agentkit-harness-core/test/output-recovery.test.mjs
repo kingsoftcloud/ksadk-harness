@@ -717,3 +717,39 @@ test('Responses reasoning truncation keeps the full budget and can recover on th
   assert.equal(result.messages.filter(message => ['output_limit_reasoning_observation', 'response_continuation_feedback']
     .includes(message.kind)).length, 1);
 });
+
+for (const [attemptMs, pause] of [[167_000, true], [45_000, false]]) {
+  test(`bounded reasoning cutoff (${attemptMs}ms) defers only when the next attempt cannot fit; reopening retains receipts`, async t => {
+    let active = 0, calls = 0, writes = 0;
+    const run = setup(t, { sqlite: true, options: {
+      outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+      limits: { maxWallMs: 220_000, effectTimeoutMs: 210_000 }, tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
+      contract: { objective: 'Write once and check', acceptance: [acceptance()] },
+      profile: { ...fixture().config.profile, requestTimeoutMs: 200_000, contextWindow: 65_536, maxOutputTokens: 16_384 },
+    }, model: async request => {
+      assert.equal(request.profile.maxOutputTokens, 16_384);
+      if (++calls === 1) return response('', 'tool_calls', { toolCalls: [{ callId: 'write-once', name: 'write', arguments: {} }] });
+      if (calls === 2) {
+        active += attemptMs;
+        return response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+          usageReported: true, usage: { ...emptyUsage(), outputTokens: 16_384, reasoningTokens: 16_384 } });
+      }
+      return response('Written and ready for verification.');
+    }, tools: async () => { writes++; return { status: 'ok', content: 'Saved' }; }, verification: async request => verificationReport(request) });
+    const clock = { monotonicNow: () => active };
+    let result = await run.kernel(clock).runUntilIdle(scope, 'run');
+    if (pause) {
+      assert.equal(calls, 2);
+      assert.equal(result.phase, 'paused');
+      assert.equal(result.reason, 'output_recovery_deadline');
+      run.reopen();
+      assert.equal((await run.kernel(clock).runUntilIdle(scope, 'run')).phase, 'paused');
+      run.kernel(clock).submit(scope, 'run', { commandId: 'continue-within-deadline', kind: 'resume', payload: {} });
+      result = await run.kernel(clock).runUntilIdle(scope, 'run');
+    }
+    assert.equal(result.phase, 'completed', result.reason);
+    assert.equal(calls, 3);
+    assert.equal(writes, 1);
+    assert.equal(run.store.load(scope, 'run').intents.filter(intent => intent.kind === 'tool').length, 1);
+  });
+}

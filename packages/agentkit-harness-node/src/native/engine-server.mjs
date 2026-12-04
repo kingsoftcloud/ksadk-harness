@@ -747,6 +747,7 @@ export function engineStartupFromArgs(argv, env) {
       compatibilityRule: env.AGENTKIT_ENGINE_SUMMARY_MODEL_COMPAT_RULE,
       contextWindow: number('AGENTKIT_ENGINE_SUMMARY_MODEL_CONTEXT_WINDOW'),
       maxOutputTokens: number('AGENTKIT_ENGINE_SUMMARY_MODEL_MAX_OUTPUT_TOKENS'),
+      maxTokensPerImage: number('AGENTKIT_ENGINE_SUMMARY_MODEL_MAX_TOKENS_PER_IMAGE'),
       images: env.AGENTKIT_ENGINE_SUMMARY_MODEL_IMAGES === '1',
     };
   }
@@ -765,6 +766,7 @@ export function engineStartupFromArgs(argv, env) {
       apiKeyEnv: env.AGENTKIT_ENGINE_MODEL_API_KEY_ENV ?? 'AGENTKIT_ENGINE_MODEL_API_KEY',
       reasoningEffort: env.AGENTKIT_ENGINE_MODEL_REASONING_EFFORT,
       contextWindow: number('AGENTKIT_ENGINE_MODEL_CONTEXT_WINDOW'), maxOutputTokens: number('AGENTKIT_ENGINE_MODEL_MAX_OUTPUT_TOKENS'),
+      maxTokensPerImage: number('AGENTKIT_ENGINE_MODEL_MAX_TOKENS_PER_IMAGE'),
       requestOutputTokens: number('AGENTKIT_ENGINE_MODEL_REQUEST_OUTPUT_TOKENS'), images: env.AGENTKIT_ENGINE_MODEL_IMAGES === '1' } };
 }
 

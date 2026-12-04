@@ -148,3 +148,41 @@ test('Anthropic logical ToolSearch source costs include expanded schemas instead
   input.tools = [];
   await assert.rejects(port.tokens.countMessage({ ...input, purpose: 'task', message }), /not an admitted tool/);
 });
+
+test('admitted image token bounds price a large nested read receipt without changing the wire or its byte budget', async () => {
+  const protocol = 'anthropic-messages';
+  const input = request(protocol);
+  const binding = { protocol, model: 'deepseek-flash', baseUrl: 'https://api.deepseek.com/anthropic', apiKey: 'fixture' };
+  const counter = createNativeContextPort(binding).tokens;
+  const png = 'data:image/png;base64,' + 'AAAA'.repeat(355_608);
+  const result = { role: 'tool', name: 'read', callId: 'image-read', content: '{"observation_kind":"image"}', media: [media(png)] };
+  input.messages = [
+    { role: 'user', content: 'Inspect the screenshot.' },
+    { role: 'assistant', content: '', toolCalls: [{ callId: 'image-read', name: 'read', arguments: {} }] },
+    result,
+  ];
+  input.profile.supportsImages = true;
+  const legacy = await counter.countRequest(input);
+  const legacyReceipt = await counter.countMessage({ ...input, message: result });
+  input.profile.maxTokensPerImage = 1024;
+  const counted = await counter.countRequest(input);
+  const delta = 177_804 - 1024;
+  assert.equal(legacy - counted, delta);
+  assert.equal(legacyReceipt - await counter.countMessage({ ...input, message: result }), delta);
+  const sent = [];
+  const model = createNativeModelPort({ resolveProfile: async () => binding, fetchImpl: async (_url, opts) => {
+    sent.push(JSON.parse(opts.body));
+    return new Response('test', { status: 403 });
+  } });
+  await model.generate(input);
+  const { maxTokensPerImage: _bound, ...oldProfile } = input.profile;
+  await model.generate({ ...input, profile: oldProfile });
+  assert.deepEqual(sent[0], sent[1]);
+  const wireImage = sent[0].messages.at(-1).content[0].content.find(block => block.type === 'image');
+  assert.equal(wireImage.source.data.length, 1_422_432);
+  const direct = request(protocol);
+  direct.messages[1].media = [media(png)];
+  direct.profile.maxTokensPerImage = 1024;
+  direct.maxInlineImageBytes = 1_000;
+  await assert.rejects(counter.countRequest(direct), /request_current_media_over_budget/);
+});

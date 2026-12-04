@@ -155,6 +155,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
   invariant(config.childAllocationPolicy === undefined || config.childAllocationPolicy === 'parent-shared/v1', 'invalid_child_allocation_policy');
   invariant(config.childCapabilityPolicy === undefined || config.childCapabilityPolicy === 'required-tools/v1', 'invalid_child_capability_policy');
   invariant(profile.supportsImages === undefined || typeof profile.supportsImages === 'boolean', 'invalid_model_image_capability');
+  invariant(profile.maxTokensPerImage === undefined || Number.isSafeInteger(profile.maxTokensPerImage)
+    && profile.maxTokensPerImage > 0 && profile.supportsImages === true, 'invalid_model_image_token_policy');
   invariant(!config.modelSurface || profile.supportsImages === undefined
     || config.modelSurface.environment.supportsImages === profile.supportsImages, 'model_surface_image_capability_mismatch');
   invariant(profile.discoveredToolExposure === undefined || profile.discoveredToolExposure === 'direct-after-search/v1',
@@ -413,7 +415,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       invariant(summary && typeof summary === 'object'
         && Object.keys(summary).every(key => ['profileId', 'profileVersion', 'compatibilityDigest', 'providerFamily',
           'contextWindow', 'maxOutputTokens', 'requestTimeoutMs', 'supportsImages', 'reasoningEffort',
-          'providerCompatibilityPolicy', 'chatUsagePolicy'].includes(key))
+          'providerCompatibilityPolicy', 'chatUsagePolicy', 'maxTokensPerImage'].includes(key))
+        && (summary.maxTokensPerImage === undefined || Number.isSafeInteger(summary.maxTokensPerImage)
+          && summary.maxTokensPerImage > 0 && summary.supportsImages === true)
         && [summary.profileId, summary.profileVersion, summary.compatibilityDigest, summary.providerFamily]
         .every(value => typeof value === 'string' && value.trim()) && Number.isSafeInteger(summary.contextWindow)
         && Number.isSafeInteger(summary.maxOutputTokens) && summary.maxOutputTokens > 0 && summary.maxOutputTokens < summary.contextWindow

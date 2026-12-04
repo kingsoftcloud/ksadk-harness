@@ -99,6 +99,8 @@ export interface ToolDefinition {
 }
 export interface ModelProfile {
   supportsImages?: boolean;
+  /** Host-admitted visual token accounting. Request byte ceilings are independent. */
+  maxTokensPerImage?: number;
   discoveredToolExposure?: 'direct-after-search/v1';
   profileId: string; profileVersion: string; providerFamily: string;
   maxOutputTokens: number; contextWindow: number; maxRetries: number; maxProviderRetries: number;
@@ -199,7 +201,7 @@ export interface ContextPlanningPolicy {
   /** Frozen description of the summary route, with credentials held by the host. */
   summaryProfile?: Pick<ModelProfile, 'profileId' | 'profileVersion' | 'compatibilityDigest' | 'providerFamily'
     | 'contextWindow' | 'maxOutputTokens' | 'requestTimeoutMs' | 'supportsImages'
-    | 'reasoningEffort' | 'providerCompatibilityPolicy' | 'chatUsagePolicy'>;
+    | 'reasoningEffort' | 'providerCompatibilityPolicy' | 'chatUsagePolicy' | 'maxTokensPerImage'>;
   tokenizerId: string; tokenizerDigest: string; enabled: boolean;
   /** Estimates bound complete requests; exact counters keep the strict summary ceiling. */
   summaryBudgetMode?: 'strict' | 'context_bounded_estimate';

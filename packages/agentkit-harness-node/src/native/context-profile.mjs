@@ -8,6 +8,8 @@ export function nativeContextDefaults(configuration) {
     adaptiveSummaryDefaults: !configuration || policy?.summaryRecoveryPolicy === 'adaptive-budget/v1',
     structuredContinuityDefaults: !configuration || policy?.summaryFormatPolicy === 'task-continuity/v1',
     readWorkingSetDefaults: !configuration || Object.hasOwn(policy ?? {}, 'readWorkingSetCount'),
+    recentHistoryDefaults: !configuration,
+    ...(policy?.keepRecentTokens === undefined ? {} : { admittedKeepRecentTokens: policy.keepRecentTokens }),
     recentToolBatchDefaults: !configuration || Object.hasOwn(policy ?? {}, 'recentToolBatchCount'),
     pruningThresholdDefaults: !configuration || policy?.pruneThresholdPolicy === 'zcode-local/v1',
     pruningSummaryDefaults: !configuration || policy?.pruneSummaryPolicy === 'zcode-local/v1',
@@ -20,7 +22,7 @@ export function nativeContextDefaults(configuration) {
 }
 
 /** Bind budget, counter and policy from the resolved Agent revision/Frozen Build. */
-export function bindNativeContext({ description, context = {}, maxTokens, adaptiveSummaryDefaults = false, structuredContinuityDefaults = false, preModelBudgetDefaults = false, orderedContextDefaults = false, splitContinuityDefaults = false, sourceReuseDefaults = false, readWorkingSetDefaults = false, recentToolBatchDefaults = false, pruningThresholdDefaults = false, pruningSummaryDefaults = false, pruningIdleDefaults = false } = {}) {
+export function bindNativeContext({ description, context = {}, maxTokens, adaptiveSummaryDefaults = false, structuredContinuityDefaults = false, preModelBudgetDefaults = false, orderedContextDefaults = false, splitContinuityDefaults = false, sourceReuseDefaults = false, readWorkingSetDefaults = false, recentToolBatchDefaults = false, recentHistoryDefaults = false, admittedKeepRecentTokens, pruningThresholdDefaults = false, pruningSummaryDefaults = false, pruningIdleDefaults = false } = {}) {
   invariant(context && typeof context === 'object' && !Array.isArray(context), 'studio_native_context_invalid');
   const raw = context.compaction ?? {};
   invariant(raw && typeof raw === 'object' && !Array.isArray(raw), 'studio_native_compaction_invalid');
@@ -38,6 +40,8 @@ export function bindNativeContext({ description, context = {}, maxTokens, adapti
   invariant(output < contextWindow, 'studio_native_context_budget_conflict');
   const port = createNativeContextPort({ protocol: description.protocol, model: description.modelName, parameters: description.parameters });
   const triggerRatio = raw.thresholdRatio ?? .72;
+  const keepRecentTokens = raw.keepRecentTokens !== undefined ? raw.keepRecentTokens : admittedKeepRecentTokens
+    ?? (recentHistoryDefaults && raw.targetRatio === undefined ? 20_000 : undefined);
   return { port, profile: { contextWindow, maxOutputTokens: output }, policy: {
     tokenizerId: port.tokens.tokenizerId, tokenizerDigest: port.tokens.tokenizerDigest,
     summaryBudgetMode: 'context_bounded_estimate',
@@ -49,7 +53,7 @@ export function bindNativeContext({ description, context = {}, maxTokens, adapti
       ? { continuityPlacement: splitContinuityDefaults ? 'split-after-history/v1' : 'after-history/v1' } : {}),
     ...(sourceReuseDefaults && description.protocol === 'openai-chat' ? { sourceReusePolicy: 'captured-source/v1' } : {}),
     enabled: raw.enabled ?? true, triggerRatio, targetRatio: raw.targetRatio ?? Math.min(.45, triggerRatio * .45 / .72),
-    ...(raw.keepRecentTokens !== undefined ? { keepRecentTokens: raw.keepRecentTokens } : {}),
+    ...(keepRecentTokens === undefined ? {} : { keepRecentTokens }),
     summaryMaxTokens: raw.summaryMaxTokens ?? Math.min(8192, output, Math.max(2048, Math.floor(contextWindow / 8))),
     maxCompactions: raw.maxCompactions ?? null, maxCompactionsWithoutProgress: raw.maxCompactionsWithoutProgress ?? 8,
     minModelTurnsBetween: raw.minModelTurnsBetween ?? 2, maxSummaryRetries: raw.maxSummaryRetries ?? 2,

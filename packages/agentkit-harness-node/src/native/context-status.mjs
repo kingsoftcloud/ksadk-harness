@@ -16,6 +16,7 @@ export function nativeContextStatus(record, { driving = false } = {}) {
   return {
     contract: 'agentkit.native-context-status/v1', runId: snapshot.runId, snapshotRevision: snapshot.revision,
     enabled: policy.enabled, thresholdRatio: policy.triggerRatio, targetRatio: policy.targetRatio,
+    ...(policy.keepRecentTokens === undefined ? {} : { keepRecentTokens: policy.keepRecentTokens }),
     contextWindow: configuration.profile.contextWindow,
     reservedOutputTokens: configuration.profile.maxOutputTokens,
     lastRequestInputTokens: admission?.countedInputTokens ?? null,

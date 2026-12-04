@@ -673,7 +673,7 @@ test('a summary filled by reasoning narrows the next source quote before increas
     const { start, stop } = JSON.parse(request.messages[1].content).source;
     const outputTokens = request.profile.maxOutputTokens;
     quotes.push({ start, stop, outputTokens });
-    if (quotes.length > 1) return final('Working notes.');
+    if (quotes.length > 2) return final('Working notes.');
     return { ...final(''), kind: 'output_limit', outputBoundary: 'no-visible-output/v1',
       textCommitVersion: 'provider-finished-text/v1', usageReported: true,
       usage: { ...emptyUsage(), inputTokens: 1000, outputTokens, reasoningTokens: outputTokens } };
@@ -683,5 +683,8 @@ test('a summary filled by reasoning narrows the next source quote before increas
   assert.equal(quotes[1].start, quotes[0].start);
   assert.ok(quotes[1].stop < quotes[0].stop);
   assert.equal(quotes[1].outputTokens, quotes[0].outputTokens);
+  assert.equal(quotes[2].start, quotes[1].start);
+  assert.equal(quotes[2].stop, quotes[1].stop);
+  assert.equal(quotes[2].outputTokens, quotes[1].outputTokens * 2);
   assert.equal(reads, 1);
 });

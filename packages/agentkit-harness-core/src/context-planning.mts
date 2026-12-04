@@ -773,8 +773,13 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
     const profile = contextSummaryProfile(config);
     const ceiling = Math.min(config.contextPolicy!.summaryOutputCeiling ?? profile.maxOutputTokens,
       profile.maxOutputTokens, Math.floor(profile.contextWindow / 2));
-    const thinkingOnly = result.failureDiagnostic?.code === 'reasoning_repetition' || reasoningOnlyCutoff(result, true);
-    if (previous < ceiling && !thinkingOnly) compaction.summaryOutputTokens = Math.min(ceiling, previous * 2);
+    const repeated = result.failureDiagnostic?.code === 'reasoning_repetition';
+    const thinkingOnly = reasoningOnlyCutoff(result, true);
+    // First reduce the work. If a smaller quote still reports real reasoning
+    // usage, it may need more room to finish. An exact cycle gains no budget.
+    const alreadyReduced = compaction.quoteLimit !== null;
+    if (previous < ceiling && !repeated && (!thinkingOnly || alreadyReduced))
+      compaction.summaryOutputTokens = Math.min(ceiling, previous * 2);
     else {
       compaction.summaryOutputTokens = previous;
       compaction.quoteLimit = Math.max(1, Math.floor((compaction.chunk.stop - compaction.chunk.start) / 2));

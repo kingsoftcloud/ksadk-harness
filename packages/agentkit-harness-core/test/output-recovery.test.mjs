@@ -718,8 +718,8 @@ test('Responses reasoning truncation keeps the full budget and can recover on th
     .includes(message.kind)).length, 1);
 });
 
-for (const [attemptMs, pause] of [[167_000, true], [45_000, false]]) {
-  test(`bounded reasoning cutoff (${attemptMs}ms) defers only when the next attempt cannot fit; reopening retains receipts`, async t => {
+for (const [attemptMs, pause, usageReported] of [[167_000, true, true], [167_000, true, false], [45_000, false, true]]) {
+  test(`bounded reasoning cutoff (${attemptMs}ms, usage=${usageReported}) defers only when the next attempt cannot fit; reopening retains receipts`, async t => {
     let active = 0, calls = 0, writes = 0;
     const run = setup(t, { sqlite: true, options: {
       outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
@@ -732,7 +732,7 @@ for (const [attemptMs, pause] of [[167_000, true], [45_000, false]]) {
       if (calls === 2) {
         active += attemptMs;
         return response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
-          usageReported: true, usage: { ...emptyUsage(), outputTokens: 16_384, reasoningTokens: 16_384 } });
+          usageReported, usage: usageReported ? { ...emptyUsage(), outputTokens: 16_384, reasoningTokens: 16_384 } : emptyUsage() });
       }
       return response('Written and ready for verification.');
     }, tools: async () => { writes++; return { status: 'ok', content: 'Saved' }; }, verification: async request => verificationReport(request) });

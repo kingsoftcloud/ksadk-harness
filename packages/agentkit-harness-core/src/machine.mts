@@ -533,6 +533,13 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         ? { phase: 'paused', resumePhase: 'preparing_context', outcome: null, reason: 'output_budget_exhausted',
           messages: result.text ? continuation().messages : snapshot.messages }
         : { phase: 'finalizing', outcome: 'unverified', reason: 'continuation_budget_exhausted' };
+      // Use a sealed empty stop even when the provider omitted reasoning
+      // usage. The previous attempt estimates another full-budget request.
+      if (fullBudgetRecovery && resumable && emptyCutoff && result.textCommitVersion === 'provider-finished-text/v1'
+        && snapshot.continuations < continuationLimit && !responseContinuationPending(snapshot, config)
+        && timing && config.limits.maxWallMs !== null
+        && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
+        return { ...base, ...exhausted(), reason: 'output_recovery_deadline', messages: continuation().messages };
       if (stalled) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
@@ -548,11 +555,6 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
-        // A full-budget retry can repeat the same slow, workless generation.
-        // Reserve time for execution and verification on explicitly bounded Runs.
-        if (fullBudgetRecovery && resumable && !suffix && timing && config.limits.maxWallMs !== null
-          && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
-          return { ...base, ...exhausted(), reason: 'output_recovery_deadline', messages };
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages };
       }
       if (snapshot.continuations >= continuationLimit) {

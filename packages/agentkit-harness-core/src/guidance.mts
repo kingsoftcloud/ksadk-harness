@@ -6,6 +6,12 @@ export function guidanceCanReplaceModel(snapshot: RunSnapshot, pending: EffectIn
     && pending.operationKey === snapshot.pendingIntent && pending.payload.purpose === undefined;
 }
 
+export function guidanceCanInterruptModel(snapshot: RunSnapshot, config: RunConfiguration, pending: EffectIntent): boolean {
+  return config.guidancePolicy === 'boundary-guide/v1' && config.modelRecoveryPolicy === 'pure-inference/v1'
+    && pending.status === 'running' && !pending.payload.finalizationOnly
+    && guidanceCanReplaceModel(snapshot, { ...pending, status: 'prepared' });
+}
+
 const MAX_GUIDANCE_BATCH = 8;
 const MAX_GUIDANCE_CHARS = 32768;
 

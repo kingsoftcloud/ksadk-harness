@@ -44,7 +44,7 @@ import { browserRecoveryTransition } from './browser-runtime.mjs';
 import { validateBrowserSessionRef } from './browser-contract.mjs';
 import type { BrowserRecovery } from './browser-contract.mjs';
 import { commandObservations, commandProbe, stageCommandObservations, unavailableCommands } from './background-runtime.mjs';
-import { assertGuidanceRetained } from './guidance.mjs';
+import { assertGuidanceRetained, guidanceCanInterruptModel, guidanceReason } from './guidance.mjs';
 import { BACKGROUND_COMMAND_CONTRACT } from './background-contract.mjs';
 import { admittedToolBudget } from './child-budget.mjs';
 import { admitChildPromotion, childLifecycleRequest, childReadyProbe, childUsageFacts, reduceChildLifecycle, stageChildReady, stageUnavailableChildReadiness, unsettledChildren } from './child-runtime.mjs';
@@ -87,6 +87,7 @@ export class NativeKernel {
   private readonly onTiming: KernelOptions['onTiming'];
   private readonly yieldToHost: NonNullable<KernelOptions['yieldToHost']>;
   private readonly active = new Map<string, AbortController>();
+  private readonly modelGuidanceInterrupts = new Map<string, (commands: RunCommand[]) => void>();
   private readonly retryWaiters = new Map<string, () => void>();
   private readonly clockAnchors = new Map<string, number>();
   private readonly childObservers = new Map<string, { controller: AbortController; canPause: boolean }>();
@@ -192,7 +193,12 @@ export class NativeKernel {
   submitGuidanceBatch(scope: RunScope, runId: string, commands: RunCommand[]) {
     invariant(this.store.enqueueBatch && commands.every(command => command.kind === 'guide'), 'invalid_guidance_batch');
     const receipts = this.store.enqueueBatch(scope, runId, commands);
-    if (receipts.some(receipt => receipt.status === 'accepted')) this.retryWaiters.get(runKey(scope, runId))?.();
+    const accepted = commands.filter((_, index) => receipts[index]?.status === 'accepted');
+    if (accepted.length) {
+      const key = runKey(scope, runId);
+      this.retryWaiters.get(key)?.();
+      this.modelGuidanceInterrupts.get(key)?.(accepted);
+    }
     return receipts;
   }
   reconcileTool(scope: RunScope, runId: string, originalOperationKey: string, commandId: string) {
@@ -813,6 +819,18 @@ export class NativeKernel {
       ? modelStreamCapture(configuration.limits.maxModelStreamBytes ?? 1024 * 1024, this.now,
         (event, record) => this.onStream({ ...context, scope: copy(context.scope) }, event, record)) : null;
     let receiving = true;
+    const key = runKey(snapshot.scope, snapshot.runId);
+    const interruptibleModel = guidanceCanInterruptModel(snapshot, configuration, intent);
+    let modelStreaming = false, immediateGuidanceAccepted = false;
+    const interruptForGuidance = () => {
+      if (modelStreaming && immediateGuidanceAccepted && !effectSignal.aborted)
+        abort.abort(new NativeError('model_interrupted_for_guidance'));
+    };
+    if (interruptibleModel) this.modelGuidanceInterrupts.set(key, commands => {
+      immediateGuidanceAccepted ||= commands.some(command => command.payload.interruptModel === true
+        && guidanceReason(snapshot, command, configuration, { ...intent, status: 'prepared' }) === 'applied');
+      interruptForGuidance();
+    });
     try {
       if (timeoutMs <= 0) abort.abort(new NativeError(timeoutCode));
       effectSignal.throwIfAborted();
@@ -820,7 +838,16 @@ export class NativeKernel {
         if (!receiving || effectSignal.aborted) return;
         renewActivity(event);
         // Liveness has no transcript, display, or execution authority.
-        if (!effectSignal.aborted && event.kind !== 'activity') capture?.emit(event);
+        if (!effectSignal.aborted && event.kind !== 'activity') {
+          capture?.emit(event);
+          // Only interrupt after a successful streaming response produces output.
+          // Before that, the adapter may be reading an HTTP 429 and Retry-After.
+          if (interruptibleModel && !modelStreaming && typeof event.text === 'string'
+            && ['text', 'thinking', 'tool_delta'].includes(event.kind)) {
+            modelStreaming = true;
+            interruptForGuidance();
+          }
+        }
       }, dispatchProofs, (call, observation) => {
         if (receiving) facts.push({ kind: 'tool.failure_observed', payload: { contract: 'agentkit.tool-failure/v1',
           operationKey: intent.operationKey, callId: call.callId, name: call.name,
@@ -1120,7 +1147,8 @@ export class NativeKernel {
       detachSignal?.throwIfAborted();
       const code = isNativeError(error) ? error.code : 'effect_port_error';
       const unavailableSource = contextSourceUnavailable(error, configuration);
-      facts.push(observedEffectFailure({ operationKey: intent.operationKey, kind: intent.kind, code,
+      const interruptedForGuidance = interruptibleModel && abort.signal.reason === error && code === 'model_interrupted_for_guidance';
+      if (!interruptedForGuidance) facts.push(observedEffectFailure({ operationKey: intent.operationKey, kind: intent.kind, code,
         nativeError: isNativeError(error), signalAborted: effectSignal.aborted,
         elapsedMs: this.monotonicNow() - started, initialTimeoutMs: timeoutMs, observedAtMs: this.now(),
         proofs: [...dispatchProofs.values()] }));
@@ -1166,6 +1194,12 @@ export class NativeKernel {
           changes = { pendingIntent: null, phase: 'finalizing', candidate: null, verification: null, finalText: '',
             childLifecycleFailure: intent.payload.action as 'poll' | 'wait' | 'cancel', outcome: 'unverified', reason: 'child_owner_unavailable' };
         }
+      } else if (interruptedForGuidance) {
+        // The inference was dispatched and may be billed. Its output has no
+        // authority to schedule tools, and the accepted input stays in the inbox.
+        raw = { code }; status = 'failed';
+        changes = { pendingIntent: null, phase: 'preparing_context', preparedContext: null,
+          diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
       } else if (intent.kind === 'model' && error instanceof RequiredContextExpired && !effectSignal.aborted) {
         const retry = snapshot.recoveryRetriesUsed < configuration.limits.maxRecoveryRetries;
         raw = { code, executed: false, sourceId: error.sourceId }; status = 'failed';
@@ -1221,6 +1255,7 @@ export class NativeKernel {
       }
     } finally {
       receiving = false;
+      if (interruptibleModel) this.modelGuidanceInterrupts.delete(key);
       clearTimeout(timer); effectSignal.removeEventListener('abort', abortListener);
     }
     if (intent.kind === 'model') {

@@ -60,6 +60,46 @@ export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfigura
     ? `验收命令 \`${command}\` 已通过。` : `The required command \`${command}\` passed.`;
 }
 
+/** A passing checkpoint may close a workspace delivery when we already know
+ * which result to deliver. A test receipt alone does not establish a required
+ * model answer, undeclared artifacts, or external work. */
+export function verifiedWorkspaceFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  const command = workspaceAcceptanceCommand(snapshot, config), candidate = snapshot.candidate, report = snapshot.verification;
+  const [required] = config.contract.acceptance.filter(check => check.required);
+  if (!command || candidate?.purpose !== 'checkpoint' || !candidate.binding
+    || !snapshot.workspaceRevision || snapshot.workspaceObservationStatus !== 'captured'
+    || candidate.goalRevision !== snapshot.goalRevision || candidate.workspaceRevision !== snapshot.workspaceRevision
+    || !report || report.candidateId !== candidate.candidateId || report.status !== 'passed'
+    || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
+    || report.workspaceRevision !== snapshot.workspaceRevision || canonical(report.binding ?? null) !== canonical(candidate.binding)
+    || !report.checks.some(check => check.id === required?.id && check.status === 'passed'
+      && check.verifierId === required.verifierRef && check.verifierVersion === required.verifierVersion
+      && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length)
+    || config.contract.constraints.length || config.contract.finalSubmissionSchema !== null
+    || config.contract.finalOutputFormat !== 'text' || snapshot.planMode
+    || snapshot.verificationToolCalls !== snapshot.usage.toolCalls || snapshot.pendingTools.length
+    || snapshot.pendingInteraction || snapshot.toolReconciliation || snapshot.backgroundCommands.some(command => !command.notified)
+    || snapshot.todos?.items.some(item => item.status !== 'completed') || snapshot.deliveryReview
+    || snapshot.browserSessionRefs?.length || snapshot.browserReobservationRefs?.length
+    || snapshot.pendingGuidanceIds?.length || snapshot.queuedGuidance.length
+    || snapshot.messages.some(message => !message.history && message.kind === 'guidance')) return null;
+
+  const manifest = currentDeliveryManifest(snapshot);
+  const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
+  const workspaceRequested = /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
+  const artifacts = manifest?.artifacts ?? [];
+  if (!workspaceRequested || (manifest
+    ? !candidate.workspaceSubject || candidate.workspaceSubject !== snapshot.workspaceObservationSubject
+      || !artifacts.length || artifacts.some(artifact => artifact.kind !== 'file')
+    : !snapshot.workspaceModifiedPaths.length)) return null;
+
+  const quote = (value: string) => JSON.stringify(value);
+  const result = /[\u3400-\u9fff]/.test(snapshot.goal)
+    ? '当前工作区的验收命令 ' + quote(command) + ' 已通过。'
+    : 'The acceptance command ' + quote(command) + ' passed on the current workspace.';
+  return artifacts.length ? result + '\n\n' + artifacts.map(artifact => '- ' + quote(artifact.path)).join('\n') : result;
+}
+
 function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   // The bound command verifier owns the exact command and checks
   // receipts against the actual workspace. This only picks a time to ask it.

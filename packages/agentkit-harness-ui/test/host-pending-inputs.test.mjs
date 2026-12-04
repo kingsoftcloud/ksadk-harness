@@ -25,3 +25,13 @@ test('pending echoes are deduplicated by exact request receipt rather than conte
   assert.deepEqual(pendingInputStates([input, { ...input, requestId: 'another' }], win([event])).map(item => item.requestId), ['another']);
   assert.equal(pendingInputStates([{ ...input, placement: 'queued' }], win([])).length, 0);
 });
+
+test('a steering bubble stays in the transcript through local echo, Inbox and committed receipt', () => {
+  const steering = { ...input, placement: 'steering' };
+  const inbox = { ...event.event.data, id: 'host-inbox-message' };
+  const [localEcho] = pendingInputStates([steering], win([]));
+  const [hostEcho] = pendingInputStates([inbox], win([]));
+  assert.deepEqual(hostEcho, localEcho);
+  assert.deepEqual(pendingInputStates([steering, inbox], win([])), [localEcho]);
+  assert.deepEqual(pendingInputStates([steering, inbox], win([event])), []);
+});

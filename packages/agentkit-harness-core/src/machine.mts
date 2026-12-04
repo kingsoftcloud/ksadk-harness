@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -123,12 +123,15 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       return prepareEffect(snapshot, 'workspace', 'finalizing', { cursor: snapshot.candidate.candidateId, purpose: 'terminal' });
     }
     if (snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification && snapshot.outcome === null && snapshot.reason === null) {
-      const text = !config.hooks.some(hook => hook.events.includes('Stop')) && !unsettledChildren(snapshot).length
-        ? commandOnlyFinalText(snapshot, config) : null;
+      const canDeliver = capabilities.workspace && !config.hooks.some(hook => hook.events.includes('Stop'))
+        && !unsettledChildren(snapshot).length;
+      const commandText = canDeliver ? commandOnlyFinalText(snapshot, config) : null;
+      const text = commandText ?? (canDeliver ? verifiedWorkspaceFinalText(snapshot, config) : null);
       if (text) return transition(snapshot, {
         candidate: { ...snapshot.candidate, text }, outcome: 'verified', reason: 'required_acceptance_verified',
         messages: [...snapshot.messages, { role: 'assistant', content: text, kind: 'final_candidate' }],
-      }, [{ kind: 'verification.command_only_delivery', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
+      }, [{ kind: commandText ? 'verification.command_only_delivery' : 'verification.workspace_delivery',
+        payload: { workspaceRevision: snapshot.workspaceRevision } }]);
       return transition(snapshot, finishCheckpoint(snapshot, config), [{ kind: 'verification.checkpoint_observed',
         payload: { candidateId: snapshot.candidate.candidateId, toolCalls: snapshot.verificationToolCalls } }]);
     }

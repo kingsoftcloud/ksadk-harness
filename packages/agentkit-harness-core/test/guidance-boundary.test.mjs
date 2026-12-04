@@ -115,6 +115,50 @@ for (const sqlite of [false, true]) {
     assert.ok(!record.events.some(event => event.kind === 'effect.not_dispatched'));
   });
 
+  test(`${backend}: immediate guidance preserves the running tool and interrupts only pure inference`, async t => {
+    const run = setup(t, sqlite, { modelRecoveryPolicy: 'pure-inference/v1' });
+    const guideNow = id => {
+      const command = guide(id);
+      return { ...command, payload: { ...command.payload, coalesce: true, interruptModel: true } };
+    };
+    const modelKeys = [];
+    let tools = 0;
+    const kernel = run.kernel({
+      model: { generate: async (request, emit) => {
+        modelKeys.push(request.operationKey);
+        if (modelKeys.length === 1) return { ...final(''), kind: 'tool_calls', toolCalls: [{ callId: 'done', name: 'read', arguments: {} }] };
+        if (modelKeys.length === 2) {
+          assert.ok(request.messages.some(message => message.inputId === 'during-tool'));
+          assert.ok(request.messages.some(message => message.role === 'tool' && message.content.includes('original receipt')));
+          assert.equal(kernel.submitGuidanceBatch(scope, 'run', [guideNow('during-model')])[0].status, 'accepted');
+          assert.equal(request.signal.aborted, false);
+          emit({ kind: 'thinking', text: 'Outdated draft' });
+          assert.ok(request.signal.aborted);
+          return { ...final(''), kind: 'tool_calls', toolCalls: [{ callId: 'obsolete', name: 'read', arguments: {} }] };
+        }
+        assert.deepEqual(request.messages.filter(message => message.kind === 'guidance').map(message => message.inputId),
+          ['during-tool', 'during-model']);
+        return final('Used both corrections');
+      } },
+      tools: { execute: async request => {
+        tools++;
+        assert.equal(kernel.submitGuidanceBatch(scope, 'run', [guideNow('during-tool')])[0].status, 'accepted');
+        assert.equal(request.signal.aborted, false);
+        return { status: 'ok', content: 'original receipt' };
+      } },
+    });
+    const result = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(result.finalText, 'Used both corrections');
+    assert.equal(tools, 1);
+    assert.equal(modelKeys.length, 3);
+    assert.equal(result.usage.modelCalls, 3);
+    assert.equal(result.diagnostics.providerUsageIncomplete, true);
+    const record = run.store.load(scope, 'run');
+    assert.equal(record.receipts.find(receipt => receipt.operationKey === modelKeys[1]).status, 'failed');
+    assert.deepEqual(record.events.filter(event => event.kind === 'input.guidance_consumed')
+      .map(event => event.payload.inputId), ['during-tool', 'during-model']);
+  });
+
   test(`${backend}: retries and context overflow retain the first guidance until a meaningful response`, async t => {
     const run = setup(t, sqlite, { profile: { profileId: 'retry', profileVersion: '1', providerFamily: 'fixture',
       compatibilityDigest: 'retry/v1', retryInitialDelayMs: 0, rateLimitCooldownMs: 0 } });

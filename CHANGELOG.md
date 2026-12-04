@@ -18,6 +18,12 @@
   sent to the model. Preserve paging handles after completion, including the task ID and
   output cursors. Workspace results, external tool payloads, and stored receipts are preserved.
 
+## 0.0.47 - 2026-12-04
+
+- Show thinking with a monochrome Kingsoft Cloud mark and show verification status for runs with required checks.
+- Resume output-truncated work within the remaining task deadline.
+- Give new runs a 20,000-token recent-history budget and count image tokens separately from upload bytes.
+
 ## 0.0.46
 
 - Reconcile repeated Responses argument prefixes against the sealed tool call.

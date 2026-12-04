@@ -343,7 +343,8 @@ export class TransactionalRunStore implements RunStore {
           && receipt.result.executed === false && isBrowserReobservationBatch(previous, intent, batch);
         const backgroundRetired = intent?.kind === 'model' && receipt.result.code === 'superseded_by_background_observation'
           && receipt.result.executed === false && isCommandObservationBatch(previous, record.configuration, batch, intent);
-        const childRetired = intent?.kind === 'model' && receipt.result.code === 'superseded_by_child_observation'
+        const childRetired = intent?.kind === 'model'
+          && ['superseded_by_child_observation', 'child_readiness_unavailable'].includes(String(receipt.result.code))
           && receipt.result.executed === false && isChildReadyBatch(previous, record.configuration, batch, intent);
         const childCancelRetired = command && ['cancel', 'policy_revoked'].includes(command.kind)
           && record.configuration.childLifecyclePolicy === 'owned-background/v2'

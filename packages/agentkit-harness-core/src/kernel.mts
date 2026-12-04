@@ -26,7 +26,7 @@ import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
 import { prepareToolReceipt, reduceToolReceipt, toolReceiptRequest, waitingToolReceipt } from './tool-receipt.mjs';
 import { prepareWorkspaceRepair, reduceWorkspaceRepair, workspaceRepairRequest } from './workspace-repair.mjs';
-import { recoverClaimed } from './recovery.mjs';
+import { recoverClaimed, safeReadRecoveryCalls } from './recovery.mjs';
 import { observedEffectFailure } from './effect-diagnostics.mjs';
 import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
@@ -47,7 +47,7 @@ import { commandObservations, commandProbe, stageCommandObservations, unavailabl
 import { assertGuidanceRetained } from './guidance.mjs';
 import { BACKGROUND_COMMAND_CONTRACT } from './background-contract.mjs';
 import { admittedToolBudget } from './child-budget.mjs';
-import { admitChildPromotion, childLifecycleRequest, childReadyProbe, childUsageFacts, reduceChildLifecycle, stageChildReady, unsettledChildren } from './child-runtime.mjs';
+import { admitChildPromotion, childLifecycleRequest, childReadyProbe, childUsageFacts, reduceChildLifecycle, stageChildReady, stageUnavailableChildReadiness, unsettledChildren } from './child-runtime.mjs';
 import type { ChildLifecycleResult, ChildTaskControlState } from './child-contract.mjs';
 import { childControlDelivery } from './child-control.mjs';
 import type { BackgroundCommandObservation, BackgroundCommandRequest } from './background-contract.mjs';
@@ -468,16 +468,29 @@ export class NativeKernel {
         }
         const backgroundIntent = record.pendingIntent;
         const childProbe = childReadyProbe(snapshot, config, backgroundIntent);
-        if (childProbe && this.ports.children?.readyChildren) {
-          let ready: { childRunIds: string[] };
-          try { ready = await this.ports.children.readyChildren({ ...childProbe, signal: controller.signal }); }
-          catch (error) {
+        const remainingBeforeProbe = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
+        const readyChildren = this.ports.children?.readyChildren;
+        if (childProbe && readyChildren && remainingBeforeProbe > 0) {
+          let ready: { childRunIds: string[] } | null = null;
+          try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const timeout = AbortSignal.timeout(Math.min(1000, config.limits.effectTimeoutMs, Math.ceil(remainingBeforeProbe / 2)));
+                const signal = AbortSignal.any([controller.signal, timeout]);
+                ready = await probeChildReadiness(signal, () => readyChildren.call(this.ports.children, { ...childProbe, signal }));
+                break;
+              } catch (error) {
+                if (controller.signal.aborted || !transientChildReadinessError(error)) throw error;
+              }
+            }
+          } catch (error) {
             if (controller.signal.aborted || this.drivingCommands(this.drivingState(scope, runId)).length) continue;
             throw error;
           }
           if (leaseError) throw leaseError;
           if (controller.signal.aborted || this.drivingCommands(this.drivingState(scope, runId)).length) continue;
-          const batch = stageChildReady(snapshot, config, backgroundIntent!, childProbe, ready.childRunIds);
+          const batch = ready ? stageChildReady(snapshot, config, backgroundIntent!, childProbe, ready.childRunIds)
+            : stageUnavailableChildReadiness(snapshot, config, backgroundIntent!);
           if (batch) {
             try { this.commit(snapshot, lease, batch); }
             catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
@@ -759,10 +772,16 @@ export class NativeKernel {
       && modelProfile.streamTimeoutPolicy === 'idle/v1';
     const portTimeout = intent.kind === 'model' && !idleModel ? modelProfile.requestTimeoutMs : configuration.limits.effectTimeoutMs;
     const wallRemaining = configuration.limits.maxWallMs === null ? Infinity : Math.max(0, configuration.limits.maxWallMs - this.elapsed(snapshot));
-    const timeoutMs = Math.min(portTimeout, wallRemaining), wallDeadline = started + wallRemaining;
+    const reserve = configuration.limits.finalizationReserveWallMs;
+    const handoff = intent.kind === 'model' && configuration.modelRecoveryPolicy === 'pure-inference/v1'
+      && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
+      && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
+    const attemptWindow = handoff ? wallRemaining - reserve : wallRemaining;
+    const timeoutMs = Math.min(portTimeout, attemptWindow), attemptBoundary = started + attemptWindow;
+    const boundaryCode = handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
     let deadline = started + timeoutMs;
-    let timeoutCode = wallRemaining <= portTimeout ? 'wall_time_hard_limit' : 'effect_timeout';
-    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), timeoutMs);
+    let timeoutCode = attemptWindow <= portTimeout ? boundaryCode : 'effect_timeout';
+    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(timeoutMs));
     const renewActivity = (event: ModelStreamEvent) => {
       if (!idleModel) return;
       const valid = event && typeof event.text === 'string' && (event.kind === 'activity'
@@ -771,10 +790,10 @@ export class NativeKernel {
       const now = this.monotonicNow();
       // Late progress cannot revive the expired attempt or its wall allowance.
       if (now >= deadline) { abort.abort(new NativeError(timeoutCode)); return; }
-      deadline = Math.min(now + portTimeout, wallDeadline);
-      timeoutCode = wallDeadline <= now + portTimeout ? 'wall_time_hard_limit' : 'effect_timeout';
+      deadline = Math.min(now + portTimeout, attemptBoundary);
+      timeoutCode = attemptBoundary <= now + portTimeout ? boundaryCode : 'effect_timeout';
       clearTimeout(timer);
-      timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.max(0, deadline - now));
+      timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(Math.max(0, deadline - now)));
     };
     let abortListener: () => void = () => {};
     const aborted = new Promise<never>((_, reject) => {
@@ -809,7 +828,10 @@ export class NativeKernel {
       });
       raw = objectValue(await Promise.race([operation, aborted]));
       effectSignal.throwIfAborted();
-      invariant(this.monotonicNow() < deadline, timeoutCode);
+      if (this.monotonicNow() >= deadline) {
+        abort.abort(new NativeError(timeoutCode));
+        throw abort.signal.reason;
+      }
       switch (intent.kind) {
         case 'child': {
           const request = childLifecycleRequest(snapshot, intent, effectSignal);
@@ -1144,6 +1166,14 @@ export class NativeKernel {
           changes = { pendingIntent: null, phase: 'finalizing', candidate: null, verification: null, finalText: '',
             childLifecycleFailure: intent.payload.action as 'poll' | 'wait' | 'cancel', outcome: 'unverified', reason: 'child_owner_unavailable' };
         }
+      } else if (intent.kind === 'model' && error instanceof RequiredContextExpired && !effectSignal.aborted) {
+        const retry = snapshot.recoveryRetriesUsed < configuration.limits.maxRecoveryRetries;
+        raw = { code, executed: false, sourceId: error.sourceId }; status = 'failed';
+        changes = { pendingIntent: null, preparedContext: null, outcome: null,
+          phase: retry ? 'preparing_context' : 'paused', reason: retry ? null : 'context_source_unavailable',
+          ...(retry ? { recoveryRetriesUsed: snapshot.recoveryRetriesUsed + 1 } : { resumePhase: 'preparing_context' }),
+          context: { ...snapshot.context, preparedCursor: null } };
+        facts.push({ kind: 'context.sources_invalidated', payload: { reason: code, executionFence, sourceId: error.sourceId } });
       } else if (intent.kind === 'context' && !effectSignal.aborted && code === 'context_source_unavailable'
         && unavailableSource
         && ['preparing_context', 'compacting'].includes(snapshot.phase)) {
@@ -1155,6 +1185,13 @@ export class NativeKernel {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'finalizing', outcome: 'blocked', reason: code };
         if (this.policies.forRun(configuration).review.reviewPending(snapshot)) changes = this.policies.forRun(configuration).review.unavailableReview(snapshot, code);
+      } else if (handoff && abort.signal.aborted && error === abort.signal.reason && !signal.aborted
+        && code === 'wall_finalization_reserved') {
+        raw = { code }; status = 'failed';
+        changes = { pendingIntent: null, preparedContext: null,
+          phase: intent.payload.purpose === 'compaction' ? 'compacting' : 'preparing_context',
+          diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
+        facts.push({ kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey } });
       } else if (code === 'wall_time_hard_limit' && intent.kind !== 'tool') {
         raw = { code }; status = 'uncertain';
         changes = { pendingIntent: null, phase: 'finalizing', outcome: 'budget_exhausted', reason: code,
@@ -1282,7 +1319,7 @@ export class NativeKernel {
         const now = Date.now();
         request.messages = request.messages.filter(message => {
           const expired = expiredHostContribution(message, configuration, now);
-          invariant(!expired?.required, 'context_source_expired');
+          if (expired?.required) throw new RequiredContextExpired(expired.sourceId);
           return !expired;
         });
         return this.ports.model.generate(request, emit);
@@ -1320,6 +1357,7 @@ export class NativeKernel {
           const result = await executeTimedTool({ signal: context.signal, timeoutMs: definition.timeoutMs,
             ...(this.onTiming ? { startTiming: stage => this.startTiming(snapshot.runId, stage, 'tool') } : {}),
             onFailure: observation => onToolFailure?.(call, observation),
+            safeRead: safeReadRecoveryCalls([call], configuration),
             dispatchTimed: definition.executionTimeoutPolicy === 'dispatch/v1' || definition.executionTimeoutPolicy === 'dispatch/v2',
             dispatchProof: dispatchProofs?.get(call.callId),
             lifecycleAvailable: this.ports.tools.executionLifecycle === 'dispatch/v1', now: this.monotonicNow,
@@ -1440,4 +1478,28 @@ export class NativeKernel {
       default: throw new NativeError('effect_port_not_implemented');
     }
   }
+}
+
+/** Raised only when the driver can prove it has not called the model port. */
+class RequiredContextExpired extends NativeError {
+  constructor(readonly sourceId: string) { super('context_source_expired'); }
+}
+
+function transientChildReadinessError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'TimeoutError') return true;
+  if (!error || typeof error !== 'object') return false;
+  const { code, errcode } = error as { code?: string; errcode?: number };
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED'
+    || code === 'ERR_SQLITE_ERROR' && typeof errcode === 'number' && [5, 6].includes(errcode & 255);
+}
+
+async function probeChildReadiness(signal: AbortSignal, probe: () => Promise<{ childRunIds: string[] }>) {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([Promise.resolve().then(probe), stopped]); }
+  finally { signal.removeEventListener('abort', abort); }
 }

@@ -199,11 +199,14 @@ async function streamResponse(response, request, binding, emit, internal, stream
   let frameIndex = -1;
   // Bound only a sustained, exact cycle before the response produces text or
   // tool arguments. Inspect a small suffix independent of SSE chunk boundaries.
-  let reasoning = request.purpose == null || request.purpose === 'task' ? '' : null;
+  let reasoning = request.purpose == null || request.purpose === 'task' || request.purpose === 'compaction' ? '' : null;
+  let visibleOutput = false;
   let sinceCheck = 0;
   let repetition = false;
   const observe = event => {
-    if ((event.kind === 'text' && event.text.trim()) || event.kind === 'tool_delta') reasoning = null;
+    if ((event.kind === 'text' && event.text.trim()) || event.kind === 'tool_delta') {
+      visibleOutput = true; reasoning = null;
+    }
     if (reasoning !== null && event.kind === 'thinking' && event.text) {
       reasoning = (reasoning + event.text).slice(-1024);
       sinceCheck += event.text.length;
@@ -251,7 +254,10 @@ async function streamResponse(response, request, binding, emit, internal, stream
         outputBoundary: partial.text.trim() ? 'assistant-text/v1' : 'no-visible-output/v1' }, error.code);
     }
     if (error instanceof SseFramingError) {
-      return failed(state.finalize({ errorKind: 'provider_terminal_error', failureKind: 'invalid_response' }), protocolCode(error));
+      const earlyDisconnect = error.code === 'stream_incomplete' && !visibleOutput && !state.refused && !state.done
+        && nativeModelRecoveryPolicy(binding) === 'pure-inference/v1';
+      return failed(state.finalize({ errorKind: earlyDisconnect ? 'provider_retryable_error' : 'provider_terminal_error',
+        failureKind: earlyDisconnect ? 'incomplete_response' : 'invalid_response' }), protocolCode(error));
     }
     if (error instanceof ModelStreamLimitError) {
       // The adapter has not committed or dispatched any tool in this batch.

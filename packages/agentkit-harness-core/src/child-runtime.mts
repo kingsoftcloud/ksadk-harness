@@ -191,13 +191,25 @@ export function stageChildReady(snapshot: RunSnapshot, config: RunConfiguration,
     { receipts: [{ operationKey: intent.operationKey, status: 'not_dispatched', result: {
       code: 'superseded_by_child_observation', executed: false, childRunIds: ids } }], requireNoPendingCommands: true });
 }
+export function stageUnavailableChildReadiness(snapshot: RunSnapshot, config: RunConfiguration, intent: EffectIntent): CommitBatch {
+  invariant(childReadyProbe(snapshot, config, intent), 'child_readiness_identity_conflict');
+  const reason = 'child_readiness_unavailable';
+  return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context', pendingIntent: null,
+    preparedContext: null, childLifecycleCursor: null, outcome: null, reason },
+  [{ kind: 'child.readiness_unavailable', payload: { operationKey: intent.operationKey } }],
+  { receipts: [{ operationKey: intent.operationKey, status: 'not_dispatched', result: { code: reason, executed: false } }],
+    requireNoPendingCommands: true });
+}
 export function isChildReadyBatch(snapshot: RunSnapshot, config: RunConfiguration, batch: CommitBatch, intent: EffectIntent): boolean {
   try {
     const effective = snapshot.taskContract ? { ...config, contract: snapshot.taskContract } : config;
     const request = childReadyProbe(snapshot, effective, intent);
-    const ids = batch.receipts[0]?.result.childRunIds;
-    if (!request || !Array.isArray(ids) || !ids.length) return false;
-    const expected = stageChildReady(snapshot, effective, intent, request, ids as string[]);
+    if (!request) return false;
+    const receipt = batch.receipts[0]?.result;
+    const ids = receipt?.childRunIds;
+    const expected = receipt?.code === 'child_readiness_unavailable'
+      ? stageUnavailableChildReadiness(snapshot, effective, intent)
+      : Array.isArray(ids) && ids.length ? stageChildReady(snapshot, effective, intent, request, ids as string[]) : null;
     // Driver activity may advance time before commit; Store checks its monotonicity.
     return expected !== null && canonical({ ...expected, snapshot: { ...expected.snapshot,
       activeElapsedMs: batch.snapshot.activeElapsedMs } }) === canonical(batch);

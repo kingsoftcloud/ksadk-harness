@@ -212,3 +212,24 @@ test('delivery-window v2 repairs context before any write, charges the summary a
   assert.equal(summaries, 1); assert.equal(writes, 1); assert.equal(tasks, 5); assert.equal(result.usage.modelCalls, 6);
   assert.equal(result.contextState.compactions, 1); assert.equal(result.activeElapsedMs, 541000);
 });
+
+test('a pure model stream hands off to finalization at the reserve boundary', async () => {
+  const profile = fixture().config.profile;
+  const { config, snapshot } = fixture({ limits: { maxWallMs: 450, finalizationReserveWallMs: 250 },
+    modelRecoveryPolicy: 'pure-inference/v1', profile: { ...profile, streaming: true, streamTimeoutPolicy: 'idle/v1' } });
+  const store = new MemoryRunStore();
+  let elapsed = 0, models = 0;
+  const kernel = new NativeKernel({ store, owner: 'reserve', digest, monotonicNow: () => elapsed, ports: { model: { async generate(_request, emit) {
+    models++;
+    if (models > 1) return final('Finished inside the reserved window.');
+    elapsed = 210;
+    emit({ kind: 'thinking', text: 'Still planning.' });
+    return final('This result arrived after the handoff boundary.');
+  } } } });
+  kernel.start(snapshot, config);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(models, 2);
+  assert.equal(result.finalText, 'Finished inside the reserved window.');
+  assert.ok(store.events(scope, 'run').some(event => event.kind === 'model.yielded_for_finalization'));
+  assert.ok(!result.messages.some(message => message.content.includes('This result arrived')));
+});

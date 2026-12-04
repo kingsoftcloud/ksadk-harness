@@ -1,4 +1,4 @@
-import type { CompletionCandidate, RunConfiguration, RunSnapshot, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, VerificationReport, WorkspaceObservation } from './contracts.mjs';
 import { canonical, invariant } from './values.mjs';
 import { outstandingChildCalls } from './child-budget.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -18,11 +18,54 @@ export function candidateWorkspaceContinuity(candidate: CompletionCandidate, obs
   return candidate.workspaceRevision === observation.revision ? 'same' : 'changed';
 }
 
+const workspaceCommandVerifier = 'engine.workspace-command-receipt';
+const declaredCommand = /^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`\r\n]{1,1024})`[。.]?$/i;
+const standaloneCommand = /^(?:Run[ \t]+|运行[ \t]*)`((?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)`[。.]?$/i;
+
+function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
+  if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null
+    || required.length !== 1 || required[0]!.verifierRef !== binding.verifierRef
+    || required[0]!.verifierVersion !== binding.verifierVersion || required[0]!.verificationMethod !== 'deterministic') return null;
+  const lines = snapshot.goal.trim().split(/\r?\n/);
+  const command = binding.verifierVersion === '2' && lines.length === 1 ? standaloneCommand.exec(lines[0]!)
+    : binding.verifierVersion === '1' && !declaredCommand.test(lines.at(-2)?.trim() ?? '') ? declaredCommand.exec(lines.at(-1)!.trim()) : null;
+  return command?.[1]?.trim() || null;
+}
+
+export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string): ToolCall | null {
+  const command = workspaceAcceptanceCommand(snapshot, config), report = snapshot.verification;
+  if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
+    || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
+    || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
+      && check.evidenceRefs?.length)
+    || !config.tools.some(tool => tool.name === 'run_command')
+    || config.contract.allowedToolNames !== null && !config.contract.allowedToolNames.includes('run_command')) return null;
+  const callId = 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
+  if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
+  return { callId, name: 'run_command', arguments: { command } };
+}
+
+export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || !snapshot.goal.trim() || /[\r\n]/.test(snapshot.goal.trim()) || config.contract.constraints.length
+    || config.contract.finalSubmissionSchema !== null || config.contract.finalOutputFormat !== 'text'
+    || snapshot.todos?.items.some(item => item.status !== 'completed')
+    || snapshot.browserReobservationRefs?.length || snapshot.pendingGuidanceIds?.length || snapshot.queuedGuidance.length
+    || snapshot.verification?.status !== 'passed' || snapshot.verification.workspaceDependency !== 'required'
+    || snapshot.verification.workspaceRevision !== snapshot.workspaceRevision
+    || !snapshot.verification.checks.some(check => check.status === 'passed' && check.evidenceRefs?.length
+      && check.verifierId === workspaceCommandVerifier)) return null;
+  return /^(?:验收命令|运行)/.test(snapshot.goal.trim())
+    ? `验收命令 \`${command}\` 已通过。` : `The required command \`${command}\` passed.`;
+}
+
 function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfiguration): boolean {
-  // Studio's v2 command verifier owns the exact declared command and checks
+  // The bound command verifier owns the exact command and checks
   // receipts against the actual workspace. This only picks a time to ask it.
-  if (config.hostVerification?.verifierRef !== 'engine.workspace-command-receipt'
-    || config.hostVerification.verifierVersion !== '2' || snapshot.verificationToolCalls === snapshot.usage.toolCalls) return false;
+  if (config.hostVerification?.verifierRef !== workspaceCommandVerifier
+    || snapshot.verificationToolCalls === snapshot.usage.toolCalls) return false;
+  const declared = workspaceAcceptanceCommand(snapshot, config);
   let index = snapshot.messages.length - 1;
   while (index >= 0 && (snapshot.messages[index]!.role !== 'assistant' || snapshot.messages[index]!.history)) index--;
   const calls = snapshot.messages[index]?.toolCalls;
@@ -33,7 +76,8 @@ function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfigura
     const args = calls.find(call => call.callId === result.callId && call.name === 'run_command')?.arguments;
     if (typeof args?.command !== 'string' || args.background
       || args.env && Object.keys(args.env).length
-      || !/^(?:(?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)(?: 2>&1)?$/.test(args.command.trim())) continue;
+      || !(args.command.trim() === declared || config.hostVerification.verifierVersion === '2'
+        && /^(?:(?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)(?: 2>&1)?$/.test(args.command.trim()))) continue;
     try {
       const receipt = JSON.parse(result.content);
       if (receipt?.backend === 'sandbox/local_process' && receipt.evidence_incomplete === false
@@ -45,11 +89,13 @@ function hasNewRepositoryTestReceipt(snapshot: RunSnapshot, config: RunConfigura
 
 /** Verify changed work while there is still model room to consume the observation. */
 export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfiguration,
-  digest: (value: unknown) => string): CompletionCandidate | null {
+  digest: (value: unknown) => string, finalizationBoundary = false): CompletionCandidate | null {
   const receiptBoundary = hasNewRepositoryTestReceipt(snapshot, config);
+  const mustCheckBeforeFinalization = finalizationBoundary && !!workspaceAcceptanceCommand(snapshot, config)
+    && snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision;
   // A declared command verifies the workspace, even when the final delivery
   // artifacts have not been selected. Other checkpoints need their subjects.
-  if (!receiptBoundary && deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
+  if (!receiptBoundary && !mustCheckBeforeFinalization && deliveryScopeEnabled(config) && !currentDeliveryManifest(snapshot)) return null;
   const remaining = config.limits.maxModelCalls === null ? Infinity
     : config.limits.maxModelCalls - snapshot.usage.modelCalls - snapshot.descendantUsage.modelCalls - outstandingChildCalls(snapshot, 'model');
   const reserve = config.limits.verificationReserveModelCalls, idle = config.limits.verificationIdleToolCalls ?? 0;
@@ -62,8 +108,8 @@ export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfigurat
     && snapshot.usage.toolCalls >= snapshot.lastWebMutationToolCall;
   const workspaceBoundary = snapshot.workspaceDirtySinceCheckpoint && snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision
     && (budgetBoundary || idleBoundary || browserBoundary);
-  if (remaining <= 0 || snapshot.browserReobservationRefs?.length || !snapshot.usage.toolCalls
-    || snapshot.workspaceRevision === null || !(receiptBoundary || workspaceBoundary)) return null;
+  if (snapshot.browserReobservationRefs?.length || snapshot.workspaceRevision === null
+    || !(receiptBoundary || mustCheckBeforeFinalization || remaining > 0 && snapshot.usage.toolCalls && workspaceBoundary)) return null;
   return sealCandidate({ candidateId: `${snapshot.runId}:checkpoint:${snapshot.goalRevision}:${snapshot.usage.modelCalls}:${snapshot.usage.toolCalls}`,
     text: '', purpose: 'checkpoint', goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision }, snapshot, config, digest);
 }
@@ -176,7 +222,13 @@ export function reduceVerification(snapshot: RunSnapshot, report: VerificationRe
   if (snapshot.repairs >= config.limits.maxRepairs) return finish(outcome, 'repair_budget_exhausted');
   if (!report.failureFingerprint?.trim()) return finish(outcome, 'failure_fingerprint_missing');
   // Changing an artifact locator is not progress on the verified subject.
-  const evidenceDigest = digest({ subject: report.binding.subjectDigest, environment: report.binding.environmentDigest,
+  const workspaceCommandOnly = config.hostVerification?.verifierRef === 'engine.workspace-command-receipt'
+    && report.workspaceDependency === 'required' && report.workspaceRevision !== null
+    && report.checks.every(check => check.verificationMethod === 'deterministic'
+      && check.verifierId === config.hostVerification!.verifierRef);
+  const evidenceDigest = digest({ subject: workspaceCommandOnly ? {
+    workspaceRevision: report.workspaceRevision, goalRevision: snapshot.goalRevision, contractRevision: report.contractRevision,
+  } : report.binding.subjectDigest, environment: report.binding.environmentDigest,
     items: report.checks.map(check => ({ id: check.id, status: check.status, verifierId: check.verifierId ?? '',
       verifierVersion: check.verifierVersion ?? '', safeSummary: check.safeSummary ?? '' }))
       .sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0) });

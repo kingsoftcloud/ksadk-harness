@@ -1,3 +1,4 @@
+import type { ModelResult } from './contracts.mjs';
 import { invariant } from './values.mjs';
 
 /** Observational only: these facts never authorize retries or tool execution. */
@@ -131,4 +132,19 @@ export function validateModelFailure(value: ModelFailureDiagnostic | undefined):
             : value.code === 'http_server' ? value.httpStatus >= 500
               : value.httpStatus >= 300 && value.httpStatus < 500
                 && ![401, 403, 408, 429].includes(value.httpStatus)), 'invalid_model_failure_diagnostic');
+}
+
+/** A completed length boundary with no reusable work can spend nearly all
+ * tokens reasoning even when the provider bills a few framing tokens. */
+export function reasoningOnlyCutoff(result: ModelResult, allowObservedThinking: boolean): boolean {
+  if (result.kind !== 'output_limit' || result.outputBoundary !== 'no-visible-output/v1'
+    || result.text.trim() || result.toolCalls.length || result.textCommitVersion !== 'provider-finished-text/v1'
+    || result.failureDiagnostic || result.usageReported !== true) return false;
+  const { outputTokens, reasoningTokens } = result.usage;
+  if (outputTokens <= 0) return false;
+  // Some providers report only total output even when the sealed stream
+  // exclusively contained thinking. Keep that evidence separate from billing.
+  if (reasoningTokens === undefined) return allowObservedThinking && result.reasoningOutputObserved === 'provider-thinking/v1';
+  return reasoningTokens > 0 && reasoningTokens <= outputTokens
+    && outputTokens - reasoningTokens <= 16 && reasoningTokens >= outputTokens * .99;
 }

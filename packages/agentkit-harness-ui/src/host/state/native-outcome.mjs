@@ -5,6 +5,7 @@ const phases = { created: '已准备', preparing_context: '整理上下文', req
 // Stable ledger reasons, never raw provider/tool exception text. These are
 // explanations only; canResume still comes from the current Host authority.
 const pauseReasons = {
+  child_readiness_unavailable: ['子任务状态暂不可用，已暂停', '已保留原子任务及其结果。恢复时会重新查询原子任务。'],
   child_paused: ['子任务已暂停，等待处理', '原子任务及已提交结果已保留。请在“运行与子任务”中核对暂停原因，明确恢复或取消原子任务。'],
   approval_rejected: ['审批被拒绝，已暂停', '这次操作没有获得批准，尚未执行。已停止继续申请和生成，等待补充指导或明确恢复。'],
   approval_cancelled: ['审批已取消，已暂停', '这次审批被取消，操作尚未执行。原任务已保留，不会自动重新申请。'],

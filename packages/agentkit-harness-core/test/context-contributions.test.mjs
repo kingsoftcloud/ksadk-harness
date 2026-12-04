@@ -336,3 +336,30 @@ test('source deadline also bounds an unfinished tokenizer request', { timeout: 1
     { readSource: async () => ({ items: [{ content: 'fact' }] }) }, async () => new Promise(() => {}));
   assert.deepEqual(result.messages, []); assert.equal(result.diagnostics[0].status, 'skipped');
 });
+
+test('required context expiring before dispatch is refreshed and never sent', async t => {
+  const run = setup(t, true, { contextSources: [source({ required: true, hostProjection: 'instructions-and-data/v1' })] });
+  let reads = 0, expiresAt = 0, slept = false, requests = 0;
+  run.ports.context.readSource = async () => {
+    const generation = ++reads;
+    expiresAt = Date.now() + (generation === 1 ? 500 : 30000);
+    return { items: [{ projection: 'instructions', fragment: { generation }, expiresAt }] };
+  };
+  run.ports.model.generate = async request => {
+    requests++;
+    const contribution = request.messages.find(item => item.kind === 'context_contribution');
+    assert.equal(JSON.parse(contribution.content).item.generation, 2);
+    return final('Used refreshed context.');
+  };
+  const result = await run.worker({ onCheckpoint: async snapshot => {
+    if (!slept && snapshot.phase === 'requesting_model' && snapshot.pendingIntent) {
+      slept = true;
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now()) + 10));
+    }
+  } }).runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(requests, 1);
+  assert.equal(reads, 2);
+  assert.ok(run.store.load(scope, 'run').receipts.some(receipt =>
+    receipt.status === 'failed' && receipt.result.code === 'context_source_expired' && receipt.result.executed === false));
+});

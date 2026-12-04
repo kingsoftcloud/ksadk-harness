@@ -43,3 +43,31 @@ test('a current command checkpoint verifies the final draft without another host
   assert.equal(fullReads, 4);
   assert.equal(hostCalls, 4);
 });
+
+test('the declared check remains available after more than 64 unrelated command receipts', async () => {
+  const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
+  const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
+  const configuration = { hostVerification: definition, contextSources: [] };
+  const record = { configuration, events: [], intents: [], receipts: [] };
+  for (let index = 0; index < 70; index++) {
+    const operationKey = 'op-' + index;
+    record.intents.push({ operationKey, payload: { calls: [{ name: 'run_command', arguments: { command: index === 0 ? 'npm test' : 'ls ' + index } }] } });
+    record.events.push({ eventId: 'event-' + index, kind: 'effect.settled', payload: { status: 'committed', operationKey, kind: 'tool' } });
+    record.receipts.push({ operationKey, status: 'committed', result: { results: [{ status: 'ok',
+      content: { exit_code: 0, status: 'completed', evidence_incomplete: false },
+      workspaceChangeObservation: { status: 'captured', revision: 'same-workspace' } }] } });
+  }
+  const port = engineVerificationPort({ load: () => record }, async input => {
+    assert.equal(input.evidence.calls.length, 64);
+    const receipt = input.evidence.calls[0];
+    assert.equal(receipt.call.arguments.command, 'npm test');
+    assert.equal(receipt.workspaceChangeObservation.revision, input.workspaceRevision);
+    return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+      status: 'passed', reason: 'acceptance_command_passed', safeSummary: 'Passed', evidenceRefs: [receipt.eventId] };
+  }, JSON.stringify, () => 'same-workspace');
+  const report = await port.verify({ scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
+    snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
+    candidate: { candidateId: 'final', workspaceRevision: 'same-workspace', binding: { environmentDigest: 'environment' } } });
+  assert.equal(report.status, 'passed');
+  assert.deepEqual(report.checks[0].evidenceRefs, ['event-0']);
+});

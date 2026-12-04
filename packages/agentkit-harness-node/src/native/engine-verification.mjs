@@ -23,14 +23,17 @@ export function admitEngineVerification(input) {
   return binding;
 }
 
-function verificationEvidence(record, definition) {
+function verificationEvidence(record, definition, goal) {
   const { configuration, events, intents, receipts } = record;
   const commandVerifier = definition.verifierRef === ENGINE_COMMAND_VERIFIER;
   const tools = new Set(definition.evidenceTools);
   const source = configuration.contextSources.find(item => item.sourceId === definition.contextSourceId);
   const intentByKey = new Map(intents.map(intent => [intent.operationKey, intent]));
   const receiptByKey = new Map(receipts.map(receipt => [receipt.operationKey, receipt]));
-  const calls = [], context = [];
+  const calls = [], context = [], declaredCalls = new Map();
+  // Give the host evidence for commands named in the original task even
+  // after a long run. The host still owns command, cwd and revision matching.
+  const namedCommands = commandVerifier ? new Set(Array.from(goal.matchAll(/`([^`\r\n]{1,1024})`/g), match => match[1].trim())) : null;
   let available = EVIDENCE_BYTES, contextSeen = false;
   const append = (target, item) => {
     const size = Buffer.byteLength(canonical(item));
@@ -38,7 +41,7 @@ function verificationEvidence(record, definition) {
     available -= size;
     target.push(item);
   };
-  for (let index = events.length - 1; index >= 0 && available > 0; index--) {
+  for (let index = events.length - 1; index >= 0 && (available > 0 || namedCommands?.size); index--) {
     const event = events[index];
     if (event.kind !== 'effect.settled' || event.payload.status !== 'committed') continue;
     const { operationKey, kind } = event.payload;
@@ -60,14 +63,18 @@ function verificationEvidence(record, definition) {
     if (kind !== 'tool') continue;
     const admitted = intentByKey.get(operationKey)?.payload.calls, results = receipt.result.results;
     if (!Array.isArray(admitted) || !Array.isArray(results) || admitted.length !== results.length) continue;
-    for (let offset = 0; offset < admitted.length && calls.length < 64; offset++) {
+    for (let offset = 0; offset < admitted.length; offset++) {
       const call = admitted[offset], result = results[offset];
       if (!tools.has(call.name) || !result || result.status === 'approval_required') continue;
       // A command-based verifier needs the exact admitted arguments and the
       // observed workspace revision, not model-authored output or a preview.
       const boundCommand = commandVerifier && call.name === 'run_command';
       if (boundCommand && typeof call.arguments.command !== 'string') continue;
-      append(calls, { operationKey: admitted.length > 1 ? `${operationKey}:call:${offset + 1}` : operationKey,
+      const rawCommand = boundCommand ? call.arguments.command.trim() : null;
+      const named = rawCommand !== null && (namedCommands.has(rawCommand)
+        || rawCommand.endsWith(' 2>&1') && namedCommands.has(rawCommand.slice(0, -5)));
+      if (!named && (calls.length >= 64 || available <= 0)) continue;
+      const entry = { operationKey: admitted.length > 1 ? `${operationKey}:call:${offset + 1}` : operationKey,
         eventId: event.eventId, call: boundCommand ? { name: call.name, arguments: {
           command: call.arguments.command,
           ...(call.arguments.cwd === undefined ? {} : { cwd: call.arguments.cwd }),
@@ -78,10 +85,22 @@ function verificationEvidence(record, definition) {
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
-        ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) });
+        ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
+      if (named) {
+        const key = canonical(entry.call.arguments);
+        if (!declaredCalls.has(key) && declaredCalls.size < 64) declaredCalls.set(key, entry);
+      } else append(calls, entry);
     }
   }
-  return { calls, context };
+  if (!declaredCalls.size) return { calls, context };
+  const ordered = [];
+  available = EVIDENCE_BYTES;
+  for (const item of context) available -= Buffer.byteLength(canonical(item));
+  for (const item of [...declaredCalls.values(), ...calls]) {
+    if (ordered.length >= 64) break;
+    append(ordered, item);
+  }
+  return { calls: ordered, context };
 }
 
 function passedCommandCheckpoint(request, definition, workspaceRevision) {
@@ -135,7 +154,7 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         operationKey: request.operationKey, definition, candidateId: candidate.candidateId,
         contractRevision: request.contract.revision, candidateBinding: candidate.binding,
         goal: request.snapshot.goal, goalRevision: request.snapshot.goalRevision,
-        evidence: verificationEvidence(authority ? store.load(scope, runId) : record, definition),
+        evidence: verificationEvidence(authority ? store.load(scope, runId) : record, definition, request.snapshot.goal),
         ...(commandVerifier ? { workspaceRevision } : {}) };
       const inputDigest = digest(input);
       const base = { candidateId: candidate.candidateId, contractRevision: request.contract.revision,
@@ -158,7 +177,7 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
             result = reply;
             // The verifier's full-workspace revision and the candidate's
             // delivery-subject revision are separate observations.
-            needsCommandEvidence = commandVerifier && definition.verifierVersion === '2' && reply.status === 'blocked'
+            needsCommandEvidence = commandVerifier && ['1', '2'].includes(definition.verifierVersion) && reply.status === 'blocked'
               && reply.reason === 'acceptance_command_not_observed' && !!workspaceRevision
               && workspaceRevision === captureWorkspaceRevision(request);
           }

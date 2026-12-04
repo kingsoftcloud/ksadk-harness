@@ -110,7 +110,7 @@ class SseFramer {
     const pending = this.lineParts.join('');
     // A trailing data fragment without a blank-line dispatch is unfinished.
     if (this.dataLines.length || pending === 'data' || pending.startsWith('data:')) {
-      throw new SseFramingError('unfinished model SSE data');
+      throw new SseFramingError('unfinished model SSE data', 'stream_incomplete');
     }
   }
 }

@@ -1,3 +1,4 @@
+import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
   ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
@@ -772,8 +773,12 @@ export function reduceContextModel(snapshot: RunSnapshot, result: ModelResult, c
     const profile = contextSummaryProfile(config);
     const ceiling = Math.min(config.contextPolicy!.summaryOutputCeiling ?? profile.maxOutputTokens,
       profile.maxOutputTokens, Math.floor(profile.contextWindow / 2));
-    if (previous < ceiling) compaction.summaryOutputTokens = Math.min(ceiling, previous * 2);
-    else compaction.quoteLimit = Math.max(1, Math.floor((compaction.chunk.stop - compaction.chunk.start) / 2));
+    const thinkingOnly = result.failureDiagnostic?.code === 'reasoning_repetition' || reasoningOnlyCutoff(result, true);
+    if (previous < ceiling && !thinkingOnly) compaction.summaryOutputTokens = Math.min(ceiling, previous * 2);
+    else {
+      compaction.summaryOutputTokens = previous;
+      compaction.quoteLimit = Math.max(1, Math.floor((compaction.chunk.stop - compaction.chunk.start) / 2));
+    }
     compaction.chunk = null;
   }
   if (result.kind === 'context_overflow') {

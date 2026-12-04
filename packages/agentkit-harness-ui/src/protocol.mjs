@@ -23,6 +23,7 @@ export const EventType = Object.freeze({
   TaskStarted: "task.started",
   TaskState: "task.state",
   TaskFinished: "task.finished",
+  VerificationUpdated: "verification.updated",
   ModelRequest: "model.request",
   ModelWait: "model.wait",
   TextDelta: "text.delta",
@@ -119,6 +120,7 @@ const EVENT_TYPES = new Set(Object.values(EventType));
 const TASK_STATES = new Set(Object.values(TaskState));
 const TASK_OUTCOMES = new Set(Object.values(TaskOutcome));
 const TOOL_STATUSES = new Set(Object.values(ToolStatus));
+const VERIFICATION_STATUSES = new Set(['checking', 'continuing', 'observed']);
 
 /**
  * @typedef {Object} HarnessEvent envelope shared by every event.
@@ -184,8 +186,14 @@ function normalizePayload(type, event) {
         ...(hostTime(event.endedAt) !== null ? { endedAt: event.endedAt } : {}),
         ...(typeof event.finalAnswerId === 'string' && event.finalAnswerId ? { finalAnswerId: event.finalAnswerId } : {}),
         ...(event.executionState === TaskState.Interrupted ? { executionState: TaskState.Interrupted } : {}),
+        verificationPassed: event.verificationPassed === true && outcome === TaskOutcome.Completed,
         verificationRequired: typeof event.verificationRequired === 'boolean' ? event.verificationRequired : null };
     }
+    case EventType.VerificationUpdated:
+      return { status: requiredChoice(event.status, VERIFICATION_STATUSES, 'verification status'),
+        checks: Array.isArray(event.checks) ? event.checks.slice(0, 8)
+          .filter(check => ['passed', 'failed', 'blocked', 'not_run', 'unverified'].includes(check?.status))
+          .map(check => ({ status: check.status, summary: str(check.summary).slice(0, 300) })) : [] };
     case EventType.TextPreview:
       return { itemId: str(event.itemId), text: str(event.text).slice(-128 * 1024),
         ...(Number.isSafeInteger(event.receivedChars) && event.receivedChars >= 0 ? { receivedChars: event.receivedChars } : {}) };

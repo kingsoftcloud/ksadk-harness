@@ -21,6 +21,7 @@ import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
 import { reduceVerification, sealCandidate, candidateWorkspaceContinuity } from './verification.mjs';
+import { redactDiagnosticText } from './error-presentation.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
 import { prepareToolReceipt, reduceToolReceipt, toolReceiptRequest, waitingToolReceipt } from './tool-receipt.mjs';
@@ -1061,7 +1062,22 @@ export class NativeKernel {
           facts.push({ kind: 'context.prepared', payload: { sourceDigest: changes.preparedContext!.sourceDigest,
             messageCount: changes.preparedContext!.messages.length, forceCompaction: intent.payload.forceCompaction === true } });
           break;
-        case 'verify': changes = reduceVerification(snapshot, raw as unknown as VerificationReport, configuration, this.digest, this.policies); break;
+        case 'verify': {
+          const report = raw as unknown as VerificationReport;
+          changes = reduceVerification(snapshot, report, configuration, this.digest, this.policies);
+          if (configuration.hostVerification && snapshot.candidate?.purpose !== 'checkpoint'
+            && changes.verificationToolCalls != null) {
+            const required = new Set(configuration.contract.acceptance.filter(item => item.required).map(item => item.id));
+            const checks = report.checks.filter(check => required.has(check.id)).slice(0, 8).map(check => ({
+              status: check.status,
+              summary: redactDiagnosticText(check.safeSummary, 300),
+            }));
+            facts.push({ kind: 'verification.observed', payload: {
+              checks, continuing: changes.phase === 'preparing_context' && changes.candidate === null,
+            } });
+          }
+          break;
+        }
         case 'hook': {
           const result = raw as unknown as HookInvocationResult;
           changes = reduceHook(snapshot, intent, result, configuration);

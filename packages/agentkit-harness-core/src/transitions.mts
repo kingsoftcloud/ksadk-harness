@@ -47,6 +47,7 @@ export function prepareEffect(snapshot: RunSnapshot, kind: EffectKind, phase: Ph
     retryNotBefore: 0, ...(snapshot.providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore: 0 }),
   } : {}) },
     [{ kind: 'effect.prepared', payload: { operationKey, kind, ...(retry ? { retry: true } : {}),
+      ...(kind === 'verify' && snapshot.candidate && snapshot.candidate.purpose !== 'checkpoint' ? { verification: 'final' } : {}),
       ...(kind === 'model' && payload.purpose === 'compaction' ? { purpose: 'compaction' } : {}) } }],
     { intents: [{ operationKey, kind, payload: copy(payload), status: 'prepared' }] });
 }

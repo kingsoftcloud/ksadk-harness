@@ -56,11 +56,16 @@ export function engineEventToTimeline(event, { runId = "run", time, startedAt = 
         items: event.plan?.items ?? [], completedCount: event.plan?.completedCount, totalCount: event.plan?.totalCount }] : [];
     case "effect.prepared":
     case "effect.settled":
+      if (event.kind === "effect.prepared" && event.category === "verification" && event.status === "checking")
+        return [{ v, id: id("verification"), type: "verification.updated", status: "checking" }];
       return event.category === "model" && event.title === "request"
         ? [{ v, id: id("model-request"), type: "model.request", active: event.kind === "effect.prepared",
           retry: event.kind === "effect.prepared" && event.retry === true,
           ...(event.purpose === "compaction" ? { purpose: "compaction" } : {}), itemId: thoughtId }]
         : [];
+    case "verification.observed":
+      return event.category === "verification" && ["continuing", "observed"].includes(event.status)
+        ? [{ v, id: id("verification"), type: "verification.updated", status: event.status, checks: event.checks }] : [];
     case "model.completed": {
       const out = [];
       if (text(event.thinking)) out.push({ v, id: id("thought-done"), type: "thinking.done", itemId: thoughtId, text: event.thinking });
@@ -117,6 +122,7 @@ export function engineEventToTimeline(event, { runId = "run", time, startedAt = 
         outcome: "unverified", executionState: "interrupted", endedAt: time, reason: event.reason }];
       return [...out, { v, id: id("finished"), type: "task.finished", outcome: outcomeOf(event), endedAt: time,
         ...(event.requiredVerification === true ? { verificationRequired: true } : {}),
+        ...(event.status === "verified" && event.title === "completed" ? { verificationPassed: true } : {}),
         ...(out.length ? { finalAnswerId: itemId } : {}), ...(event.reason ? { reason: event.reason } : {}),
         ...(text(event.modelError) ? { error: event.modelError } : {}) }];
     }

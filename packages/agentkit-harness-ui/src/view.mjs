@@ -7,8 +7,8 @@ import { latestSummaryLine } from './summary-playback.mjs';
 //  - a thought block exists only when the reducer created one from a non-empty
 //    provider delta; `thinking.start` alone never produces a visible item.
 //  - no token/character counts are ever rendered for thinking.
-//  - lifecycle/verification status belongs to the host controls, not an extra
-//    transcript footer; no task state synthesizes a closing status message.
+//  - explicit verification is a timeline divider driven by committed Host
+//    events; task state never synthesizes an assistant message.
 //  - tool errors are redacted and bounded; tool detail blocks are bounded and
 //    redacted and never dump large content verbatim.
 //
@@ -22,7 +22,8 @@ import { renderTool, subagentRoleColors } from "./renderers.mjs";
 import { isRetryableEditFailure } from "./tool-error.mjs";
 import { toolIdentity } from "./tool-identity.mjs";
 import { activityGroups, activityGroupSummary } from './activity-groups.mjs';
-import { conversationWorkSegments, completedWorkLabel, interruptedWorkLabel, unverifiedWorkLabel } from './work-segments.mjs';
+import { conversationWorkSegments, completedWorkLabel, interruptedWorkLabel, verificationStatus } from './work-segments.mjs';
+import { KINGSOFT_CLOUD_MARK } from './kingsoft-cloud-mark.mjs';
 
 export const ELEMENT = Symbol.for("agentkit.harness-ui.element");
 
@@ -76,6 +77,10 @@ export function brainIcon(className) {
     h("path", { d: "M6 18a4 4 0 0 1-2-7.464" }),
     h("path", { d: "M6.003 5.125a4 4 0 0 0-2.526 5.77" }),
   ], className);
+}
+
+function thinkingMark() {
+  return h('img', { src: KINGSOFT_CLOUD_MARK, alt: '', 'aria-hidden': 'true', className: 'harness-icon harness-thinking-mark' });
 }
 
 /** Disclosure chevron (lucide `chevron-right`); rotated to point down when open. */
@@ -186,12 +191,9 @@ function timelineList(state, items, opts) {
       && isRetryableEditFailure(item.error))) : items;
   const segments = conversationWorkSegments(state, transcript);
   const lastHistory = segments.findLastIndex(segment => segment.collapsible);
-  const lastDuration = segments.findLastIndex(segment => segment.showDuration);
   const interrupted = interruptedWorkLabel(state, opts.locale);
-  const unverified = unverifiedWorkLabel(state, opts.locale);
+  const verification = verificationStatus(state, opts.locale);
   for (const [index, segment] of segments.entries()) {
-    const verification = unverified && index === lastDuration
-      ? h('span', { 'data-testid': 'work-verification-status' }, `· ${unverified}`) : null;
     const showModelActivity = modelActive && index === segments.length - 1
       && !segment.process.some(item => item.streaming && ["text", "thought", "tool-preview"].includes(item.kind));
     kids.push(...renderTimelineItems(segment.inputs, opts));
@@ -201,22 +203,31 @@ function timelineList(state, items, opts) {
         h('summary', { className: 'harness-work-history-summary', 'data-testid': 'work-history-toggle' },
           h('span', {}, completedWorkLabel(state, opts.locale)),
           index === lastHistory && interrupted ? h('span', { 'data-testid': 'work-history-interruption' }, `· ${interrupted}`) : null,
-          verification,
           chevronIcon('harness-work-history-chevron')),
         open ? h('div', { className: 'harness-work-items harness-work-history-content', 'data-testid': 'work-history-content' },
           ...renderTimelineItems(segment.process, opts)) : null));
     } else if (segment.showDuration) kids.push(h('div', { className: 'harness-work-history-summary harness-work-duration', 'data-testid': 'work-duration' },
-      h('span', {}, completedWorkLabel(state, opts.locale)), verification));
+      h('span', {}, completedWorkLabel(state, opts.locale))));
     else if (segment.process.length || showModelActivity) kids.push(h('div', { className: 'harness-work-items', 'data-testid': 'work-process' },
       ...renderTimelineItems(segment.process, opts, state.taskState === 'running'
         && index === segments.length - 1 && segment.following.length === 0),
       showModelActivity ? modelActivity(opts, state) : null));
+    if (verification && index === segments.length - 1) kids.push(verificationDivider(verification));
     kids.push(...renderTimelineItems(segment.following, opts));
   }
   if (modelActive && !segments.length) kids.push(modelActivity(opts, state));
+  if (verification && !segments.length) kids.push(verificationDivider(verification));
   if (!kids.length && opts.emptyState) kids.push(opts.emptyState);
   if (opts.following === false) kids.push(jumpToLatest(opts));
   return h("div", { className: "harness-timeline", "data-testid": "harness-timeline-list" }, ...kids);
+}
+
+function verificationDivider({ label, tone, details }) {
+  const attributes = { className: 'harness-verification', 'data-testid': 'work-verification-status', 'data-tone': tone };
+  if (!details.length) return h('div', { ...attributes, role: 'status' }, label);
+  return h('details', attributes,
+    h('summary', {}, h('span', { role: 'status' }, label), chevronIcon('harness-verification-chevron')),
+    h('ul', { className: 'harness-verification-details' }, ...details.map(detail => h('li', { key: detail }, detail))));
 }
 
 function renderTimelineItems(items, opts, stageTailIsRunning = false, enableBrowserGrouping = true) {
@@ -312,7 +323,7 @@ function modelActivity(opts, state) {
   const number = retry && attempt ? (zh ? ` · 第 ${attempt} 次重试` : ` · Attempt ${attempt}`) : '';
   return h("div", { className: "harness-thought-summary harness-model-activity", role: "status",
     "data-testid": compacting ? "model-compaction" : retry ? "model-retry" : "model-thinking" },
-    brainIcon("harness-thought-icon"),
+    compacting || retry ? brainIcon("harness-thought-icon") : thinkingMark(),
     h("span", { className: "harness-thought-label harness-thought-label-streaming" },
       h('span', compacting || retry ? { 'data-testid': 'model-activity-label' } : { className: 'harness-shimmer' }, label), number),
     compacting || retry ? h('span', { className: 'harness-retry-caret', 'aria-hidden': 'true' }) : null);
@@ -331,12 +342,12 @@ function thoughtBlock(item, opts) {
   const hasText = text.trim().length > 0;
   const label = thoughtLabel(item, opts);
   const summaryKids = [
-    brainIcon("harness-thought-icon"),
+    thinkingMark(),
     h("span", {
       className: streaming ? "harness-thought-label harness-thought-label-streaming" : "harness-thought-label",
       role: streaming ? "status" : undefined,
       "data-testid": "thought-label",
-    }, label),
+    }, streaming ? h('span', { className: 'harness-shimmer' }, label) : label),
   ];
   // Collapsed streaming thought shows the latest non-empty line as a live,
   // horizontally-scrolling summary (matches the desktop reasoning trigger). The

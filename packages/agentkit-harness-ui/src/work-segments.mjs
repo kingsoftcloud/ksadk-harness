@@ -56,12 +56,26 @@ export function interruptedWorkLabel(state, locale) {
   return zh ? '任务已中断' : 'Task interrupted';
 }
 
-export function unverifiedWorkLabel(state, locale) {
-  if (state.taskState !== 'unverified') return null;
+export function verificationStatus(state, locale) {
+  if (!state.verificationRequired && state.taskReason !== 'required_verification_incomplete') return null;
   const zh = String(locale ?? '').startsWith('zh');
-  if (state.verificationRequired || state.taskReason === 'required_verification_incomplete')
-    return zh ? '验收未完成' : 'Verification incomplete';
-  if (state.taskReason === 'verification_report_missing')
-    return zh ? '未提供验收报告' : 'No verification report';
+  const { status, checks = [] } = state.verification ?? {};
+  const failed = checks.some(check => check.status === 'failed') || state.taskReason === 'required_acceptance_failed';
+  const row = (label, tone = 'neutral', results = checks) => ({
+    label, tone, details: [...new Set(results.map(check => check.summary).filter(Boolean))],
+  });
+  if (state.taskState === 'running') {
+    if (status === 'continuing') return row(failed
+      ? (zh ? '验收未通过，继续修复中' : 'Verification failed · Repairing')
+      : (zh ? '验收未完成，继续检查中' : 'Verification incomplete · Checking again'), 'warning');
+    if (status) return row(zh ? '正在验收' : 'Verifying', 'neutral', []);
+  }
+  if (state.taskState === 'paused' && status)
+    return row(zh ? '验收暂停' : 'Verification paused', 'warning');
+  if (state.taskState === 'completed' && state.verificationPassed)
+    return row(zh ? '验收通过' : 'Verification passed', 'success');
+  if (['unverified', 'blocked'].includes(state.taskState))
+    return row(failed ? (zh ? '验收未通过' : 'Verification failed') : (zh ? '验收未完成' : 'Verification incomplete'), 'warning',
+      checks.filter(check => check.status !== 'passed'));
   return null;
 }

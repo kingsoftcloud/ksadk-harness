@@ -433,7 +433,7 @@ test('required verification repairs an unsupported answer, survives restart and 
     const { operationKey, inputDigest } = request.params;
     assert.deepEqual(await post('host-reply', { id: request.id, result: {
       contract: ENGINE_VERIFICATION, operationKey, inputDigest: mismatch ? 'other' : inputDigest,
-      status, reason: 'fixture_result', safeSummary: 'The owner did not observe the requested effect.',
+      status, reason: 'fixture_result', safeSummary: 'The owner did not observe the requested effect. token=fixture-summary-secret',
       evidenceRefs: ['fixture:observation'],
     } }), { accepted: true });
   }
@@ -458,6 +458,16 @@ test('required verification repairs an unsupported answer, survives restart and 
   assert.equal(observed.length, 2);
   assert(JSON.stringify(observed[1]).includes('owner did not observe'));
   const { result: events } = await rpc('run/events', { runId, cursor: 0 });
+  assert.deepEqual(events.events.filter(event => event.category === 'verification' && event.status).map(event =>
+    [event.kind, event.status, event.checks?.[0]?.status]), [
+    ['effect.prepared', 'checking', undefined],
+    ['verification.observed', 'continuing', 'failed'],
+    ['effect.prepared', 'checking', undefined],
+    ['effect.prepared', 'checking', undefined],
+    ['verification.observed', 'observed', 'blocked'],
+  ]);
+  assert.match(events.events.find(event => event.status === 'continuing').checks[0].summary, /token=\[redacted\]/);
+  assert(!JSON.stringify(events).includes('fixture-summary-secret'));
   const terminal = events.events.at(-1);
   assert.equal(terminal.requiredVerification, true);
   assert.equal(terminal.detail, undefined);

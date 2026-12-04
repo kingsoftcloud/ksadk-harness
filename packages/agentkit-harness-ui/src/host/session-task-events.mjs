@@ -301,6 +301,7 @@ export function nativeTaskState(state, status, running) {
       ? { ...item, status: taskState === 'waiting' ? 'waiting' : 'interrupted' } : item),
     runId: status.runId, taskState, taskOutcome: status.outcome,
     verificationRequired: typeof status.verificationRequired === 'boolean' ? status.verificationRequired : state.verificationRequired,
+    verificationPassed: taskState === 'completed' && status.outcome === 'verified',
     taskReason: status.reason, taskError: status.error?.message ?? null };
   if (status.contextStatus?.contract === 'agentkit.native-context-status/v1' && status.contextStatus.runId === status.runId)
     for (const marker of status.contextStatus.markers ?? []) presented = reduce(presented, {

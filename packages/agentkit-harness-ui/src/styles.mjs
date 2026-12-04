@@ -17,6 +17,9 @@ export const styles = `
   --harness-added: #1a7f37;
   --harness-removed: #cf222e;
   --harness-thought: color-mix(in srgb, currentColor 40%, transparent);
+  --harness-thinking-filter: grayscale(1) contrast(2) invert(1) brightness(1.2);
+  --harness-thinking-blend: multiply;
+  --harness-verification-warning: #875718;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: var(--ui-font-size, 14px);
   color: var(--harness-fg);
@@ -26,6 +29,18 @@ export const styles = `
   box-sizing: border-box;
   padding-block: 0 20px;
   container: harness-process / inline-size;
+}
+.harness-timeline-shell[data-theme="dark"] {
+  --harness-thinking-filter: grayscale(1) contrast(2) brightness(.83);
+  --harness-thinking-blend: screen;
+  --harness-verification-warning: #dfbe8c;
+}
+@media (prefers-color-scheme: dark) {
+  .harness-timeline-shell:not([data-theme="light"]) {
+    --harness-thinking-filter: grayscale(1) contrast(2) brightness(.83);
+    --harness-thinking-blend: screen;
+    --harness-verification-warning: #dfbe8c;
+  }
 }
 .harness-timeline-shell[data-has-user-input="true"] { padding-block-start: 56px; }
 @media (prefers-color-scheme: dark) {
@@ -95,6 +110,7 @@ export const styles = `
 .harness-icon { width: 16px; height: 16px; display: inline-block; flex: 0 0 auto; vertical-align: -0.15em; }
 .harness-tool-kind-icon, .harness-file-icon { color: var(--harness-fg-muted); }
 .harness-thought-icon { color: var(--harness-thought); }
+.harness-thinking-mark { filter: var(--harness-thinking-filter); mix-blend-mode: var(--harness-thinking-blend); object-fit: contain; }
 .harness-tool-chevron, .harness-thought-chevron {
   color: var(--harness-fg-muted); flex: 0 0 auto; transition: transform 0.2s ease-out, opacity 0.2s ease-out;
   opacity: 0;
@@ -348,6 +364,13 @@ button.harness-tool-summary { border: 0; background: none; color: inherit; font:
 .harness-work-history-chevron { opacity: .7; }
 .harness-work-history[open] > summary .harness-work-history-chevron { transform: rotate(90deg); }
 .harness-work-history-content { padding-top: var(--harness-section-gap, 20px); }
+.harness-verification { border-bottom: 1px solid var(--harness-border); color: var(--harness-fg-muted); padding-block: 5px 9px; }
+.harness-verification[data-tone="success"] { color: var(--harness-added); }
+.harness-verification[data-tone="warning"] { color: var(--harness-verification-warning); }
+.harness-verification > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; width: fit-content; }
+.harness-verification > summary::-webkit-details-marker { display: none; }
+.harness-verification[open] .harness-verification-chevron { transform: rotate(90deg); }
+.harness-verification-details { margin: 6px 0 0; padding-inline-start: 17px; color: var(--harness-fg-muted); overflow-wrap: anywhere; }
 .harness-activity-summary { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; color: var(--harness-fg-muted); list-style: none; }
 .harness-activity-summary::-webkit-details-marker { display: none; }
 .harness-activity-summary > svg { flex-shrink: 0; }

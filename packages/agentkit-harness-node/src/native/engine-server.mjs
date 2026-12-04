@@ -93,10 +93,15 @@ export function projectEngineEvent(event, requiredVerification = false, thinking
         ...(thinkingPresentation && Array.isArray(payload.todos) ? { plan: nativeTodoPlan(payload.todos) } : {}) };
     case 'effect.prepared':
     case 'effect.settled':
+      if (requiredVerification && event.kind === 'effect.prepared' && payload.kind === 'verify' && payload.verification === 'final')
+        return { ...base, category: 'verification', status: 'checking' };
       return payload.kind === 'model' ? { ...base, category: 'model', title: 'request', ...modelRequest,
         ...(event.kind === 'effect.prepared' && payload.retry === true ? { retry: true } : {}),
         ...(event.kind === 'effect.prepared' && payload.purpose === 'compaction' ? { purpose: 'compaction' } : {}) }
         : { ...base, category: 'effect' };
+    case 'verification.observed':
+      return requiredVerification ? { ...base, category: 'verification', status: payload.continuing ? 'continuing' : 'observed',
+        checks: payload.checks } : { ...base, category: 'verification' };
     case 'model.completed':
     case 'model.stream_interrupted': {
       let thinking = '';

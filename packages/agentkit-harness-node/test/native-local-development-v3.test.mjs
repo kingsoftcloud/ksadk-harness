@@ -38,9 +38,15 @@ test('local-development/v3 commands are not capped at 1 GiB of virtual address s
 test('new openai-chat Runs split continuity; admitted Runs keep their placement', () => {
   const description = { protocol: 'openai-chat', modelName: 'fixture', parameters: {}, contextWindow: 1048576, maxOutputTokens: 134144, requestOutputTokens: 8192 };
   const fresh = bindNativeContext({ description, ...nativeContextDefaults(undefined) });
+  assert.equal(fresh.policy.keepRecentTokens, undefined);
+  assert.equal(bindNativeContext({ description, ...nativeContextDefaults(undefined),
+    context: { compaction: { targetRatio: .4 } } }).policy.keepRecentTokens, undefined);
+  assert.equal(bindNativeContext({ description, ...nativeContextDefaults(undefined),
+    context: { compaction: { keepRecentTokens: 0 } } }).policy.keepRecentTokens, 0);
   assert.equal(fresh.policy.continuityPlacement, 'split-after-history/v1');
   const admitted = placement => ({ contextPolicy: { continuityPlacement: placement } });
   const legacy = nativeContextDefaults(admitted('after-history/v1'));
+  assert.equal(bindNativeContext({ description, ...legacy }).policy.keepRecentTokens, undefined);
   assert.equal(legacy.orderedContextDefaults, true);
   assert.equal(legacy.splitContinuityDefaults, false);
   assert.equal(bindNativeContext({ description, ...legacy }).policy.continuityPlacement, 'after-history/v1');

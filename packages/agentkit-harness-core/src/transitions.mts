@@ -159,7 +159,7 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
     case 'resume':
       if (snapshot.phase !== 'paused') reason = 'not_paused';
       else changes = { phase: snapshot.resumePhase ?? 'preparing_context', resumePhase: null,
-        ...(snapshot.reason === 'output_budget_exhausted' && bindings.configuration?.outputRestartPolicy === 'per-response/v2'
+        ...(['output_budget_exhausted', 'output_recovery_deadline'].includes(snapshot.reason ?? '') && bindings.configuration?.outputRestartPolicy === 'per-response/v2'
           ? { reason: null, continuations: 0, outputRestarts: 0,
             ...(snapshot.reasoningStallRetry ? { reasoningStallRetry: false } : {}) } : {}),
         ...(bindings.configuration?.approvalOutcomePolicy === APPROVAL_OUTCOME_POLICY

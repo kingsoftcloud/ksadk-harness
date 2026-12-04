@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MemoryRunStore, NativeKernel, canonical, emptyUsage, hookResult, planNativeContext, validateContextMessages } from '../dist/index.mjs';
+import { MemoryRunStore, NativeKernel, canonical, contextMessageRef, emptyUsage, hookResult, planNativeContext, validateContextMessages } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { digest, fixture, scope, tool } from './fixtures.mjs';
 
@@ -600,4 +600,36 @@ test('managed task budgets use the recorded input count and the declared model c
     assert.equal((await run.worker().runUntilIdle(scope, 'run')).phase, 'completed');
     assert.equal(requests, 1);
   }
+});
+
+test('the same million-token history compacts with a bounded recent suffix and intact tool groups', async t => {
+  const run = setup(t, { contextPolicy: { budgetTiming: 'before-model/v1', recentToolBatchCount: 0,
+    recentToolBatchMaxTokens: 0, recentToolBatchesTotalMaxTokens: 0 },
+  profile: { ...fixture().config.profile, contextWindow: 1_048_576, maxOutputTokens: 16_384 } });
+  const history = Array.from({ length: 48 }, (_, index) => {
+    const callId = 'read-' + index;
+    return [
+      { role: 'assistant', content: '', toolCalls: [{ callId, name: 'read', arguments: { path: 'file-' + index } }] },
+      { role: 'tool', name: 'read', callId, content: ('Workspace source ' + index + '\n').repeat(4000) },
+    ];
+  }).flat();
+  const snapshot = { ...run.snapshot, phase: 'preparing_context', messages: [...run.snapshot.messages, ...history] };
+  const counters = {
+    countRequest: async (messages, tools) => count(messages, tools),
+    countText: async text => Math.ceil(text.length / 4),
+  };
+  const measure = async keepRecentTokens => {
+    const configuration = { ...run.config, contextPolicy: { ...run.config.contextPolicy, keepRecentTokens } };
+    const plan = await planNativeContext(snapshot, configuration, configuration.tools, counters, digest, false, true);
+    assert.equal(plan.action, 'compact', plan.reason);
+    const retained = new Set(plan.state.compaction.retainedRefs);
+    const kept = snapshot.messages.filter((message, index) => retained.has(contextMessageRef(message, index, digest)));
+    validateContextMessages(kept);
+    assert.deepEqual(kept.slice(-2), history.slice(-2));
+    return count(kept, run.config.tools);
+  };
+  const legacy = await measure(undefined);
+  const candidate = await measure(20_000);
+  t.diagnostic(`Same pre-compaction input ${count(snapshot.messages, run.config.tools)}; retained request ${legacy} -> ${candidate} tokens (tool schema included, before summary)`);
+  assert(candidate < legacy / 10);
 });

@@ -24,7 +24,7 @@ export function bindNativeContext({ description, context = {}, maxTokens, adapti
   invariant(context && typeof context === 'object' && !Array.isArray(context), 'studio_native_context_invalid');
   const raw = context.compaction ?? {};
   invariant(raw && typeof raw === 'object' && !Array.isArray(raw), 'studio_native_compaction_invalid');
-  const supported = ['enabled', 'thresholdRatio', 'targetRatio', 'summaryMaxTokens', 'maxCompactions',
+  const supported = ['enabled', 'thresholdRatio', 'targetRatio', 'keepRecentTokens', 'summaryMaxTokens', 'maxCompactions',
     'maxCompactionsWithoutProgress', 'minModelTurnsBetween', 'maxSummaryRetries',
     'readWorkingSetCount', 'readWorkingSetMaxTokens', 'readWorkingSetTotalMaxTokens',
     'recentToolBatchCount', 'recentToolBatchMaxTokens', 'recentToolBatchesTotalMaxTokens',
@@ -49,6 +49,7 @@ export function bindNativeContext({ description, context = {}, maxTokens, adapti
       ? { continuityPlacement: splitContinuityDefaults ? 'split-after-history/v1' : 'after-history/v1' } : {}),
     ...(sourceReuseDefaults && description.protocol === 'openai-chat' ? { sourceReusePolicy: 'captured-source/v1' } : {}),
     enabled: raw.enabled ?? true, triggerRatio, targetRatio: raw.targetRatio ?? Math.min(.45, triggerRatio * .45 / .72),
+    ...(raw.keepRecentTokens !== undefined ? { keepRecentTokens: raw.keepRecentTokens } : {}),
     summaryMaxTokens: raw.summaryMaxTokens ?? Math.min(8192, output, Math.max(2048, Math.floor(contextWindow / 8))),
     maxCompactions: raw.maxCompactions ?? null, maxCompactionsWithoutProgress: raw.maxCompactionsWithoutProgress ?? 8,
     minModelTurnsBetween: raw.minModelTurnsBetween ?? 2, maxSummaryRetries: raw.maxSummaryRetries ?? 2,

@@ -368,7 +368,8 @@ export function validateModelResult(input: ModelResult): ModelResult {
   return result;
 }
 export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: RunConfiguration, now: number, random: number,
-  digest: (value: unknown) => string = canonical, responseId = `${snapshot.runId}:review:${snapshot.usage.modelCalls}`, policies = new NativePolicyRegistry()): Partial<RunSnapshot> {
+  digest: (value: unknown) => string = canonical, responseId = `${snapshot.runId}:review:${snapshot.usage.modelCalls}`, policies = new NativePolicyRegistry(),
+  timing?: { elapsedMs: number; attemptMs: number }): Partial<RunSnapshot> {
   const validated = validateModelResult(input);
   const result = validated.kind === 'tool_calls' && !policies.forRun(config).review.reviewPending(snapshot)
     ? { ...validated, toolCalls: resolveDiscoveredCalls(snapshot, config, validated.toolCalls) } : validated;
@@ -532,6 +533,13 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         ? { phase: 'paused', resumePhase: 'preparing_context', outcome: null, reason: 'output_budget_exhausted',
           messages: result.text ? continuation().messages : snapshot.messages }
         : { phase: 'finalizing', outcome: 'unverified', reason: 'continuation_budget_exhausted' };
+      // Use a sealed empty stop even when the provider omitted reasoning
+      // usage. The previous attempt estimates another full-budget request.
+      if (fullBudgetRecovery && resumable && emptyCutoff && result.textCommitVersion === 'provider-finished-text/v1'
+        && snapshot.continuations < continuationLimit && !responseContinuationPending(snapshot, config)
+        && timing && config.limits.maxWallMs !== null
+        && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
+        return { ...base, ...exhausted(), reason: 'output_recovery_deadline', messages: continuation().messages };
       if (stalled) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
@@ -540,14 +548,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
             || reasoningStallRetryTokens(attemptedBudget) >= attemptedBudget)
           return { ...base, ...exhausted(), messages: snapshot.messages };
         const suffix = responseContinuationPending(snapshot, config);
-        return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1,
-          messages: fullBudgetRecovery && snapshot.reasoningStallRetry ? snapshot.messages
-            : [...snapshot.messages, { role: 'user',
-              kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
-              content: suffix ? 'Continue with only the missing text suffix now.'
-                : fullBudgetRecovery
-                  ? 'The previous response stopped during reasoning before taking action. Continue from the last committed state. Take the next useful tool action now, or answer directly if the task is complete.'
-                  : 'The previous response stopped during reasoning before taking action. Take the next useful tool action now, or answer directly if the task is complete.' }] };
+        const messages: Message[] = fullBudgetRecovery && snapshot.reasoningStallRetry ? snapshot.messages
+          : [...snapshot.messages, { role: 'user',
+            kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
+            content: suffix ? 'Continue with only the missing text suffix now.'
+              : 'The previous response stopped during reasoning before taking action. '
+                + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
+                + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
+        return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first

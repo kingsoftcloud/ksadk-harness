@@ -33,6 +33,8 @@ export function initialState() {
     taskError: null,
     taskStartedAt: null, taskEndedAt: null, finalAnswerId: null,
     verificationRequired: null,
+    verificationPassed: false,
+    verification: null,
     modelRequestActive: false,
     modelRequestRetry: false,
     modelRetryAttempt: undefined,
@@ -91,6 +93,12 @@ function apply(state, e) {
     case EventType.TaskStarted: return applyTaskStarted(state, e);
     case EventType.TaskState: return applyTaskState(state, e);
     case EventType.TaskFinished: return applyTaskFinished(state, e);
+    case EventType.VerificationUpdated:
+      if (state.taskState === TaskState.Running) {
+        state.verificationRequired = true;
+        state.verification = { status: e.status, checks: e.checks };
+      }
+      return;
     case EventType.ModelWait:
       if (state.taskState === TaskState.Running) state.modelWait = { retryAt: e.retryAt, httpStatus: e.httpStatus,
         attempt: e.attempt, purpose: e.purpose };
@@ -169,6 +177,9 @@ function applyTaskStarted(state, e) {
   state.taskError = null;
   state.taskReason = null;
   state.taskMessage = null;
+  state.verification = null;
+  state.verificationRequired = null;
+  state.verificationPassed = false;
   if (e.startedAt !== undefined) state.taskStartedAt = e.startedAt;
   state.taskEndedAt = null; state.finalAnswerId = null;
 }
@@ -207,7 +218,8 @@ function applyTaskFinished(state, e) {
   state.modelRetryAttempt = undefined;
   state.modelRequestPurpose = null;
   state.modelThinkingId = null;
-  state.verificationRequired = e.verificationRequired;
+  state.verificationRequired = e.verificationRequired ?? state.verificationRequired;
+  state.verificationPassed = e.verificationPassed;
   state.taskOutcome = e.outcome;
   state.taskSummary = e.summary; // host-supplied; may be null — never invented
   state.taskError = e.error || null;

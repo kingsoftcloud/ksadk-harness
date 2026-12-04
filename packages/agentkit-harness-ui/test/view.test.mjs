@@ -75,17 +75,15 @@ test("thought body only renders when expanded; expansion is presentation-only vi
   assert.equal(attr(findByTestId(expanded, "thought-details"), "open"), true);
 });
 
-test("thought summary carries a brain icon, a chevron, and reasoning mask data attributes", () => {
+test("thought summary carries the monochrome cloud mark, motion text, and reasoning mask hooks", () => {
   const tree = viewFor(streamScenario());
   const thought = findByTestId(tree, "thought-block");
-  // Streaming collapsed thought: brain icon + label + streaming preview + chevron.
-  const svgs = [];
-  (function walk(n) {
-    if (n == null || n === false || typeof n !== "object") return;
-    if (n.type === "svg") svgs.push(n);
-    for (const c of n.children || []) walk(c);
-  })(thought);
-  assert.ok(svgs.length >= 2, "brain icon and chevron render as inline svg");
+  const toggle = findByTestId(thought, "thought-toggle");
+  assert.equal(toggle.children[0].type, 'img');
+  assert.match(attr(toggle.children[0], 'className'), /harness-thinking-mark/);
+  assert.equal(attr(toggle.children[0], 'alt'), '');
+  assert.equal(toggle.children.at(-1).type, 'svg');
+  assert.match(JSON.stringify(findByTestId(toggle, "thought-label")), /harness-shimmer/);
   // Streaming preview declares the horizontal mask hook (binding fills it in).
   const preview = findByTestId(thought, "thought-preview");
   assert.equal(attr(preview, "data-reasoning-streaming-mask"), "none");

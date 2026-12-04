@@ -5,6 +5,7 @@ import { initialState, reduceAll } from "../src/reducer.mjs";
 import { buildViewModel } from "../src/view.mjs";
 import { engineStatusPanelModel } from "../src/host/state/native-status-panel.mjs";
 import { toolErrorSummary } from "../src/tool-error.mjs";
+import { findByTestId, textOf } from './helpers.mjs';
 
 const e = (seq, kind, extra = {}) => ({ schema: "agentkit.engine-event/v1", seq, kind, category: kind.split(".")[0], ...extra });
 const run = [
@@ -48,20 +49,47 @@ test("failures, pauses and unknown events map conservatively", () => {
   assert.equal(engineEventsToTimeline([e(1, "run.terminal", { title: "completed", status: "unverified" })])[0].outcome, "unverified");
 });
 
-test("completed execution keeps missing or incomplete verification visible", () => {
+test("only explicit acceptance appears as a separate divider while ordinary replies keep their elapsed time", () => {
   const transcript = [e(1, "run.started"), e(2, "model.completed", { title: "initial_plan", detail: "Verify the result." })];
   const replay = terminal => reduceAll(initialState(), engineEventsToTimeline([
     ...transcript, e(3, "run.terminal", { title: "completed", ...terminal }),
   ]));
-  const view = state => JSON.stringify(buildViewModel(state, { locale: "zh-CN" }));
-  const missing = replay({ status: "unverified", reason: "verification_report_missing", detail: "Created out.txt." });
-  assert.match(view(missing), /未提供验收报告/);
-  assert.match(view(missing), /Created out.txt\./);
+  const view = state => buildViewModel(state, { locale: "zh-CN" });
+  const missing = view(replay({ status: "unverified", reason: "verification_report_missing", detail: "Created out.txt." }));
+  assert.equal(textOf(findByTestId(missing, "work-history-toggle")), "已工作");
+  assert.equal(findByTestId(missing, "work-verification-status"), null);
+  assert.match(textOf(missing), /Created out.txt\./);
   const partial = replay({ status: "partial", requiredVerification: true, reason: "required_verification_incomplete" });
   assert.equal(partial.taskOutcome, "unverified");
   assert.equal(partial.verificationRequired, true);
-  assert.match(view(partial), /验收未完成/);
-  assert.doesNotMatch(view(replay({ status: "verified", requiredVerification: true, detail: "Verified." })), /work-verification-status/);
+  assert.equal(textOf(findByTestId(view(partial), "work-verification-status")), "验收未完成");
+  const verified = view(replay({ status: "verified", requiredVerification: true, detail: "Verified." }));
+  assert.equal(textOf(findByTestId(verified, "work-verification-status")), "验收通过");
+  assert.equal(textOf(findByTestId(verified, "work-history-toggle")), "已工作");
+  const generic = view(replay({ status: "completed", requiredVerification: true, detail: "Done." }));
+  assert.doesNotMatch(textOf(generic), /验收通过/);
+});
+
+test("accepted verification evidence distinguishes checking, repair, pause and final failure on replay", () => {
+  const start = e(1, "run.started");
+  const checking = e(2, "effect.prepared", { category: "verification", status: "checking" });
+  const failed = status => e(3, "verification.observed", { status,
+    checks: [{ status: "failed", summary: "npm test exited with code 1." }] });
+  const label = (...events) => {
+    const state = reduceAll(initialState(), engineEventsToTimeline([start, checking, ...events]));
+    const divider = findByTestId(buildViewModel(state, { locale: "zh-CN" }), "work-verification-status");
+    return textOf(divider.children[0]);
+  };
+  assert.equal(label(), "正在验收");
+  assert.equal(label(failed("continuing")), "验收未通过，继续修复中");
+  assert.equal(label(failed("continuing"), e(4, "run.paused", { reason: "delivery_no_progress" })), "验收暂停");
+  assert.equal(label(failed("observed"), e(4, "run.terminal", { title: "completed", status: "unverified",
+    requiredVerification: true, reason: "repeated_verification_failure" })), "验收未通过");
+  const blocked = e(5, "run.terminal", { title: "completed", status: "blocked", requiredVerification: true,
+    reason: "required_acceptance_blocked" });
+  const unavailable = e(4, "verification.observed", { status: "observed",
+    checks: [{ status: "blocked", summary: "No result for npm test." }] });
+  assert.equal(label(failed("continuing"), unavailable, blocked), "验收未完成", "a newer verifier result replaces earlier failure");
 });
 
 test("the model request shows a thinking indicator only while it is pending", () => {
@@ -77,6 +105,7 @@ test("the model request shows a thinking indicator only while it is pending", ()
   const request = { category: "model", title: "request", requestId: "a".repeat(64) };
   apply(e(3, "effect.prepared", request));
   assert.equal(showsThinking(), true);
+  assert.match(JSON.stringify(findByTestId(buildViewModel(state), "model-thinking")), /harness-thinking-mark/);
   assert.deepEqual(state.items.map(item => item.role), ["user"]);
   const thought = state.modelThinkingId;
   state = reduceAll(state, [{ v: 1, id: "live", itemId: thought, type: "thinking.delta", delta: "Live preview" }]);
@@ -115,6 +144,7 @@ test("a compaction request uses its own activity label and never looks like ordi
   const compacting = reduceAll(initialState(), engineEventsToTimeline(events.slice(0, -1)));
   const visible = state => JSON.stringify(buildViewModel(state, { locale: "zh-CN" }));
   assert.match(visible(compacting), /正在压缩上下文/);
+  assert.doesNotMatch(visible(compacting), /harness-thinking-mark/);
   assert.doesNotMatch(visible(compacting), /model-thinking/);
   assert.doesNotMatch(visible(reduceAll(compacting, engineEventsToTimeline(events))), /model-compaction/);
 });

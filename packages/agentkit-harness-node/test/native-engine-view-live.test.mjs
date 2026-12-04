@@ -104,6 +104,45 @@ test('a host embeds the engine view and relays events; the view renders the time
     await frame.getByText('Writing the file now.').waitFor();
     assert.equal(await frame.getByText('Writing the file now.').count(), 1);
     await frame.getByText('out.txt', { exact: true }).waitFor();
+    assert.equal(await frame.getByTestId('work-verification-status').count(), 0);
+
+    const sendVerificationRun = events => page.evaluate(events => window.send({ type: 'events', runId: 'r2', events }), events);
+    await sendVerificationRun([e(1, 'run.started'), e(2, 'effect.prepared', { category: 'model', title: 'request' })]);
+    const thinking = frame.getByTestId('model-thinking');
+    const mark = thinking.locator('.harness-thinking-mark');
+    await mark.waitFor();
+    await mark.evaluate(img => img.decode());
+    for (const [theme, blend] of [['light', 'multiply'], ['dark', 'screen']]) {
+      await page.evaluate(theme => window.send({ type: 'theme', theme }), theme);
+      await frame.locator(`[data-theme="${theme}"]`).waitFor();
+      assert.match(await mark.evaluate(img => getComputedStyle(img).filter), /^grayscale\(1\)/);
+      assert.equal(await mark.evaluate(img => getComputedStyle(img).mixBlendMode), blend);
+      assert.equal(await mark.evaluate(img => getComputedStyle(img).animationName), 'none');
+    }
+    const thinkingText = thinking.locator('.harness-shimmer');
+    assert.equal(await thinkingText.evaluate(el => getComputedStyle(el).animationName), 'harness-shimmer');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await thinkingText.evaluate(el => getComputedStyle(el).animationName), 'none');
+    await sendVerificationRun([
+      e(3, 'effect.settled', { category: 'model', title: 'request' }),
+      e(4, 'model.completed', { title: 'initial_plan', detail: 'Check the workspace.' }),
+      e(5, 'effect.prepared', { category: 'verification', status: 'checking' }),
+      e(6, 'verification.observed', { category: 'verification', status: 'continuing',
+        checks: [{ status: 'failed', summary: 'npm test exited with code 1.' }] }),
+    ]);
+    const verification = frame.getByTestId('work-verification-status');
+    await verification.getByText(/验收未通过，继续修复中|Verification failed · Repairing/).waitFor();
+    const summary = verification.locator('summary');
+    await summary.press('Enter');
+    await verification.getByText('npm test exited with code 1.').waitFor();
+    await sendVerificationRun([
+      e(7, 'effect.prepared', { category: 'verification', status: 'checking' }),
+      e(8, 'verification.observed', { category: 'verification', status: 'observed',
+        checks: [{ status: 'passed', summary: 'npm test exited with code 0.' }] }),
+      e(9, 'run.terminal', { status: 'verified', title: 'completed', requiredVerification: true, detail: 'Verified.' }),
+    ]);
+    await verification.getByText(/验收通过|Verification passed/).waitFor();
+    assert.doesNotMatch(await frame.getByTestId('work-history-toggle').textContent(), /验收|Verification/);
     await page.waitForFunction(() => window.messages.some(m => m.type === 'height' && m.height > 0));
     if (process.env.ENGINE_VIEW_SCREENSHOT) await page.locator('#v').screenshot({ path: process.env.ENGINE_VIEW_SCREENSHOT });
     assert.deepEqual(errors, []);

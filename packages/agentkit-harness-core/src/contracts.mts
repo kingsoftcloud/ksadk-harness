@@ -113,7 +113,7 @@ export interface ModelProfile {
   /** Absent on older Runs; projection policy is frozen at admission. */
   inlineReasoningPolicy?: { contract: 'profiled-content/v1' | 'profiled-content/v2'; rule: 'auto' | 'permissive' | 'openai'
     | 'strict-openai' | 'cerebras' | 'groq' | 'deepseek' | 'zai' | 'kspmas-gateway' | 'moonshot' | 'mimo' };
-  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
+  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8' | 'provider-compat/v9'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
   streaming?: boolean; outputTokenParameter?: 'max_tokens' | 'max_completion_tokens';
   streamTimeoutPolicy?: 'idle/v1'; providerThinkingDisplay?: boolean;
   /** Absent on historical Runs, whose OpenAI usage reports required equality. */
@@ -134,6 +134,7 @@ export interface ModelProfile {
 }
 export interface RunLimits {
   maxWallMs: number | null; maxModelCalls: number | null; maxToolCalls: number | null;
+  deadlineAt?: number;
   maxParallelTools: number; maxRepairs: number; maxOutputRestarts: number;
   finalizationReserveModelCalls: number; finalizationReserveWallMs: number;
   verificationReserveModelCalls: number; browserObservationIntervalToolCalls: number;
@@ -242,6 +243,7 @@ export interface ContextHistory {
   prefixCount: number; prefixDigest: string; contractDigest: string; tokenizerDigest: string;
   retainedRefs: string[]; summary: string;
   workspaceRevision?: string | null;
+  routingInputCeiling?: number;
 }
 export interface ContextChunk {
   start: number; stop: number; sourceDigest: string; projectionDigest: string;
@@ -258,6 +260,7 @@ export interface ContextCompaction {
   providerErrors?: number;
   rateLimitErrors?: number;
   summaryOutputTokens?: number;
+  routingInputCeiling?: number;
   hookSubject: ObjectValue; hooksComplete: boolean;
   workspaceRevision?: string | null;
   /** References into the immutable prefix; cleared groups must belong to removedRefs. */
@@ -499,6 +502,12 @@ export interface PreparedContext {
 }
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed'; priority: 'high' | 'medium' | 'low' };
 export interface RunSnapshot extends RunIdentity {
+  executionRoutingTakeover?: import('./execution-routing-takeover.mjs').RoutingTakeoverState;
+  executionRoutingEvidence?: import('./execution-routing-evidence.mjs').ExecutionRoutingEvidence;
+  executionRoutingAdvisor?: {
+    evaluated: string;
+    consultations: import('./execution-routing-advisor.mjs').RoutingConsultation[];
+  };
   workspaceObservationSubject?: string | null;
   deliveryManifest?: import('./deliverables.mjs').DeliveryManifest;
   /** Inbox rows atomically assigned to this initial turn; immutable after admission. */
@@ -676,6 +685,9 @@ export interface PortContext extends RunIdentity {
   executionFence?: number;
 }
 export interface ModelRequest extends PortContext {
+  /** Validated destination attached only after a new compaction is committed. */
+  routingModel?: import('./execution-routing-takeover.mjs').RoutingTakeoverSelection;
+  disableRoutingSummaryThinking?: true;
   purpose?: 'task' | 'compaction' | 'delivery_review';
   /** Task generation before the first tool dispatch in this Run, including provider retries. */
   beforeFirstTool?: true;
@@ -748,7 +760,9 @@ export interface ContextPort {
   tokens?: {
     tokenizerId: string; tokenizerDigest: string;
     countRequest(request: PortContext & { profile: ModelProfile; messages: Message[]; tools: ToolDefinition[];
-      purpose: 'task' | 'compaction' | 'delivery_review'; maxOutputTokens: number; maxInlineImageBytes: number }): Promise<number>;
+      purpose: 'task' | 'compaction' | 'delivery_review'; maxOutputTokens: number; maxInlineImageBytes: number;
+      routingModel?: import('./execution-routing-takeover.mjs').RoutingTakeoverSelection;
+      disableRoutingSummaryThinking?: true }): Promise<number>;
     countText(request: PortContext & { text: string }): Promise<number>;
     countMessage?(request: PortContext & { profile: ModelProfile; message: Message; tools?: ToolDefinition[];
       purpose: 'task' | 'delivery_review'; maxInlineImageBytes: number }): Promise<number>;

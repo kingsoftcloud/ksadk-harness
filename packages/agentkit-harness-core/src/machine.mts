@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -66,7 +66,8 @@ function finalizing(snapshot: RunSnapshot, outcome: RunSnapshot['outcome'], reas
 }
 export function finalizationOnly(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const calls = modelRoom(snapshot, config);
-  return calls <= config.limits.finalizationReserveModelCalls;
+  return calls <= config.limits.finalizationReserveModelCalls
+    && (calls <= 0 || toolRoom(snapshot, config) <= 0 || !workspaceReceiptRepairPending(snapshot, config));
 }
 export function initialPlanPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   return config.initialPlanPolicy === 'plan-act-observe/v1' && !snapshot.initialPlanCompleted;
@@ -87,7 +88,10 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
       ? config.tools.flatMap(tool => { const reader = scopedDeliveryReader(tool, snapshot); return reader ? [reader]
         : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools).filter(tool => config.contract.allowedToolNames === null
       || config.contract.allowedToolNames.includes(tool.name));
-  return [...tools, ...(submission ? [submission] : [])];
+  const receiptRepair = (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
+    || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
+  const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
+  return [...admitted, ...(submission ? [submission] : [])];
 }
 export interface PlanCapabilities { context: boolean; workspace: boolean; verification: boolean; input?: boolean }
 /** Stable declaration is distinct from the per-turn execution admission above. */
@@ -229,14 +233,21 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     if (snapshot.phase === 'preparing_context' && capabilities.workspace && capabilities.verification
       && (!toolErrorStreakExhausted(snapshot) || snapshot.toolErrorRecovery)
       && !policies.forRun(config).review.reviewPending(snapshot)) {
-      const reserved = finalizationOnly(snapshot, config) || wallDeliveryOnly(snapshot, config);
+      const remainingModelCalls = modelRoom(snapshot, config);
+      const reserved = remainingModelCalls <= config.limits.finalizationReserveModelCalls || wallDeliveryOnly(snapshot, config);
       const candidate = checkpointCandidate(snapshot, config, digest, reserved);
       if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
         [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
-      const check = reserved && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
+      const check = (reserved || remainingModelCalls <= config.limits.verificationReserveModelCalls)
+        && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
       if (check) return transition(snapshot, { phase: 'executing_tools', pendingTools: [check], preparedContext: null,
         messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [check] }] },
       [{ kind: 'verification.command_scheduled', payload: { callId: check.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+      if (remainingModelCalls <= 0 && workspaceReceiptRepairPending(snapshot, config)) {
+        const reason = 'delivery_repair_budget_exhausted';
+        return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context', reason, outcome: null },
+          [{ kind: 'run.paused', payload: { reason } }]);
+      }
     }
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {
       // Adopt the new view at a fresh context boundary. Prepared model effects
@@ -555,7 +566,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         && snapshot.continuations < continuationLimit && !responseContinuationPending(snapshot, config)
         && timing && config.limits.maxWallMs !== null
         && timing.elapsedMs + timing.attemptMs + config.limits.finalizationReserveWallMs >= config.limits.maxWallMs)
-        return { ...base, ...exhausted(), reason: 'output_recovery_deadline', messages: continuation().messages };
+        return { ...base, ...exhausted(), reason: snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
+          ? 'routing_delivery_time_unavailable' : 'output_recovery_deadline', messages: continuation().messages };
       // A provider may clamp generation to the remaining window and report
       // length, even though the local estimate admitted a much larger output.
       const admission = snapshot.preparedContext?.admission;
@@ -581,7 +593,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'
-              : 'The previous response stopped during reasoning before taking action. '
+              : snapshot.executionRoutingTakeover?.active
+                ? 'Start with one executable step toward the first unmet requirement. Use the retained evidence and make one tool call now. Leave the rest for later.'
+                : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages };

@@ -33,7 +33,7 @@ async function observeWhileLive(operation, signal) {
  * Host bindings; they provide already admitted models/tools/workspaces, never
  * an environment/profile fallback. This service does not advertise model tools.
  */
-export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now,
+export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve,
   childAllocationPolicy, admitRequirements, detachSignal, owner = `native-children-${randomUUID()}` }) {
   const parentScope = copy(scope), entries = new Map();
   scopeKey(parentScope);
@@ -369,6 +369,10 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
           ownedChild(request, reservation);
           return foreground ? foregroundResult(request, reservation) : startupReceipt(reservation, saved.role);
         }
+        const parentLimits = effective(parent).limits;
+        const parentDeadline = parentDeliveryReserve && foreground && parentLimits.deadlineAt
+          ? parentLimits.deadlineAt - Math.max(10_000, parentLimits.finalizationReserveWallMs) : null;
+        if (parentDeadline !== null) check(now() < parentDeadline, 'child_delivery_window_closed');
         const source = continuationSource(request);
         const childSessionId = source?.child.snapshot.sessionId ?? runId;
         if (source) {
@@ -392,7 +396,8 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         check(binding.maxModelCalls >= 1 && binding.maxToolCalls >= 0, 'child_budget_exhausted');
         const childConfiguration = { ...copy(bound.configuration), delegationDepth: request.budget.depth + 1,
           ...(inheritedPlan ? { planModePolicy: CHILD_PLAN_MODE_POLICY, planModeInitialActive: binding.planMode } : {}),
-          limits: { ...bound.configuration.limits, maxModelCalls: binding.maxModelCalls, maxToolCalls: binding.maxToolCalls }, childOwnerBinding: binding };
+          limits: { ...bound.configuration.limits, maxModelCalls: binding.maxModelCalls, maxToolCalls: binding.maxToolCalls,
+            ...(parentDeadline === null ? {} : { deadlineAt: parentDeadline }) }, childOwnerBinding: binding };
         // This is a newly admitted child, not an upgrade of a stored run.
         // Inherited Plan mode adds a required strategy to its own frozen set.
         const modules = childConfiguration.policyModules ?? defaultPolicyBindings(childConfiguration);
@@ -416,7 +421,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         // Admission refusals happen before a child is created. They are known
         // tool outcomes, not unknown external effects requiring reconciliation.
         if (['child_followup_not_available', 'child_followup_role_mismatch', 'child_followup_requires_result_collection',
-          'child_followup_source_not_current', 'child_followup_model_image_unavailable'].includes(error.code))
+          'child_followup_source_not_current', 'child_followup_model_image_unavailable', 'child_delivery_window_closed'].includes(error.code))
           return { status: 'error', content: { error_code: error.code, executed: false } };
         throw error;
       }

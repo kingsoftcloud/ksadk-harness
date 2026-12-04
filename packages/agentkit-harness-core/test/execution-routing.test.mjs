@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { emptyUsage, NativeKernel } from '../dist/index.mjs';
+import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
+import { modelRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
+import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
+
+test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
+  const { snapshot } = fixture();
+  const cutoff = { kind: 'output_limit', text: '', toolCalls: [], usageReported: true,
+    outputBoundary: 'no-visible-output/v1', textCommitVersion: 'provider-finished-text/v1',
+    usage: { ...emptyUsage(), outputTokens: 4000, reasoningTokens: 4000 } };
+  const first = modelRoutingEvidence(snapshot, cutoff, 'first');
+  assert.equal(first.pureCutoffsWithoutProgress, 1);
+  snapshot.executionRoutingEvidence = first;
+  assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, kind: 'provider_retryable_error' }, '429'), undefined);
+  assert.equal(modelRoutingEvidence(snapshot, cutoff, 'second').pureCutoffsWithoutProgress, 2);
+  assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, outputBoundary: 'tool-call/v1' }, 'partial-tool').pureCutoffsWithoutProgress, 0);
+});
+
+test('takeover recognizes a resolved preflight without permitting an unresolved or changed operation', async () => {
+  const { takeoverReceiptKeys } = await import('../dist/execution-routing-takeover.mjs');
+  const call = { callId: 'approved', name: 'run_command', arguments: { command: 'node --test' } };
+  const intent = (operationKey, value) => ({ kind: 'tool', operationKey, payload: { calls: [value] } });
+  const receipt = (operationKey, status) => ({ operationKey, status: 'committed', result: { results: [{ status }] } });
+  const preflight = intent('preflight', call), resolved = intent('result', call);
+  const required = receipt('preflight', 'approval_required'), committed = receipt('result', 'ok');
+  assert.equal(takeoverReceiptKeys({ intents: [preflight], receipts: [required] }), null);
+  assert.deepEqual(takeoverReceiptKeys({ intents: [preflight, resolved], receipts: [required, committed] }), ['result']);
+  assert.equal(takeoverReceiptKeys({ intents: [preflight,
+    intent('result', { ...call, arguments: { command: 'node other.cjs' } })], receipts: [required, committed] }), null);
+  assert.equal(takeoverReceiptKeys({ intents: [preflight, resolved],
+    receipts: [required, receipt('result', 'uncertain')] }), null);
+});
+
+test('takeover can evaluate a repeated sealed failure before finalizing, while deferral preserves the verdict', async () => {
+  const { canRouteTakeover, abortRoutingCompaction, routingTakeoverIncident } = await import('../dist/execution-routing-takeover.mjs');
+  const { snapshot } = fixture();
+  const terminal = { ...snapshot, phase: 'finalizing', outcome: 'partial', reason: 'repeated_verification_failure',
+    workspaceRevision: 'edited-workspace', executionRoutingEvidence: {
+      boundary: 'verification-failure', operationKey: 'verified-op', goalRevision: snapshot.goalRevision,
+      pureCutoffsWithoutProgress: 0, repeatedVerificationFailure: true, passedChecks: [],
+      failure: { failedEdits: 1, workspaceRevision: 'edited-workspace', fingerprint: 'same-failure' },
+    } };
+  const first = { ...terminal, phase: 'preparing_context', executionRoutingEvidence: {
+    ...terminal.executionRoutingEvidence, boundary: 'reasoning-cutoff', cutoffIncident: 'incident',
+    pureCutoffsWithoutProgress: 1, failure: null,
+  } };
+  assert.equal(canRouteTakeover(first), true);
+  const evaluated = { ...first, executionRoutingTakeover: { evaluated: routingTakeoverIncident(first.executionRoutingEvidence) } };
+  assert.equal(canRouteTakeover(evaluated), false);
+  assert.equal(canRouteTakeover({ ...evaluated, executionRoutingEvidence: {
+    ...first.executionRoutingEvidence, pureCutoffsWithoutProgress: 2,
+  } }), true);
+  assert.equal(canRouteTakeover(terminal), true);
+  assert.equal(canRouteTakeover({ ...terminal, reason: 'required_acceptance_blocked' }), false);
+  assert.equal(canRouteTakeover({ ...terminal, executionRoutingEvidence: { ...terminal.executionRoutingEvidence,
+    failure: { ...terminal.executionRoutingEvidence.failure, failedEdits: 0 } } }), false);
+  const deferred = abortRoutingCompaction({ ...terminal, phase: 'compacting', executionRoutingTakeover: {
+    evaluated: 'verification', pending: { previousPhase: 'finalizing', previousOutcome: 'partial', previousContext: null },
+  } });
+  assert.equal(deferred.phase, 'finalizing');
+  assert.equal(deferred.outcome, 'partial');
+  assert.equal(deferred.reason, 'repeated_verification_failure');
+});
+
+test('the same verification failure receives one durable read-only consultation across SQLite reopen', async t => {
+  const data = mkdtempSync(join(tmpdir(), 'routing-advisor-'));
+  const filename = join(data, 'runs.sqlite');
+  let store = new SqliteRunStore(filename), calls = 0, consultations = 0, failed = true;
+  let incoming;
+  t.after(() => { store.close(); rmSync(data, { recursive: true, force: true }); });
+  const { config, snapshot } = fixture({ limits: { maxRepairs: 3 },
+    contract: { objective: 'Repair the fixture', acceptance: [acceptance()] } });
+  const ports = {
+    model: { async generate(request) {
+      calls++;
+      incoming = request.messages;
+      return { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
+    } },
+    tools: { execute: async () => assert.fail('Advisor has no tool authority') },
+    workspace: { observe: async () => ({ status: 'ok', revision: 'worktree-one', changedPaths: [] }) },
+    verification: { async verify(request) {
+      return verificationReport(request, failed ? { status: 'failed', failureFingerprint: 'fixture-failure',
+        checks: [{ id: 'test', status: 'failed', verifierId: 'fixture', verifierVersion: '1',
+          verificationMethod: 'deterministic', evidence: 'expected 2, got 1', evidenceRefs: ['fixture://receipt'],
+          safeSummary: 'expected 2, got 1', repairable: true }] } : {});
+    } },
+  };
+  let kernel;
+  function create(onCheckpoint) {
+    return new NativeKernel({ store, ports, owner: 'test', digest, onCheckpoint, routingAdvisor: {
+      async select(_runId, evidence) {
+        assert.deepEqual(evidence.checks, [{ id: 'test', summary: 'expected 2, got 1' }]);
+        return { modelId: 'advisor' };
+      },
+      async consult({ modelId, consultationId }) {
+        assert.equal(modelId, 'advisor');
+        assert.match(consultationId, /^[a-f0-9]{64}$/);
+        consultations++;
+        return { diagnosis: 'Check the carried byte.', usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } };
+      },
+    } });
+  }
+  kernel = create(async state => {
+    if (state.executionRoutingAdvisor?.consultations[0]?.status === 'completed')
+      kernel.submit(scope, 'run', { commandId: 'pause-with-advice', kind: 'pause', payload: {} });
+  });
+  kernel.start(snapshot, config);
+  const paused = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(paused.phase, 'paused', paused.reason);
+  assert.equal(consultations, 1);
+  assert.equal(paused.usage.inputTokens, 32);
+  assert.equal(paused.messages.at(-1).kind, 'routing_advisor_observation');
+  const previousPrefix = paused.messages.slice(0, -1);
+  store.close();
+  store = new SqliteRunStore(filename);
+  failed = false;
+  kernel = create();
+  kernel.submit(scope, 'run', { commandId: 'resume-with-advice', kind: 'resume', payload: {} });
+  const completed = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(completed.phase, 'completed');
+  assert.equal(consultations, 1);
+  assert.equal(calls, 2);
+  assert.ok(incoming.some(message => message.kind === 'routing_advisor_observation'));
+  assert.deepEqual(completed.messages.slice(0, previousPrefix.length), previousPrefix);
+});
+
+test('a confirmed HTTP 429 spends a provider retry but does not shrink the takeover execution allowance', async () => {
+  const { routingConfiguration, routingRateLimit } = await import('../dist/execution-routing-takeover.mjs');
+  const { config, snapshot } = fixture({ limits: { maxModelCalls: 12 } });
+  const limits = { contextWindow: 128000, maxOutputTokens: 8192, maxInputTokens: 22000, maxModelCalls: 6 };
+  const active = { modelId: 'candidate', profileId: 'route', limits, startedModelCalls: 5, budgetRunId: snapshot.runId,
+    compactionDigest: 'checkpoint', receiptKeys: ['written-once'] };
+  const run = { ...snapshot, usage: { ...snapshot.usage, modelCalls: 11 },
+    executionRoutingTakeover: { evaluated: 'incident', active } };
+  const result = { kind: 'provider_retryable_error', text: '', toolCalls: [], usage: emptyUsage(),
+    failureDiagnostic: { phase: 'http-error', httpStatus: 429 } };
+  const admitted = routingRateLimit(run, result);
+  assert.deepEqual(admitted.active.receiptKeys, active.receiptKeys);
+  assert.equal(routingConfiguration(run, config).limits.maxModelCalls, 11);
+  const retry = { ...run, executionRoutingTakeover: admitted };
+  assert.equal(routingConfiguration(retry, config).limits.maxModelCalls, 12);
+  const second = { ...retry, executionRoutingTakeover: routingRateLimit(retry, result) };
+  assert.equal(routingConfiguration(second, config).limits.maxModelCalls, 12, 'never exceed the outer run cap');
+  assert.equal(routingRateLimit(run, { ...result, usage: { ...result.usage, inputTokens: 1 } }), undefined);
+  assert.equal(routingRateLimit(run, { ...result, failureDiagnostic: { phase: 'stream', httpStatus: 429 } }), undefined);
+  assert.equal(routingRateLimit({ ...run, runId: 'new-run' }, result), undefined);
+});
+
+test('a bound failed acceptance can reserve repair steps once, within time and the outer hard cap', async () => {
+  const { grantRoutingRepair, routingConfiguration } = await import('../dist/execution-routing-takeover.mjs');
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Repair the implementation.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: [tool({ name: 'run_command' })],
+    limits: { maxModelCalls: 12, maxRepairs: 1 },
+  });
+  const active = { modelId: 'candidate', profileId: 'route', startedModelCalls: 5, budgetRunId: snapshot.runId,
+    limits: { contextWindow: 128000, maxOutputTokens: 8192, maxInputTokens: 22000, maxModelCalls: 6,
+      firstActionMs: 25000, deliveryReserveMs: 30000 }, compactionDigest: 'checkpoint', receiptKeys: ['one-receipt'] };
+  const run = { ...snapshot, phase: 'preparing_context', usage: { ...snapshot.usage, modelCalls: 11 },
+    workspaceRevision: 'current', checkpointWorkspaceRevision: 'current',
+    executionRoutingTakeover: { evaluated: 'incident', active },
+    verification: { contractRevision: config.contract.revision, workspaceDependency: 'required', workspaceRevision: 'current',
+      checks: [{ id: 'test', status: 'failed', repairable: true, verifierId: verifierRef,
+        verificationMethod: 'deterministic', evidenceRefs: ['failed-on-current'] }] } };
+  assert.equal(grantRoutingRepair(run, config, 54999), undefined);
+  assert.equal(grantRoutingRepair({ ...run, workspaceRevision: 'changed' }, config, 55000), undefined);
+  assert.equal(grantRoutingRepair({ ...run, verification: null }, config, 55000), undefined);
+  const granted = grantRoutingRepair(run, config, 55000);
+  assert.equal(granted.active.repairModelCalls, 1);
+  assert.deepEqual(granted.active.receiptKeys, active.receiptKeys);
+  assert.equal(routingConfiguration({ ...run, executionRoutingTakeover: granted }, config).limits.maxModelCalls, 12);
+  assert.equal(grantRoutingRepair({ ...run, executionRoutingTakeover: granted }, config, 55000), undefined);
+
+  const exhausted = { ...run, phase: 'paused', resumePhase: 'preparing_context', reason: 'delivery_repair_budget_exhausted',
+    usage: { ...run.usage, modelCalls: 12 }, executionRoutingTakeover: granted };
+  const { reduceCommand } = await import('../dist/transitions.mjs');
+  const resume = { commandId: 'continue-original-run', kind: 'resume', payload: {} };
+  assert.equal(grantRoutingRepair(exhausted, config, 55000, true), undefined);
+  const rejected = reduceCommand(exhausted, resume, null, { routingRepair: null });
+  assert.equal(rejected.snapshot.phase, 'paused');
+  const withRoom = { ...config, limits: { ...config.limits, maxModelCalls: 14 } };
+  const renewed = grantRoutingRepair(exhausted, withRoom, 55000, true);
+  const resumed = reduceCommand(exhausted, resume, null, { routingRepair: renewed });
+  assert.equal(resumed.consumedCommandId, resume.commandId);
+  assert.equal(resumed.snapshot.phase, 'preparing_context');
+  assert.equal(resumed.snapshot.executionRoutingTakeover.active.modelId, 'candidate');
+  assert.deepEqual(resumed.snapshot.executionRoutingTakeover.active.receiptKeys, ['one-receipt']);
+  assert.deepEqual(resumed.intents, []);
+  assert.equal(routingConfiguration(resumed.snapshot, withRoom).limits.maxModelCalls, 14);
+});

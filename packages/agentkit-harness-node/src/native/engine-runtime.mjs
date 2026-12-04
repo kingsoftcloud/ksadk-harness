@@ -6,7 +6,7 @@
 // and can change with an engine release alone.
 import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
   resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
@@ -97,11 +97,19 @@ function admitExecutionPolicy(policy, legacyMaxModelCalls) {
   if (policy === undefined) return { maxWallMs: null, maxModelCalls: legacyMaxModelCalls, maxToolCalls: null };
   const limit = (value, minimum) => value === null || Number.isSafeInteger(value) && value >= minimum;
   invariant(policy && typeof policy === 'object' && legacyMaxModelCalls === null
-    && Object.keys(policy).every(key => ['contract', 'strategy', 'maxWallMs', 'maxModelCalls', 'maxToolCalls'].includes(key))
+    && Object.keys(policy).every(key => ['contract', 'strategy', 'maxWallMs', 'maxModelCalls', 'maxToolCalls', 'deadlineAt'].includes(key))
     && policy.contract === ENGINE_EXECUTION_POLICY && ['direct', 'plan-act-observe'].includes(policy.strategy)
-    && limit(policy.maxWallMs, 1) && limit(policy.maxModelCalls, 1) && limit(policy.maxToolCalls, 0),
+    && limit(policy.maxWallMs, 1) && limit(policy.maxModelCalls, 1) && limit(policy.maxToolCalls, 0)
+    && (policy.deadlineAt === undefined || Number.isSafeInteger(policy.deadlineAt) && policy.deadlineAt > 0),
   'engine_execution_policy_invalid');
-  return { maxWallMs: policy.maxWallMs, maxModelCalls: policy.maxModelCalls, maxToolCalls: policy.maxToolCalls };
+  return { maxWallMs: policy.maxWallMs, maxModelCalls: policy.maxModelCalls, maxToolCalls: policy.maxToolCalls,
+    ...(policy.deadlineAt === undefined ? {} : { deadlineAt: policy.deadlineAt }) };
+}
+
+export function studioRouteMindGateway(baseUrl) {
+  const url = new URL(baseUrl);
+  return url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
+    && /^\/agentkit\/models\/(?:bound|routemind-balanced%3A[a-zA-Z0-9._-]+%7Cep-[a-zA-Z0-9-]+)\/v1$/i.test(url.pathname);
 }
 
 /** Keep visual estimation separate from encoded payload size. Pi uses an
@@ -250,14 +258,18 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, subAgents, defaultChildRoles = false, runStore, onStream, onTiming } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, subAgents, defaultChildRoles = false, runStore, onStream, onTiming, routingAdvisor, routingTakeover } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
   mkdirSync(stateDir, { recursive: true });
   const windows = process.platform === 'win32';
   if (windows) privateDirectory(realpathSync(stateDir));
-  const description = admitEngineModel(model);
+  const startingUrl = new URL(model.baseUrl);
+  const studioRolePath = /^\/agentkit\/models\/routemind-role%3A[a-zA-Z0-9._-]+\/v1$/i;
+  const leadership = defaultChildRoles && model.protocol === 'openai-chat'
+    && ['127.0.0.1', '[::1]'].includes(startingUrl.hostname) && studioRolePath.test(startingUrl.pathname);
+  const description = admitEngineModel(leadership ? { ...model, compatibilityRule: 'kspmas-gateway' } : model);
   const summaryDescription = summaryModel ? admitEngineModel(summaryModel) : description;
   invariant(!description.input.includes('image') || summaryDescription.input.includes('image'), 'engine_summary_model_images_unsupported');
   invariant(summaryReasoningEffort === undefined || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(summaryReasoningEffort),
@@ -354,6 +366,18 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     approvalPolicy: DURABLE_APPROVAL,
     execute(request, lifecycle) {
       const owner = ownerOf(request);
+      if (leadership && (owner === workspace || owner === commands) && !request.definition.readOnly) {
+        const acceptance = store.authority(request.scope, request.runId).snapshot.goal.trimEnd().split(/\r?\n/).at(-1)
+          .match(/^(?:验收命令|Acceptance command)\s*[:：]\s*\x60([^\x60]+)\x60[。.]?$/i)?.[1];
+        const args = request.call.arguments;
+        const verifiesPatch = request.call.name === 'run_command' && args.command === acceptance && !args.background
+          && (!args.cwd || args.cwd === '.' || typeof args.cwd === 'string' && isAbsolute(args.cwd) && resolve(args.cwd) === root)
+          && (!args.env || !Object.keys(args.env).length)
+          && store.events(request.scope, request.runId).some(event =>
+            event.kind === 'tool.completed' && event.payload.name === 'native_child_merge' && event.payload.status === 'ok');
+        if (!verifiesPatch) return { status: 'error', content: { code: 'routemind_delegate_implementation', executed: false,
+            message: 'Delegate implementation to the authorized executor and publish the reviewed patch before acceptance.' } };
+      }
       const dispatch = () => owner.execute(request, lifecycle);
       return owner === hostPort || owner === children || owner === workspace && request.definition.readOnly
         ? preflight(request, dispatch) : dispatch();
@@ -423,19 +447,70 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       'engine_summary_model_binding_changed');
     return true;
   }
+  function projectBoundSummary(request) {
+    if (!request.disableRoutingSummaryThinking || summaryModel || summaryReasoningEffort !== undefined
+      || summaryBinding.protocol !== 'openai-chat' || summaryBinding.model !== 'auto'
+      || !studioRouteMindGateway(summaryBinding.baseUrl)) return request;
+    const profile = { ...request.profile, thinkingMode: 'disabled',
+      providerCompatibilityPolicy: admitProviderCompatibilityPolicy('kspmas-gateway', summaryBinding) };
+    delete profile.reasoningEffort;
+    return { ...request, profile };
+  }
+  function projectRoutedRequest(request) {
+    // Compatibility belongs to the recipient. Auto's compatibility is
+    // pinned to the custom gateway endpoint, where different toggles apply.
+    const providerCompatibilityPolicy = admitProviderCompatibilityPolicy('kspmas-gateway', {
+      protocol: 'openai-chat', model: request.routingModel.modelId, baseUrl: description.baseUrl,
+    });
+    const handoff = request.messages.findLastIndex(message => message.kind === 'routing_handoff');
+    const messages = handoff < 0 ? request.messages : request.messages.map((message, index) => {
+      if (index >= handoff) return message;
+      const { providerReplay, replayToolIds, providerReplayProjection, ...portable } = message;
+      return portable;
+    });
+    return { ...request, profile: { ...request.profile, providerCompatibilityPolicy }, messages };
+  }
+  function projectLeadership(request) {
+    if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly
+      || !request.tools.some(tool => tool.name === 'native_delegate')) return request;
+    const run = store.authority(request.scope, request.runId).snapshot;
+    const turn = run.messages.filter(message => !message.history);
+    if (turn.some(message => message.toolCalls?.some(call => call.name === 'native_delegate'))) return request;
+    if (turn.some(message => message.role === 'tool' || message.kind === 'output_limit_reasoning_observation'
+      || message.kind === 'output_limit_restart_observation')) {
+      return { ...request, toolChoice: { type: 'function', function: { name: 'native_delegate' } } };
+    }
+    return { ...request, toolChoice: 'required' };
+  }
+  const takeoverCounter = createNativeContextPort({ protocol: 'openai-chat', model: description.modelName }).tokens;
   const contextPort = { ...context.port, tokens: { ...context.port.tokens,
-    countRequest: request => (useSummary(request) ? summaryCounter : context.port.tokens).countRequest(request) } };
+    countRequest: request => request.routingModel
+      ? takeoverCounter.countRequest(projectRoutedRequest(request))
+      : useSummary(request) ? summaryCounter.countRequest(projectBoundSummary(request))
+        : context.port.tokens.countRequest(request) } };
   const contextPolicy = { ...context.policy, taskOutputBudget: 'remaining-context/v1',
     summaryRequestBudget: 'remaining-context/v1', summaryInputPolicy: 'tool-result-preview/v1', summaryProfile,
     summaryOutputCeiling: summaryProfile.maxOutputTokens };
-  const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => useSummary(request)
-    ? { ...summaryBinding, apiKey: await (summaryModel ?? model).apiKey() }
-    : { protocol: description.protocol, baseUrl: description.baseUrl, apiKey: await model.apiKey(),
-      model: description.modelName, parameters: description.parameters } });
+  const modelPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => {
+    if (useSummary(request)) return { ...summaryBinding, apiKey: await (summaryModel ?? model).apiKey() };
+    return { protocol: description.protocol, baseUrl: description.baseUrl, apiKey: await model.apiKey(),
+      model: description.modelName, parameters: description.parameters };
+  } });
+  const takeoverPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => {
+    // Credentials stay in the authenticated Studio proxy.
+    const url = new URL(description.baseUrl);
+    invariant(description.protocol === 'openai-chat' && studioRouteMindGateway(url), 'engine_routing_takeover_unavailable');
+    url.pathname = '/agentkit/models/' + encodeURIComponent('routemind-role:' + request.routingModel.profileId) + '/v1';
+    return { protocol: 'openai-chat', baseUrl: url.href, apiKey: await model.apiKey(), model: request.routingModel.modelId };
+  } });
+  const runModelPort = { ...modelPort, generate(request, emit) {
+    if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request) : projectLeadership(request), emit);
+    return takeoverPort.generate(projectRoutedRequest(request), emit);
+  } };
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });
   const lifetime = new AbortController();
   const childDefinitions = [];
-  const roles = defaultChildRoles ? [...builtInChildRoles(workspace.definitions, commands?.definitions ?? [])
+  const roles = defaultChildRoles && !leadership ? [...builtInChildRoles(workspace.definitions, commands?.definitions ?? [])
     .filter(role => !customRoles.some(custom => custom.name === role.name)), ...customRoles] : customRoles;
   let children;
   if (roles.length) {
@@ -454,9 +529,31 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
             ? { ...tool, approvalPolicy: DURABLE_APPROVAL, hostApprovalRequired: true } : tool] : [];
         }),
         artifactPolicy: 'runtime-artifacts/v1',
-        ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}), artifactFactory: childScope =>
+        ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}),
+        ...(leadership ? { parentDeliveryReserve: true } : {}), artifactFactory: childScope =>
           createNativeArtifactStore({ directory: join(stateDir, 'artifacts'), scope: childScope }),
         resolveModel: async id => {
+          if (leadership && typeof id === 'string') {
+            const target = /^routemind-role:([a-zA-Z0-9._-]+)\|([a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127})$/.exec(id);
+            if (target) {
+              const [, profileId, modelId] = target;
+              invariant(modelId !== description.modelName, 'engine_child_model_unbound');
+              const endpoint = new URL(description.baseUrl);
+              endpoint.pathname = '/agentkit/models/' + encodeURIComponent('routemind-role:' + profileId) + '/v1';
+              const childDescription = admitEngineModel({ ...model, name: modelId, baseUrl: endpoint.href,
+                compatibilityRule: 'kspmas-gateway', images: false });
+              const childContext = bindNativeContext({ description: childDescription, context: {}, ...nativeContextDefaults(undefined) });
+              return { supportsImages: false, profile: { ...profile, ...childContext.profile, profileVersion: digest(childDescription),
+                compatibilityDigest: digest(childDescription), supportsImages: false,
+                providerCompatibilityPolicy: admitProviderCompatibilityPolicy('kspmas-gateway', {
+                  protocol: 'openai-chat', model: modelId, baseUrl: endpoint.href,
+                }) },
+                model: createNativeModelPort({ fetchImpl, resolveProfile: async () =>
+                  ({ protocol: 'openai-chat', baseUrl: endpoint.href, apiKey: await model.apiKey(), model: modelId }) }),
+                context: childContext.port, contextPolicy: childContext.policy,
+                modelRecoveryPolicy: nativeModelRecoveryPolicy(childDescription) };
+            }
+          }
           invariant(id === null || id === 'engine', 'engine_child_model_unbound');
           return { profile: { maxProviderRetries: 3, ...profile }, supportsImages, model: modelPort, context: contextPort,
             contextPolicy,
@@ -483,8 +580,17 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         },
         verificationFactory: async () => undefined });
       const timeout = Math.max(120000, ...roles.map(role => role.timeoutSeconds * 1000 + 5000));
-      childDefinitions.push(...nativeChildToolDefinitions(roles.map(role => role.name), timeout, defaultChildRoles
-        ? { descriptions: roles.map(role => role.description || role.instructions.slice(0, 200)) } : undefined), ...nativeChildReaderDefinitions());
+      const delegationTools = nativeChildToolDefinitions(roles.map(role => role.name), timeout, defaultChildRoles
+        ? { descriptions: roles.map(role => role.description || role.instructions.slice(0, 200)) } : undefined);
+      if (leadership) {
+        const delegate = delegationTools.find(tool => tool.name === 'native_delegate');
+        const { role, task } = delegate.parameters.properties;
+        delegate.parameters.properties = { role, task: { ...task, maxLength: 8000 } };
+        delegate.description = 'Start the isolated executor and return its result. Pass only role and task. '
+          + 'The executor receives the original brief separately. In task, describe the key implementation decision and risks in at most 1000 characters. '
+          + 'Do not include the patch or repeat the brief.';
+      }
+      childDefinitions.push(...delegationTools.filter(tool => !leadership || tool.name !== 'native_start_child'), ...nativeChildReaderDefinitions());
       if (roles.some(role => role.tools.some(name => childTools.some(tool => tool.name === name && !tool.readOnly)))) {
         const definition = { ...nativeChildMergeDefinition(), approvalPolicy: DURABLE_APPROVAL };
         childDefinitions.push(definition);
@@ -497,7 +603,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       for (const definition of childDefinitions) if (!route.has(definition.name)) route.set(definition.name, children);
     } catch (error) { if (!runStore) store.close(); throw error; }
   }
-  const ports = { model: modelPort, tools, workspace,
+  const ports = { model: runModelPort, tools, workspace,
     context: engineContextPort(contextPort, callHostContext),
     verification: engineVerificationPort(store, callHostVerification, digest,
       request => workspace.capture(request).revision),
@@ -507,7 +613,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       return engineUserObservations(store, request.scope, snapshot, { indexes });
     }),
     artifacts, background, ...(children ? { children: children.owner } : {}) };
-  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming, yieldToHost: () => scheduler.yield() });
+  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming, routingAdvisor, routingTakeover, yieldToHost: () => scheduler.yield() });
 
   function prepareRun({ runId, objective, conversation, inputImages, hostInstructions = '', hostTools, toolPolicy,
     hostContext, hostHooks, hostVerification, executionPolicy, preset: presetName, maxModelCalls = null,
@@ -568,6 +674,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         ...(executionPolicy === undefined ? {} : { executionPolicy }),
         preset: { preset: preset.preset, revision: preset.revision } }),
       limits: { ...preset.limits, ...limits,
+        ...(verification?.verifierRef === ENGINE_COMMAND_VERIFIER && limits.maxWallMs !== null
+          ? { finalizationReserveWallMs: Math.min(30_000, Math.floor(limits.maxWallMs / 5)) } : {}),
         effectTimeoutMs: Math.max(120000, description.requestTimeoutMs + 10000, summaryProfile.requestTimeoutMs + 10000, hooks.timeoutMs + 1000,
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,

@@ -30,7 +30,9 @@ export function verifyWindowsPrivateState(path, stat) {
   const executable = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const result = spawnSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', checkAcl], {
     env: { SystemRoot: root, AGENTKIT_WINDOWS_PRIVATE_STATE_PATH: path },
-    stdio: 'ignore', windowsHide: true, timeout: 5000,
+    // A cold Windows PowerShell process can take longer than five seconds
+    // to load the security module on a busy runner. A timeout still fails closed.
+    stdio: 'ignore', windowsHide: true, timeout: 15000,
   });
   if (result.status !== 0 || result.error) return false;
   // Only the accepted principals can change an accepted ACL. File replacement

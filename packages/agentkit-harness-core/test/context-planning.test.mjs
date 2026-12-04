@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { MemoryRunStore, NativeKernel, canonical, contextMessageRef, emptyUsage, hookResult, planNativeContext, validateContextMessages } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { digest, fixture, scope, tool } from './fixtures.mjs';
+import { sourceWorkingSetGroup } from '../dist/source-working-set-group.mjs';
 
 const policy = overrides => ({ tokenizerId: 'fixture-counter', tokenizerDigest: 'fixture-count/v1', enabled: true,
   triggerRatio: .72, targetRatio: .45, summaryMaxTokens: 80, maxCompactions: null,
@@ -687,4 +688,47 @@ test('a summary filled by reasoning narrows the next source quote before increas
   assert.equal(quotes[2].stop, quotes[1].stop);
   assert.equal(quotes[2].outputTokens, quotes[1].outputTokens * 2);
   assert.equal(reads, 1);
+});
+
+test('a sealed handoff summary is fitted against the actual limit without dropping whole required exchanges', async t => {
+  const run = setup(t, { contextPolicy: { budgetTiming: 'before-model/v1', summaryBudgetMode: 'context_bounded_estimate',
+    keepRecentTokens: 800 } });
+  const history = Array.from({ length: 5 }, (_, index) => {
+    const callId = 'receipt-' + index;
+    return [
+      { role: 'assistant', content: '', toolCalls: [{ callId, name: 'read', arguments: {} }] },
+      { role: 'tool', name: 'read', callId, content: 'Observed source' },
+    ];
+  }).flat();
+  const snapshot = { ...run.snapshot, phase: 'preparing_context', messages: [...run.snapshot.messages, ...history] };
+  const seen = [];
+  const counters = {
+    countRequest: async (messages, tools, purpose) => {
+      if (purpose === 'compaction') return count(messages, tools);
+      const summary = messages.find(message => message.kind === 'compaction_summary');
+      const size = 80 + 100 * messages.filter(message => message.role === 'tool').length
+        + (summary ? JSON.parse(summary.content).summary.length : 0);
+      seen.push(size);
+      return size;
+    },
+    countText: async text => text.length,
+  };
+  const options = { request: 480, compaction: 480 };
+  const initial = await planNativeContext(snapshot, run.config, run.config.tools, counters, digest, true, true, [], undefined, options);
+  assert.equal(initial.action, 'compact');
+  const checkpoint = initial.state.compaction;
+  assert.equal(checkpoint.chunk.stop, checkpoint.sourceText.length);
+  checkpoint.proposal = 'S'.repeat(250);
+  seen.length = 0;
+  const admitted = await planNativeContext({ ...snapshot, contextState: initial.state }, run.config, run.config.tools,
+    counters, digest, false, true, [], undefined, options);
+  assert.equal(admitted.action, 'ready');
+  assert.ok(seen[0] > options.compaction);
+  assert.ok(admitted.admission.countedInputTokens <= options.request);
+  assert.equal(admitted.state.compaction, null);
+  assert.equal(admitted.state.history.summary, checkpoint.proposal);
+  assert.ok(admitted.state.history.retainedRefs.length < checkpoint.retainedRefs.length);
+  assert.ok(admitted.messages.some(message => message.callId === 'receipt-4'));
+  validateContextMessages(admitted.messages);
+  assert.equal(snapshot.messages.filter(message => message.role === 'tool').length, 5);
 });

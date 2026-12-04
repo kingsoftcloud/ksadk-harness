@@ -31,6 +31,7 @@ function verificationEvidence(record, definition, goal) {
   const intentByKey = new Map(intents.map(intent => [intent.operationKey, intent]));
   const receiptByKey = new Map(receipts.map(receipt => [receipt.operationKey, receipt]));
   const calls = [], context = [], declaredCalls = new Map();
+  let unknownDeclaredCommand = false;
   // Give the host evidence for commands named in the original task even
   // after a long run. The host still owns command, cwd and revision matching.
   const namedCommands = commandVerifier ? new Set(Array.from(goal.matchAll(/`([^`\r\n]{1,1024})`/g), match => match[1].trim())) : null;
@@ -88,11 +89,17 @@ function verificationEvidence(record, definition, goal) {
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
       if (named) {
         const key = canonical(entry.call.arguments);
-        if (!declaredCalls.has(key) && declaredCalls.size < 64) declaredCalls.set(key, entry);
+        if (!declaredCalls.has(key) && declaredCalls.size < 64) {
+          declaredCalls.set(key, entry);
+          const observed = result.content;
+          unknownDeclaredCommand ||= observed?.executed !== false
+            && (result.status !== 'ok' || observed?.evidence_incomplete !== false || !Number.isSafeInteger(observed?.exit_code)
+              || !['completed', 'failed'].includes(observed?.status));
+        }
       } else append(calls, entry);
     }
   }
-  if (!declaredCalls.size) return { calls, context };
+  if (!declaredCalls.size) return { calls, context, unknownDeclaredCommand };
   const ordered = [];
   available = EVIDENCE_BYTES;
   for (const item of context) available -= Buffer.byteLength(canonical(item));
@@ -100,7 +107,7 @@ function verificationEvidence(record, definition, goal) {
     if (ordered.length >= 64) break;
     append(ordered, item);
   }
-  return { calls: ordered, context };
+  return { calls: ordered, context, unknownDeclaredCommand };
 }
 
 function passedCommandCheckpoint(request, definition, workspaceRevision) {
@@ -150,11 +157,13 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         request.signal.throwIfAborted();
         return { ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding };
       }
+      const { unknownDeclaredCommand, ...evidence } = verificationEvidence(authority ? store.load(scope, runId) : record,
+        definition, request.snapshot.goal);
       const input = { contract: ENGINE_VERIFICATION, runId: request.runId,
         operationKey: request.operationKey, definition, candidateId: candidate.candidateId,
         contractRevision: request.contract.revision, candidateBinding: candidate.binding,
         goal: request.snapshot.goal, goalRevision: request.snapshot.goalRevision,
-        evidence: verificationEvidence(authority ? store.load(scope, runId) : record, definition, request.snapshot.goal),
+        evidence,
         ...(commandVerifier ? { workspaceRevision } : {}) };
       const inputDigest = digest(input);
       const base = { candidateId: candidate.candidateId, contractRevision: request.contract.revision,
@@ -177,9 +186,11 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
             result = reply;
             // The verifier's full-workspace revision and the candidate's
             // delivery-subject revision are separate observations.
-            needsCommandEvidence = commandVerifier && ['1', '2'].includes(definition.verifierVersion) && reply.status === 'blocked'
-              && reply.reason === 'acceptance_command_not_observed' && !!workspaceRevision
-              && workspaceRevision === captureWorkspaceRevision(request);
+            const missingCommand = commandVerifier && ['1', '2'].includes(definition.verifierVersion)
+              && reply.status === 'blocked' && reply.reason === 'acceptance_command_not_observed';
+            if (missingCommand && unknownDeclaredCommand) result = { ...reply, reason: 'acceptance_command_outcome_unconfirmed',
+              safeSummary: 'An earlier acceptance command has no confirmed outcome. Inspect the original execution before scheduling another check.' };
+            else needsCommandEvidence = missingCommand && !!workspaceRevision && workspaceRevision === captureWorkspaceRevision(request);
           }
         }
       } catch {

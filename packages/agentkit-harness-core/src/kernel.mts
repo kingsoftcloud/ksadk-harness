@@ -1535,7 +1535,9 @@ export class NativeKernel {
     const current = sameSubject
       && pending.evidence.fingerprint === snapshot.verification?.failureFingerprint
       && !snapshot.workspaceDirtySinceCheckpoint;
-    if (pending && sameSubject && !halted && pending.result === undefined) return false;
+    // Keep observing an already-billable consultation through its bounded
+    // host window. A changed workspace may discard advice but not its usage.
+    if (pending && !halted && pending.result === undefined) return false;
     const result = pending?.result;
     const advice = current && !halted && typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
     if (advice && (snapshot.phase !== 'preparing_context' || snapshot.pendingIntent)) return false;
@@ -1583,7 +1585,7 @@ export class NativeKernel {
     const remainingMs = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
     if (remainingMs <= 1000) return false;
     const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, Math.floor(remainingMs)))]);
-    const selectionSignal = AbortSignal.any([operationSignal, AbortSignal.timeout(1500)]);
+    const selectionSignal = AbortSignal.any([operationSignal, AbortSignal.timeout(1800)]);
     const selection = await withinSignal(selectionSignal, () => advisor.select(snapshot.runId, evidence, selectionSignal)).catch(() => null);
     if (signal.aborted) return true;
     const validSelection = selection && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(selection.modelId)

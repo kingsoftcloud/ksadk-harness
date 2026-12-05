@@ -402,7 +402,7 @@ for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
   ['openai-chat', true, 2, true],
   ['openai-chat', true, 4],
 ])
-test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async () => {
+test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -421,8 +421,11 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   const receipts = [], requests = [];
   const exerciseReview = requiredEdits === 4;
   let revision = 0;
-  const store = new MemoryRunStore();
-  const kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports: {
+  const directory = exerciseReview ? mkdtempSync(join(tmpdir(), 'native-repair-review-')) : null;
+  const filename = directory ? join(directory, 'run.sqlite') : null;
+  let store = filename ? new SqliteRunStore(filename) : new MemoryRunStore();
+  t.after(() => { store.close?.(); if (directory) rmSync(directory, { recursive: true, force: true }); });
+  const ports = {
     workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
     context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1',
       countRequest: async () => 20, countText: async () => 10 } },
@@ -461,7 +464,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
             assert.match(request.messages.filter(message => message.kind === 'verification_observation').at(-1).content,
               /reconsider the implementation/);
             assert.equal(state.context.reasoningRepairReviewedGoalRevision, undefined);
-            if (requests.length === 5) return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 1 };
+            if (requests.length === 5) return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 5000 };
           }
           if (exerciseReview && requests.length === 7) {
             assert.equal(state.context.reasoningRepairReviewedGoalRevision, state.goalRevision);
@@ -486,8 +489,21 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
           repairable: status === 'not_run' || status === 'failed', safeSummary: 'Current command status',
           evidenceRefs: status === 'blocked' ? [] : ['receipt'] }] });
     } },
-  } });
+  };
+  let kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports });
   kernel.start(snapshot, config);
+  if (filename) {
+    const waiting = await kernel.runUntilIdle(scope, 'run', { waitForRetry: false });
+    assert.equal(requests.length, 5);
+    assert.deepEqual(receipts, [0, 1, 2]);
+    assert.ok(waiting.retryNotBefore > Date.now());
+    const durableReceipts = store.load(scope, 'run').receipts;
+    store.close();
+    store = new SqliteRunStore(filename);
+    assert.deepEqual(store.load(scope, 'run').receipts, durableReceipts);
+    kernel = new NativeKernel({ store, owner: 'reattached-receipt-recovery', digest, ports, now: () => Date.now() + 60000 });
+    kernel.attach(scope, 'run', config);
+  }
   const result = await kernel.runUntilIdle(scope, 'run');
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
   assert.deepEqual(receipts, Array.from({ length: requiredEdits + Number(checkOriginal) }, (_, i) => i + Number(!checkOriginal)));

@@ -785,7 +785,7 @@ export interface SourceReadBudget {
   counterId: string; tokenizerDigest: string; sourceGroupSize: number;
   maxSourceUnits: number; maxResultUnits: number; maxResultBytes: number;
 }
-export type WorkspaceAcceptanceAdmission = 'ready' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair'
+export type WorkspaceAcceptanceAdmission = 'ready' | 'merged_patch' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair'
   | { kind: 'delegate_executor'; role: string; task: string };
 
 export interface VerificationPort {

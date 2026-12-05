@@ -358,7 +358,8 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       const justRepaired = repair && typeof repair === 'object' && !Array.isArray(repair)
         && repair.goalRevision === snapshot.goalRevision && (repair.modelCall === undefined
           ? repair.toolCall === snapshot.usage.toolCalls : repair.modelCall === snapshot.usage.modelCalls);
-      const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || !!justRepaired)
+      const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9'
+        && (snapshot.reasoningStallRetry || !!justRepaired || capabilities.workspaceAcceptance === 'merged_patch')
         && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
         && workspaceReceiptDeliveryRequested(snapshot, config);
       const candidate = checkpointCandidate(snapshot, config, digest, reserved || recoveryCheck);

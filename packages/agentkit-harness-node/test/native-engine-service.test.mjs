@@ -1531,7 +1531,7 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-test('a settled executor patch failing the parent check returns to authorized repair and is verified again', async t => {
+for (const passes of [false, true]) test(`a settled executor patch is checked before the next lead request (passes=${passes})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1551,12 +1551,12 @@ test('a settled executor patch failing the parent check returns to authorized re
       let action;
       if (child) {
         if (++childCalls === 1) action = ['read_workspace_file', { path: 'solution.cjs' }];
-        else if (childCalls === 2) action = write(2);
+        else if (childCalls === 2) action = write(passes ? 42 : 2);
       } else {
         action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
-          ['native_child_merge', { child_run_id: childRunId }], ['run_command', { command }],
-          ['read_workspace_file', { path: 'solution.cjs' }], write(42), ['run_command', { command }]][parentCalls++];
-        assert.ok(parentCalls <= 6);
+          ['native_child_merge', { child_run_id: childRunId }],
+          ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42)] : [])][parentCalls++];
+        assert.ok(action, 'The parent check is scheduled before any extra model request.');
       }
       const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
       const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
@@ -1588,10 +1588,11 @@ test('a settled executor patch failing the parent check returns to authorized re
     result = await runtime.run('parent');
   }
   assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls }));
-  assert.deepEqual(approvals, ['write_workspace_file', 'native_child_merge', 'run_command', 'write_workspace_file', 'run_command']);
+  assert.deepEqual(approvals, ['write_workspace_file', 'native_child_merge', 'run_command', ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
+  assert.equal(parentCalls, passes ? 2 : 4);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
   const events = runtime.events('parent', 0);
-  assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, 1);
+  assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
   assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
-    .map(event => event.payload.content.exit_code), [1, 0]);
+    .map(event => event.payload.content.exit_code), passes ? [0] : [1, 0]);
 });

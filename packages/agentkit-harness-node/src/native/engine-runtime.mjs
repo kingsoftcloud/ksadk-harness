@@ -400,7 +400,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     }
     const events = store.events(run.scope, run.runId);
     const merged = events.some(leadPatchPublished);
-    if (merged && !currentWorkspaceCheckNeedsRepair(run, configuration)) return 'ready';
+    if (merged && !currentWorkspaceCheckNeedsRepair(run, configuration)) return 'merged_patch';
     const delegate = events.findLast(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
     const child = run.children.find(item => item.runId === delegate?.payload.content?.child_run_id);
     const failed = child?.state === 'failed' || delegate?.payload.status === 'error'

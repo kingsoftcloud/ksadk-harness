@@ -33,7 +33,9 @@ export function hasRoutingDeliveryTime(limits: RoutingTakeoverSelection['limits'
 }
 
 export function routingConfiguration(snapshot: RunSnapshot, config: RunConfiguration): RunConfiguration {
-  const active = snapshot.executionRoutingTakeover?.active, selected = active?.limits;
+  const route = snapshot.executionRoutingTakeover;
+  const active = route?.active, selected = active?.limits;
+  if (route?.repairBudgetReturnAttempted && route.pending?.returnToDefault) return config;
   if (!selected) return config;
   const maxModelCalls = active?.budgetRunId === snapshot.runId && active.startedModelCalls !== undefined
     ? Math.min(config.limits.maxModelCalls ?? Infinity, active.startedModelCalls + selected.maxModelCalls
@@ -130,6 +132,7 @@ export interface RoutingTakeoverState {
   evaluated: string;
   returnRequested?: true;
   cutoffReturnAttempted?: true;
+  repairBudgetReturnAttempted?: true;
   pending?: RoutingTakeoverSelection & {
     workspaceRevision: string;
     goalRevision: number;
@@ -168,7 +171,7 @@ export function canRouteTakeover(snapshot: RunSnapshot): snapshot is RunSnapshot
     && snapshot.workspaceRevision && !snapshot.pendingIntent && !snapshot.pendingTools.length
     && !snapshot.pendingInteraction && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
     && !snapshot.executionRoutingTakeover?.active && !snapshot.executionRoutingTakeover?.pending
-    && !snapshot.executionRoutingTakeover?.cutoffReturnAttempted
+    && !snapshot.executionRoutingTakeover?.cutoffReturnAttempted && !snapshot.executionRoutingTakeover?.repairBudgetReturnAttempted
     && snapshot.executionRoutingTakeover?.evaluated !== routingTakeoverIncident(evidence)
     && !snapshot.backgroundCommands.some(command => !command.notified)
     && !unsettledChildren(snapshot).length);
@@ -225,7 +228,8 @@ export function completedRoutingCompaction(snapshot: RunSnapshot, plan: ContextP
   if (history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
     || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount))) return null;
   if (pending.returnToDefault) return { evaluated: state.evaluated,
-    ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}) };
+    ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}),
+    ...(state.repairBudgetReturnAttempted ? { repairBudgetReturnAttempted: true } : {}) };
   if (pending.limits && (!plan.admission || history.routingInputCeiling === undefined
     || plan.admission.countedInputTokens > history.routingInputCeiling
     || plan.admission.countedInputTokens + 256 > pending.limits.maxInputTokens)) return null;
@@ -242,7 +246,8 @@ export function abortRoutingCompaction(snapshot: RunSnapshot): Partial<RunSnapsh
   const paused = userPaused || pending.previousPhase === 'paused';
   const finalizing = !userPaused && pending.previousPhase === 'finalizing';
   return { pendingIntent: null, executionRoutingTakeover: { evaluated: state.evaluated, ...(state.active ? { active: state.active } : {}),
-      ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}) },
+      ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}),
+      ...(state.repairBudgetReturnAttempted ? { repairBudgetReturnAttempted: true } : {}) },
     phase: paused ? 'paused' : finalizing ? 'finalizing' : 'preparing_context', resumePhase: paused ? 'preparing_context' : null,
     reason: userPaused ? snapshot.reason : paused ? 'output_budget_exhausted' : finalizing ? 'repeated_verification_failure' : null,
     outcome: finalizing ? pending.previousOutcome ?? 'unverified' : null,

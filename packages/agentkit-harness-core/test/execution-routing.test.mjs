@@ -33,8 +33,15 @@ const takeoverStreams = {
   reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
   action: 'a tool draft within the first action budget lets the takeover finish and verify',
   'paged-source': 'reading another source page preserves the reasoning deadline until a repair changes the workspace',
+  'repair-budget': 'an exhausted takeover returns once for repair and verification within the original Run budget',
+  'repair-budget-no-time': 'an exhausted takeover stays paused when the wall deadline cannot fit a handback',
+  'repair-budget-no-room': 'an exhausted takeover stays paused when the outer model budget cannot fit a handback',
+  'repair-budget-summary-failure': 'a failed handback summary restores the exhausted takeover state without replay',
 };
 for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
+  const repairBudget = stream.startsWith('repair-budget');
+  const insufficient = stream === 'repair-budget-no-time' || stream === 'repair-budget-no-room';
+  const summaryFailure = stream === 'repair-budget-summary-failure';
   const startsWithRead = stream === 'cutoff' || stream === 'paged-source';
   const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source';
   const verifierRef = 'engine.workspace-command-receipt';
@@ -49,7 +56,8 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
       triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
       maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 1, maxSummaryRetries: 1 },
-    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, maxModelCalls: 15, maxRepairs: 3 },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000,
+      maxModelCalls: stream === 'repair-budget-no-room' ? 11 : 15, maxRepairs: 3 },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
   });
@@ -57,13 +65,16 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     verifierId: verifierRef, verifierVersion: '1', status, verificationMethod: 'deterministic', repairable: status !== 'passed',
     safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
   const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: startsWithRead ? 1 : 2,
+    ...(repairBudget ? { repairModelCalls: 2 } : {}),
     ...(stream === 'paged-source' ? { startingWorkspaceRevision: 'v1' } : {}),
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
-  const start = { ...snapshot, activeElapsedMs: 75_000, phase: 'preparing_context', verificationToolCalls: 0,
+  const start = { ...snapshot, activeElapsedMs: stream === 'repair-budget-no-time' ? 188_000 : 75_000,
+    phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1', workspaceObservationStatus: 'captured',
-    usage: { ...snapshot.usage, modelCalls: 2 }, executionRoutingTakeover: { evaluated: 'earlier-failure', active },
+    usage: { ...snapshot.usage, modelCalls: repairBudget ? 10 : 2 }, executionRoutingTakeover: { evaluated: 'earlier-failure', active },
+    ...(repairBudget ? { phase: 'paused', resumePhase: 'preparing_context', reason: 'delivery_repair_budget_exhausted' } : {}),
     messages: [...snapshot.messages, { role: 'assistant', content: 'Old tentative draft. '.repeat(160) }],
     verification: { status: 'failed', contractRevision: config.contract.revision,
       workspaceDependency: 'required', workspaceRevision: 'v1', checks: checks('failed') } };
@@ -73,7 +84,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     transportObservation: { contract: 'model-transport-observation/v1', elapsedMs: 63_000, phase: 'stream', headersMs: 100,
       bodyChunks: 16, bodyBytes: 2048, lastByteMs: 63_000, lastFrameMs: 63_000,
       lastOutputMs: 63_000, lastToolDeltaMs: null } };
-  const afterCutoff = { ...start, reasoningStallRetry: true };
+  const afterCutoff = { ...start, phase: 'preparing_context', reasoningStallRetry: true };
   assert.ok(requestCutoffReturn(afterCutoff, config, cutoff, 102_000).returnRequested);
   assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 54_999), undefined);
   assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 118_000), undefined);
@@ -91,7 +102,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const effects = [], checked = ['v1'];
   const store = new MemoryRunStore();
   const kernel = new NativeKernel({ store, digest, owner: 'cutoff-return', monotonicNow: () => clock,
-    routingTakeover: { enabled: () => true, returnsAfterCutoff: () => true,
+    routingTakeover: { enabled: () => true, returnsAfterCutoff: () => true, returnsToDefault: () => repairBudget,
       async select() { routes++; return null; } },
     ports: {
       context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
@@ -102,9 +113,11 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
         if (request.purpose === 'compaction') {
           summaries++; assert.equal(request.routingModel, undefined);
           assert.equal(request.disableRoutingSummaryThinking, true);
+          if (summaryFailure) return { kind: 'empty_response', text: '', toolCalls: [], usage: emptyUsage() };
           return { kind: 'final_candidate', text: 'The bound check failed on v1. Repair and recheck.', toolCalls: [], usage: emptyUsage() };
         }
         if (request.routingModel) {
+          assert.equal(repairBudget, false, 'A handback does not extend the takeover allocation.');
           assert.equal(request.routingModel.modelId, 'slow-model');
           cutoffs++;
           if (startsWithRead && cutoffs === 1) {
@@ -155,19 +168,32 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   store.commit(scope, 'run', fixtureLease, 1, snapshot.revision, transition(snapshot, start, []));
   store.release(scope, 'run', fixtureLease);
   const result = await kernel.runUntilIdle(scope, 'run');
+  if (insufficient || summaryFailure) {
+    assert.equal(result.phase, 'paused');
+    assert.equal(result.reason, 'delivery_repair_budget_exhausted');
+    assert.equal(result.executionRoutingTakeover.active.modelId, 'slow-model');
+    assert.equal(summaries, summaryFailure ? 1 : 0);
+    assert.equal(defaultCalls, 0);
+    assert.equal(routes, 0);
+    assert.deepEqual(effects, []);
+    assert.deepEqual(checked, ['v1']);
+    return;
+  }
   assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, summaries, cutoffs, defaultCalls, effects,
     elapsed: result.activeElapsedMs,
     events: store.events(scope, 'run').filter(event => /^(routing\.|context\.|run\.|budget\.|effect.failure)/.test(event.kind))
       .map(event => [event.kind, event.payload.reason, event.payload.wallMsRemaining, event.payload.cause]) }));
   assert.equal(result.verification.workspaceRevision, 'v2');
-  assert.deepEqual(effects, ['read_workspace_file', 'edit_workspace_file', 'run_command']);
+  assert.deepEqual(effects, [...(repairBudget ? [] : ['read_workspace_file']), 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
   assert.equal(summaries, stream === 'action' ? 0 : 1);
-  assert.equal(cutoffs, startsWithRead ? 2 : 1);
+  assert.equal(cutoffs, repairBudget ? 0 : startsWithRead ? 2 : 1);
   assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
   assert.equal(routes, 0);
   assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
-  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' ? undefined : true);
+  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget ? undefined : true);
+  assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget ? true : undefined);
+  if (repairBudget) assert.equal(result.usage.modelCalls, 12);
   const events = store.events(scope, 'run');
   assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
   if (yieldsDuringStream) {

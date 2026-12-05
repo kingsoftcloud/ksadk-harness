@@ -447,7 +447,10 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     if (snapshot.phase === 'compacting' && compaction) {
       const hook = planHook(snapshot, config, 'PreCompact', digest);
       if (hook) return hook;
-      if (compaction.proposal !== null || !compaction.chunk || finalizationOnly(snapshot, config)
+      const route = snapshot.executionRoutingTakeover, handback = route?.pending;
+      const handbackSummarySpent = route?.repairBudgetReturnAttempted && handback?.returnToDefault
+        && handback.startedModelCalls !== undefined && snapshot.usage.modelCalls > handback.startedModelCalls;
+      if (compaction.proposal !== null || handbackSummarySpent || !compaction.chunk || finalizationOnly(snapshot, config)
         || wallDeliveryOnly(snapshot, config) && !deliverySummaryAllowed(snapshot, config)) {
         return prepareEffect(snapshot, 'context', 'compacting', { cursor, forceCompaction: false,
           allowCompaction: !finalizationOnly(snapshot, config) && (!wallDeliveryOnly(snapshot, config) || deliverySummaryAllowed(snapshot, config)) });

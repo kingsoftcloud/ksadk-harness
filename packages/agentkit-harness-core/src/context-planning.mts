@@ -615,7 +615,9 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   // large output capacity. The final request gets a separate, exact quote.
   const outputReserve = adaptiveOutput ? Math.min(maxOutputTokens, 32000, Math.floor(contextWindow / 2)) : maxOutputTokens;
   const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
-  const inputCeiling = inputBudget.request ?? snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity;
+  const routing = snapshot.executionRoutingTakeover;
+  const returningAfterRepairBudget = routing?.repairBudgetReturnAttempted && routing.pending?.returnToDefault;
+  const inputCeiling = inputBudget.request ?? (returningAfterRepairBudget ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
   const canSend = (counted: number) => counted <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);

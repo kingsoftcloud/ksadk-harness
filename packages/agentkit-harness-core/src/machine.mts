@@ -707,8 +707,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
           callIds: result.toolCalls.map(call => call.callId) } };
       }
-      if (executorTarget && executorTarget === config.hostVerification?.executorTarget
-        && result.toolCalls.every(call => call.name === 'edit_workspace_file')) {
+      if (executorTarget && result.toolCalls.every(call => call.name === 'edit_workspace_file')) {
         base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }

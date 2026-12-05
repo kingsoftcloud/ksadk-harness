@@ -397,17 +397,20 @@ test('the first fixed-model retry can use the complete named source before any c
   assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
 });
 
-for (const providerFamily of ['openai-chat', 'anthropic-messages'])
-test(`reasoning-only cutoff obtains the missing receipt before repair with ample model time (${providerFamily})`, async () => {
+for (const [providerFamily, checkOriginal] of [['openai-chat', true], ['anthropic-messages', true], ['openai-chat', false]])
+test(`reasoning-only cutoff verifies a fixed-model repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal})`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
-    contract: { objective: 'Fix the module.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, providerFamily },
     tools: ['read_workspace_file', 'edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
+    contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
+      triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
+      maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2 },
     limits: { maxModelCalls: 8, verificationIdleToolCalls: 1 },
   });
   const receipts = [], requests = [];
@@ -415,8 +418,11 @@ test(`reasoning-only cutoff obtains the missing receipt before repair with ample
   const store = new MemoryRunStore();
   const kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports: {
     workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+    context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1',
+      countRequest: async () => 20, countText: async () => 10 } },
     tools: { async execute({ call }) {
-      if (call.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
+      if (call.name === 'read_workspace_file') return { status: 'ok',
+        content: checkOriginal ? 'source' : { ok: true, path: 'module.js', partial: false, truncated: false, content: 'module.exports = 1;' } };
       if (call.name === 'edit_workspace_file') {
         revision++;
         return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['module.js'] };
@@ -433,20 +439,22 @@ test(`reasoning-only cutoff obtains the missing receipt before repair with ample
       if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
         textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
         usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
-      if (requests.length === 3) return call('edit_workspace_file');
-      return finish();
+      if (requests.length === 3) return { ...call('edit_workspace_file'),
+        toolCalls: [{ callId: 'repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      assert.fail('A verified repair does not need another model request');
     } },
     verification: { async verify(request) {
-      const status = receipts.includes(revision) ? revision ? 'passed' : 'failed' : 'not_run';
-      return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+      const status = receipts.includes(revision) ? revision ? 'passed' : 'failed' : revision || checkOriginal ? 'not_run' : 'blocked';
+      return verificationReport(request, { status: status === 'not_run' || status === 'blocked' ? 'unverified' : status, workspaceDependency: 'required',
         checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
-          repairable: status !== 'passed', safeSummary: 'Current command status', evidenceRefs: ['receipt'] }] });
+          repairable: status === 'not_run' || status === 'failed', safeSummary: 'Current command status',
+          evidenceRefs: status === 'blocked' ? [] : ['receipt'] }] });
     } },
   } });
   kernel.start(snapshot, config);
   const result = await kernel.runUntilIdle(scope, 'run');
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
-  assert.deepEqual(receipts, [0, 1]);
+  assert.deepEqual(receipts, checkOriginal ? [0, 1] : [1]);
   if (providerFamily === 'anthropic-messages') {
     const { buildAnthropicRequest } = await import('@kingsoftcloud/agentkit-harness-node/native/model-anthropic');
     const thinking = { type: 'enabled', budget_tokens: 1024 };
@@ -459,7 +467,7 @@ test(`reasoning-only cutoff obtains the missing receipt before repair with ample
   } else {
     assert.equal(requests[2].toolChoice, 'required');
   }
-  assert.deepEqual(requests.map(request => request.reasoningActionRecovery), [undefined, undefined, true]);
+  assert.deepEqual(requests.map(request => request.reasoningActionRecovery), [undefined, undefined, checkOriginal ? true : undefined]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

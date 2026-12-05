@@ -509,6 +509,22 @@ test('the first fixed-model retry can use the complete named source before any c
     assert.ok(modelToolCatalog({ ...state, messages: [...snapshot.messages, last] }, config)
       .some(tool => tool.name === 'read_workspace_file'));
   }
+  const beforeCutoff = { ...snapshot, phase: 'requesting_model', messages: [...snapshot.messages, source],
+    usage: { ...snapshot.usage, modelCalls: 1 } };
+  for (const [outputTokens, reasoningTokens, text] of [[8192, 8021, ''], [8192, 7952, 'I will make the edit.'], [16384, 14702, '']]) {
+    const fragment = { kind: 'output_limit', text, toolCalls: [], textCommitVersion: 'provider-finished-text/v1',
+      outputBoundary: 'tool-call/v1', usageReported: true, usage: { ...emptyUsage(), outputTokens, reasoningTokens } };
+    const retry = reduceModel(beforeCutoff, fragment, config, 1, 0, digest);
+    assert.equal(retry.phase, 'preparing_context');
+    assert.equal(retry.continuations, 1);
+    assert.equal(retry.reasoningStallRetry, true);
+    assert.ok(!retry.pendingTools?.length);
+    assert.match(retry.messages.at(-1).content, /not executed.*one small in-place edit in "module\.js"/);
+    assert.deepEqual(modelToolCatalog({ ...beforeCutoff, ...retry }, config).map(tool => tool.name), ['edit_workspace_file']);
+    const noSource = reduceModel({ ...beforeCutoff, messages: snapshot.messages }, fragment, config, 1, 0, digest);
+    assert.notEqual(noSource.reasoningStallRetry, true);
+    assert.ok(modelToolCatalog({ ...beforeCutoff, ...noSource }, config).some(tool => tool.name === 'read_workspace_file'));
+  }
   const wrongTarget = { kind: 'tool_calls', text: '', usage: emptyUsage(),
     toolCalls: [{ name: 'edit_workspace_file', callId: 'outside', arguments: { path: 'other.js' } }] };
   const result = reduceModel({ ...state, phase: 'requesting_model', usage: { ...state.usage, modelCalls: 1 } },
@@ -562,12 +578,14 @@ test('a scoped repair with prose before an incomplete tool uses an in-place edit
   assert.ok(modelToolCatalog({ ...unscoped, ...ordinary }, config).some(tool => tool.name === 'write_workspace_file'));
 });
 
-for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
+for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite, partialTool] of [
   ['openai-chat', true, 1], ['anthropic-messages', true, 1], ['openai-chat', false, 1], ['openai-chat', true, 2],
   ['openai-chat', true, 2, true],
   ['openai-chat', true, 4],
+  ['openai-chat', false, 1, false, true],
+  ['anthropic-messages', false, 1, false, true],
 ])
-test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async t => {
+test(`${partialTool ? 'Truncated tool arguments' : 'Reasoning-only cutoff'} recover and verify a workspace repair (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const exerciseReview = requiredEdits === 4;
@@ -624,8 +642,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       requests.push(request);
       if (requests.length === 1) return call('read_workspace_file');
       if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
-        textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
-        usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        textCommitVersion: 'provider-finished-text/v1', outputBoundary: partialTool ? 'tool-call/v1' : 'no-visible-output/v1', usageReported: true,
+        usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: partialTool ? 8021 : 8192 } };
       if (requests.length <= 2 + requiredEdits + Number(!!offScopeWrite) + Number(exerciseReview)) {
         if (requests.length > 3) {
           const state = store.load(scope, 'run').snapshot;

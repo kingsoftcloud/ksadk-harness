@@ -755,7 +755,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     && result.outputBoundary === 'tool-call/v1' && result.toolCalls.length === 0;
   const scopedToolRecovery = truncatedToolArguments && snapshot.continuations < 2
     && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
-    ? currentScopedRepairPath(snapshot, config) : undefined;
+    ? currentScopedRepairPath(snapshot, config) ?? (snapshot.continuations === 0
+      ? firstScopedEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config) : null)
+    : undefined;
   const toolFragmentOnly = truncatedToolArguments && (!result.text.trim() || !!scopedToolRecovery);
   // Keep the stall marker through transport errors and context preparation.
   // A truncated tool fragment without committed output is not progress.
@@ -924,7 +926,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const responseId = snapshot.pendingIntent ?? `${snapshot.runId}:model:${snapshot.usage.modelCalls}`;
         const repairInstruction = scopedToolRecovery
           ? 'The last tool call was cut off and was not executed. Make one small in-place edit in ' + JSON.stringify(scopedToolRecovery)
-            + ' using the last committed workspace and verification result. If exact source is missing, read only the needed range. The host will check the new revision.'
+            + ' using the last committed workspace and any current verification result. If exact source is missing, read only the needed range. The host will check the new revision.'
           : undefined;
         const messages: Message[] = [...snapshot.messages,
           ...(result.text ? [{ ...message, kind: 'continuation_fragment', continuationResponseId: responseId }] : []),

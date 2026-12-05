@@ -361,6 +361,7 @@ function chatReasoning(message, strict = true) {
 // accumulated text/usage and classifies the attempt.
 export function createOpenAIStreamTurn(profile, binding, budget) {
   const compatibility = resolveProviderCompatibility(profile.providerCompatibilityPolicy, binding);
+  const studioProxy = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/agentkit\/models\/[^/?#]+\/v1\/?$/.test(binding.baseUrl);
   const modern = compatibility?.modern === true;
   const finishOnEof = compatibility?.finishOnEof === true;
   const captureReplay = profile.providerReplayMode !== 'none';
@@ -394,6 +395,14 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       try { payload = strictParseJson(data); } catch { throw new ProtocolError('invalid stream json', 'json_invalid'); }
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw new ProtocolError('invalid stream envelope', 'envelope_invalid');
+      }
+      // After HTTP 200, Studio's loopback proxy can only report a broken
+      // upstream connection in-band. This frame cannot seal a tool batch.
+      if (studioProxy && frame.event === 'error' && payload.type === 'error' && Object.keys(payload).length === 3
+        && typeof payload.message === 'string' && ['MODEL_PROXY_FAILED', 'UPSTREAM_STREAM_TRUNCATED'].includes(payload.code)) {
+        throw Object.assign(new ProtocolError('Studio model proxy stream interrupted', 'provider_error'), {
+          streamError: { kind: 'provider_retryable_error', failureKind: 'incomplete_response' },
+        });
       }
       if ('error' in payload) {
         if (payload.choices != null && (!Array.isArray(payload.choices) || payload.choices.length)) {

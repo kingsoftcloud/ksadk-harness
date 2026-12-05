@@ -295,6 +295,48 @@ test('failure diagnostic HTTP: protocol failures retain typed provenance without
   }
 });
 
+test('Studio proxy disconnects after streaming stay retryable and never commit partial tool calls', async () => {
+  const disconnected = ae('error', { type: 'error', code: 'MODEL_PROXY_FAILED', message: 'PRIVATE_PROXY_ERROR' });
+  const partialWrite = streamedWrite(['{"content":"interrupted"}'])[0].replace('write-1', 'interrupted-2');
+  const writes = [];
+  const store = new MemoryRunStore();
+  const tool = coreTool({ name: 'write', readOnly: false, concurrentSafe: false });
+  const { config, snapshot } = coreFixture({ tools: [tool], profile: makeProfile({ compatibilityDigest: 'studio-proxy/v1',
+    requestTimeoutMs: 4000, retryInitialDelayMs: 1 }) });
+  store.create(config, snapshot);
+
+  await withServer((_request, _body, attempt) => ({ headers: SSE_HEADERS, body: [
+    streamedWrite(['{"content":"committed"}']).join(''),
+    partialWrite + disconnected,
+    sse(ochunk({ content: 'Delivered.' }, 'stop')) + sseDone(),
+  ][attempt] }), async server => {
+    const model = makePort({ port: server.port, protocol: 'openai-chat', bindingExtra: {
+      baseUrl: `http://127.0.0.1:${server.port}/agentkit/models/bound/v1`,
+    } });
+    const ports = { model, tools: { execute: async ({ call }) => {
+      writes.push(call.arguments.content);
+      return { status: 'ok', content: 'Written once.' };
+    } } };
+    const result = await new NativeKernel({ store, digest: coreDigest, owner: 'studio-proxy', ports }).runUntilIdle(coreScope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.deepEqual(writes, ['committed']);
+    assert.equal(server.requests.length, 3);
+    const retryMessages = JSON.parse(server.requests[2].body).messages;
+    const committedReceipt = retryMessages.find(message => message.role === 'tool' && message.tool_call_id === 'write-1');
+    assert.equal(committedReceipt?.content, JSON.stringify('Written once.'));
+    assert.doesNotMatch(JSON.stringify(retryMessages), /interrupted-2/);
+    const { receipts } = store.load(coreScope, 'run');
+    const failure = receipts.map(receipt => receipt.result).find(receipt => receipt.kind === 'provider_retryable_error');
+    assert.equal(failure.failureKind, 'incomplete_response');
+    assert.deepEqual(failure.toolCalls, []);
+    assert.doesNotMatch(JSON.stringify(failure), /PRIVATE_PROXY_ERROR/);
+  });
+
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: disconnected }), makeRequest());
+  assert.equal(result.kind, 'provider_terminal_error');
+  assert.equal(result.failureDiagnostic.code, 'choice_invalid');
+});
+
 for (const protocol of ['openai-chat', 'openai-responses']) for (const streaming of [false, true]) {
   test(`provider diagnostic HTTP: ${protocol}, streaming=${streaming} retains safe evidence for known and unknown envelopes`, async () => {
     const observed = [];

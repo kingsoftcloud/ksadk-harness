@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -164,6 +164,18 @@ export interface PlanCapabilities {
 /** Stable declaration is distinct from the per-turn execution admission above. */
 export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
+  if (config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.routedLeadRepairGoal === snapshot.goalRevision) {
+    const command = routedLeadCommand(snapshot.goal);
+    const tools = advertisedTools(snapshot, config, policies).flatMap(tool => {
+      if (tool.name !== 'run_command') return [tool];
+      if (!command) return [];
+      // The native port independently checks the command, cwd, environment and approval.
+      return [{ ...tool, description: 'Run the declared acceptance command at the workspace root after editing.',
+        parameters: { type: 'object', properties: { command: { type: 'string', enum: [command] } },
+          required: ['command'], additionalProperties: false } }];
+    });
+    return discoveryModelTools(snapshot, config, tools);
+  }
   if (focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }

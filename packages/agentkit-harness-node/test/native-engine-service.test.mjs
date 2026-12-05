@@ -1427,10 +1427,23 @@ for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor fai
       const [name, args] = step === 1 && remaining === 120_000 ? ['read_workspace_file', { path: 'solution.cjs' }]
         : step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
         : step === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
-          : step === 3 ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
+          : step === 3 && remaining === 120_000 ? ['run_command', { command: 'node diagnostic.cjs' }]
+        : step === (remaining === 120_000 ? 4 : 3) ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
           : ['run_command', { command }];
-      assert.ok(step <= 4);
-      if (step > 1) assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
+      assert.ok(step <= (remaining === 120_000 ? 5 : 4));
+      if (step === 4 && remaining === 120_000) {
+        const last = request.messages.findLast(message => message.role === 'tool');
+        const failure = JSON.parse(last.content);
+        assert.equal(failure.code, 'routemind_lead_repair_scope');
+        assert.equal(failure.acceptanceCommand, command);
+        assert.equal(failure.executed, false);
+      }
+      if (step > 1) {
+        assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
+        const shell = request.tools.find(tool => tool.function.name === 'run_command');
+        assert.deepEqual(shell.function.parameters.properties.command.enum, [command]);
+        assert.deepEqual(Object.keys(shell.function.parameters.properties), ['command']);
+      }
       const delta = { tool_calls: [{ index: 0, id: 'fixture-' + step, type: 'function',
         function: { name, arguments: JSON.stringify(args) } }] };
       const frame = { id: 'fixture-' + step, choices: [{ index: 0, delta, finish_reason: 'tool_calls' }],
@@ -1476,7 +1489,7 @@ for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor fai
   const events = store.events(scope, 'lead');
   assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length, Number(remaining === 120_000));
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
-  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command').length, Number(remaining >= 25_000));
+  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command' && event.payload.status === 'ok').length, Number(remaining >= 25_000));
 });
 
 test('only an Auto binding on the Studio RouteMind gateway admits routing callbacks', async () => {

@@ -23,6 +23,11 @@ const workspaceCommandVerifier = 'engine.workspace-command-receipt';
 const declaredCommand = /^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`\r\n]{1,1024})`[。.]?$/i;
 const standaloneCommand = /^(?:Run[ \t]+|运行[ \t]*)`((?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)`[。.]?$/i;
 
+/** Exact command the routed lead's native command dispatcher admits at the workspace root. */
+export function routedLeadCommand(goal: string): string | undefined {
+  return goal.trimEnd().split(/\r?\n/).at(-1)?.match(/^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`]+)`[。.]?$/i)?.[1];
+}
+
 function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
   if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null

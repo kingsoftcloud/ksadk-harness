@@ -9,7 +9,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
-  currentWorkspaceCheckNeedsRepair, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
+  currentWorkspaceCheckNeedsRepair, routedLeadCommand, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
 
 /** Control tools the kernel adds while a Run executes, beyond those listed in its configuration. */
 const KERNEL_TOOL_NAMES = [FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL];
@@ -371,8 +371,6 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const leadsRepair = run => run.context.routedLeadRepairGoal === run.goalRevision;
   const leadPatchPublished = event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge'
     && event.payload.status === 'ok';
-  const declaredAcceptance = run => run.goal.trimEnd().split(/\r?\n/).at(-1)
-    .match(/^(?:验收命令|Acceptance command)\s*[:：]\s*\x60([^\x60]+)\x60[。.]?$/i)?.[1];
   function workspaceAcceptance(run, configuration) {
     if (leadsRepair(run)) return 'ready';
     const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
@@ -412,11 +410,14 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         const run = store.authority(request.scope, request.runId).snapshot;
         const leadRepair = leadsRepair(run);
         const args = request.call.arguments;
-        const verifiesPatch = request.call.name === 'run_command' && args.command === declaredAcceptance(run) && !args.background
+        const verifiesPatch = request.call.name === 'run_command' && args.command === routedLeadCommand(run.goal) && !args.background
           && (!args.cwd || args.cwd === '.' || typeof args.cwd === 'string' && isAbsolute(args.cwd) && resolve(args.cwd) === root)
           && (!args.env || !Object.keys(args.env).length)
           && (leadRepair || store.events(request.scope, request.runId).some(leadPatchPublished));
         const repairsPatch = leadRepair && owner === workspace && ['write_workspace_file', 'edit_workspace_file'].includes(request.call.name);
+        if (leadRepair && !verifiesPatch && !repairsPatch) return { status: 'error', content: {
+          code: 'routemind_lead_repair_scope', executed: false, acceptanceCommand: routedLeadCommand(run.goal) ?? null,
+          message: 'You own the repair now. Read and edit the target directly. Only the declared acceptance command can run, in the foreground at the workspace root with its default environment.' } };
         if (!verifiesPatch && !repairsPatch) return { status: 'error', content: { code: 'routemind_delegate_implementation', executed: false,
             message: 'Delegate implementation to the authorized executor and publish the reviewed patch before acceptance.' } };
       }

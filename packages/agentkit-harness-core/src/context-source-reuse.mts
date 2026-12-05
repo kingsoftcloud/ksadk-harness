@@ -2,6 +2,7 @@ import type { Message, ObjectValue, RunConfiguration, RunSnapshot, ToolCall } fr
 import { CAPTURED_SOURCE_MEDIA_TYPE } from './captured-source.mjs';
 import { canonical, copy } from './values.mjs';
 import { parseNativeJson } from './model-json.mjs';
+import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
 
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -81,6 +82,66 @@ function terminalCommandOutput(message: Message, call: ToolCall): ObjectValue | 
   } catch { return null; }
 }
 
+function acceptanceTaskId(message: Message, call: ToolCall | undefined, command: string): string | null {
+  if (message.role !== 'tool' || message.history || message.name !== 'run_command' || message.toolOutcome !== 'ok'
+    || call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env
+    || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') return null;
+  try {
+    const raw = parseNativeJson(message.content);
+    const result = object(raw) && raw.status === 'ok' ? raw.content : raw;
+    return object(result) && result.command === command && result.backend === 'sandbox/local_process'
+      && (result.status === 'completed' || result.status === 'failed') && result.evidence_incomplete === false
+      && Number.isSafeInteger(result.exit_code) && typeof result.task_id === 'string' && result.task_id ? result.task_id : null;
+  } catch { return null; }
+}
+
+/** Keep the current check's evidence and preview only older accepted results.
+ * The journal still owns every page and can return it again on request. */
+function supersededAcceptanceOutputs(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>,
+  digest: (value: unknown) => string): (messages: Message[]) => Message[] {
+  const keep = (messages: Message[]) => messages;
+  if (config.outputRecoveryPolicy !== 'response-boundary/v9' || !config.hostVerification?.workspaceScopePath
+    || snapshot.workspaceDirtySinceCheckpoint || !workspaceReceiptRepairPending(snapshot, config)) return keep;
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command) return keep;
+  const currentCallId = workspaceAcceptanceCallId(snapshot, command, digest);
+  const currentIndex = snapshot.messages.findIndex(message => message.role === 'tool' && message.callId === currentCallId);
+  if (currentIndex < 0) return keep;
+  const current = snapshot.messages[currentIndex]!;
+  const task = acceptanceTaskId(current, calls.get(currentCallId), command);
+  const check = snapshot.messages.slice(currentIndex + 1).reverse().find(message =>
+    message.role === 'user' && message.kind === 'verification_observation' && !message.history);
+  if (!task || !check) return keep;
+  const older = snapshot.messages.slice(0, currentIndex);
+  const oldTasks = new Set(older.map(message => acceptanceTaskId(message, calls.get(message.callId ?? ''), command))
+    .filter(id => id !== null && id !== task));
+  if (!oldTasks.size) return keep;
+  const replacements = new Map<string, { original: string; content: string }>();
+  for (const message of older) {
+    if (message.role !== 'tool' || message.name !== 'read_command_output' || message.toolOutcome !== 'ok'
+      || !message.callId || message.media?.length || message.persistent) continue;
+    const call = calls.get(message.callId);
+    if (call?.name !== message.name || typeof call.arguments.task_id !== 'string' || !oldTasks.has(call.arguments.task_id)) continue;
+    const output = terminalCommandOutput(message, call);
+    if (!output) continue;
+    const { task_id, exit_code, status, stdout_cursor, stderr_cursor } = output;
+    const tail = [output.stdout, output.stderr].filter(Boolean).join('\n').slice(-480).replace(/^[\uDC00-\uDFFF]/u, '');
+    const content = canonical({ type: 'earlier_acceptance_output', ok: true, task_id, status, exit_code, stdout_cursor, stderr_cursor,
+      tail, notice: 'Earlier output of the same acceptance command. Use the current workspace check for the next repair. The original output remains available by task ID.' });
+    if (content.length < message.content.length) replacements.set(message.callId, { original: message.content, content });
+  }
+  return messages => {
+    if (!replacements.size || !messages.some(message => message.callId === currentCallId && message.content === current.content)
+      || !messages.some(message => message.kind === check.kind && message.content === check.content)) return messages;
+    return messages.map(message => {
+      const replacement = message.callId ? replacements.get(message.callId) : undefined;
+      if (!replacement || replacement.original !== message.content) return message;
+      const { presentation: _presentation, providerReplay: _replay, replayToolIds: _ids, ...view } = message;
+      return { ...view, content: replacement.content };
+    });
+  };
+}
+
 /** Index once per planning call. Each selected view chooses its own retained
  * anchor, so pruning or summary selection cannot leave a dangling text-only
  * reference. Immutable receipts and canonical history are never changed.
@@ -98,6 +159,8 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
   const commandOutputs = new Map<string, ObjectValue | null>();
   const calls = new Map(snapshot.messages.flatMap(message => message.toolCalls ?? []).map(call => [call.callId, call]));
   const replaceSupersededPages = supersededTakeoverPages(snapshot, config, calls, digest);
+  const replaceSupersededOutputs = reuseCommandOutput ? supersededAcceptanceOutputs(snapshot, config, calls, digest)
+    : (messages: Message[]) => messages;
   const originals = new Map(snapshot.messages.filter(message => message.role === 'tool' && message.callId).map(message => [message.callId!, message]));
   const inspect = (message: Message): Entry | null => {
     const call = message.callId ? calls.get(message.callId) : undefined, definition = call ? definitions.get(call.name) : undefined;
@@ -126,7 +189,7 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
       latestCalls = message.toolCalls.map(call => call.callId);
     const fresh = new Set(latestCalls), anchors = new Map<string, string>();
     const commandAnchors = new Map<string, string>();
-    return replaceSupersededPages(messages.map(message => {
+    return replaceSupersededPages(replaceSupersededOutputs(messages.map(message => {
       const original = message.callId ? originals.get(message.callId) : undefined;
       if (!original || message.content !== original.content || message.role !== 'tool' || message.toolOutcome !== 'ok'
         || message.persistent || message.media?.length) return message;
@@ -160,6 +223,6 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
       if (content.length >= message.content.length) return message;
       const view = { ...copy(message), content }; delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
       return view;
-    }));
+    })));
   };
 }

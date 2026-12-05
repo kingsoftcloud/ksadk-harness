@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, tool, digest } from './fixtures.mjs';
+import { fixture, tool, digest, acceptance } from './fixtures.mjs';
 import { canonical, artifactToolDefinitions, CAPTURED_SOURCE_MEDIA_TYPE, planNativeContext, validateContextMessages, projectSessionHistory } from '../dist/index.mjs';
 import { sourceReuseProjector } from '../dist/context-source-reuse.mjs';
+import { workspaceAcceptanceCallId } from '../dist/verification.mjs';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -92,6 +93,60 @@ test('only identical complete terminal command pages refer to an output already 
   assert.equal(project([snapshot.messages[0], ...duplicate]).at(-1).content, duplicate[1].content);
   assert.deepEqual(snapshot, before);
   validateContextMessages(view);
+});
+test('a current required workspace check supersedes old acceptance logs in the model view only', () => {
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';
+  const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9', artifactPolicy: 'runtime-artifacts/v1',
+    sourceReadPolicy: 'studio-source-read/v1', contextPolicy: policy,
+    profile: { profileId: 'test', profileVersion: '1', providerFamily: 'openai-chat', compatibilityDigest: 'reuse/v1' },
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      contextSourceId: null, evidenceTools: ['run_command'], workspaceScopePath: 'module.js' },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'read_command_output', recoveryPolicy: 'safe-read/v1' }), ...artifactToolDefinitions()],
+  });
+  Object.assign(snapshot, { goal: objective, workspaceRevision: 'newer', checkpointWorkspaceRevision: 'newer',
+    workspaceDirtySinceCheckpoint: false, verification: { status: 'failed', workspaceDependency: 'required',
+      contractRevision: config.contract.revision, workspaceRevision: 'newer',
+      checks: [{ status: 'failed', repairable: true, verificationMethod: 'deterministic', verifierId: verifierRef, evidenceRefs: ['receipt'] }] } });
+  const current = workspaceAcceptanceCallId(snapshot, command, digest);
+  const pair = (callId, name, args, content) => [
+    { role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: args }] },
+    { role: 'tool', callId, name, toolOutcome: 'ok', content: canonical(content) },
+  ];
+  const completed = (id, task, cmd = command) => pair(id, 'run_command', { command: cmd }, { command: cmd,
+    task_id: task, backend: 'sandbox/local_process', status: 'failed', exit_code: 1, evidence_incomplete: false });
+  const page = (id, task, flags = {}) => pair(id, 'read_command_output', { task_id: task }, {
+    ok: true, task_id: task, status: 'failed', exit_code: 1, evidence_incomplete: false, output_may_be_truncated: false,
+    stdout: id.repeat(400), stderr: 'diagnostic tail', stdout_cursor: id.length * 400, stderr_cursor: 15, ...flags,
+  });
+  const historical = page('historical-output', 'old-task'), pending = page('incomplete-page', 'old-task', { evidence_incomplete: true });
+  const extra = page('unrelated-output', 'other-task'), reread = page('fresh-older-output', 'old-task');
+  const recent = page('current-output', 'current-task');
+  const check = { role: 'user', kind: 'verification_observation', content: 'The current workspace check failed at line 42.' };
+  snapshot.messages.push(...completed('old-acceptance', 'old-task'), ...historical, ...pending,
+    ...completed('unrelated-command', 'other-task', 'npm run lint'), ...extra,
+    ...completed(current, 'current-task'), check, ...recent, ...reread);
+  const before = structuredClone(snapshot);
+  const project = sourceReuseProjector(snapshot, config, digest);
+  const view = project(snapshot.messages);
+  const get = (list, id) => list.find(message => message.callId === id);
+  const replaced = JSON.parse(get(view, 'historical-output').content);
+  assert.equal(replaced.type, 'earlier_acceptance_output');
+  assert.equal(replaced.task_id, 'old-task');
+  assert.match(replaced.tail, /diagnostic tail$/);
+  assert.ok(get(view, 'historical-output').content.length < 1000);
+  for (const [_, message] of [pending, extra, recent, reread]) assert.deepEqual(get(view, message.callId), message);
+  assert.deepEqual(snapshot, before);
+  validateContextMessages(view);
+  const withoutCheck = snapshot.messages.filter(message => message !== check);
+  assert.deepEqual(project(withoutCheck), withoutCheck);
+  const withoutCurrent = snapshot.messages.filter(message => message.callId !== current && !message.toolCalls?.some(call => call.callId === current));
+  assert.deepEqual(project(withoutCurrent), withoutCurrent);
+  const stale = { ...snapshot, workspaceRevision: 'unverified' };
+  assert.deepEqual(sourceReuseProjector(stale, config, digest)(snapshot.messages), snapshot.messages);
 });
 test('omitted historical bodies are not inspected by the per-view source index',()=>{
   const f=setup(),message=f.pairs[1][1],body=message.content;let visits=0;

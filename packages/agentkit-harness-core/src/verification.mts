@@ -36,7 +36,7 @@ function executorWorkspaceCommand(config: RunConfiguration): string | null {
     ? verifier.executorCommand ?? null : null;
 }
 
-function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
   if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null
     || required.length !== 1 || required[0]!.verifierRef !== binding.verifierRef
@@ -106,7 +106,7 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
       && check.evidenceRefs?.length)
     || !tool
     || config.contract.allowedToolNames !== null && !config.contract.allowedToolNames.includes('run_command')) return null;
-  const callId = 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
+  const callId = workspaceAcceptanceCallId(snapshot, command, digest);
   if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
   const acceptance = { callId, name: 'run_command', arguments: { command } };
   const reserve = config.limits.finalizationReserveWallMs;
@@ -118,6 +118,11 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
   if (config.limits.maxWallMs - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
   const bounded = { ...acceptance, arguments: { command, timeout } };
   return toolInputRejection(tool, bounded) ? acceptance : bounded;
+}
+
+export function workspaceAcceptanceCallId(snapshot: Pick<RunSnapshot, 'goalRevision' | 'workspaceRevision'>,
+  command: string, digest: (value: unknown) => string): string {
+  return 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
 }
 
 export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {

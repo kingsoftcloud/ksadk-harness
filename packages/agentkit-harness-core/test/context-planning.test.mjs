@@ -938,3 +938,41 @@ for (const scenario of ['workspace-repair', 'suffix', 'unbound', 'uncertified'])
     assert.equal(state.messages.find(message => message.kind === fragment.kind).content, original);
   });
 }
+
+test('a short interrupted diagnosis only carries forward for the currently failed workspace check', async t => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { snapshot, config } = setup(t, {
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix target.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
+    tools: [tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+  });
+  const diagnosis = 'The parser ends the object at the end of a string.';
+  const unfinished = ' Next I will replace';
+  const original = diagnosis + unfinished;
+  const fragment = { role: 'assistant', kind: 'continuation_fragment', content: original, continuationResponseId: 'turn-7' };
+  const observation = { role: 'user', kind: 'continuation_observation', content: 'Continue the remaining work.',
+    continuationResponseId: fragment.continuationResponseId, continuationMode: 'task_resume', continuationFragmentDigest: digest(original) };
+  const checked = { role: 'user', kind: 'verification_observation', content: 'Recorded check: expected 14, got 8.' };
+  const current = { ...snapshot, workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
+    verificationToolCalls: snapshot.usage.toolCalls,
+    verification: { status: 'failed', workspaceDependency: 'required', workspaceRevision: 'v1', contractRevision: config.contract.revision,
+      checks: [{ id: 'test', status: 'failed', repairable: true, verifierId: verifierRef, verificationMethod: 'deterministic', evidenceRefs: ['receipt'] }] },
+    messages: [...snapshot.messages, checked, fragment, observation] };
+  const counters = { countRequest: async (messages, tools) => count(messages, tools), countText: async text => Math.ceil(text.length / 4) };
+  const laterGuidance = { role: 'user', kind: 'guidance', content: 'The task has changed.' };
+  for (const [state, retained] of [[current, true], [{ ...current, workspaceRevision: 'v2' }, false],
+    [{ ...current, messages: [...current.messages, laterGuidance] }, false]]) {
+    const result = await planNativeContext(state, config, config.tools, counters, digest, false, false);
+    assert.equal(result.action, 'ready', result.reason);
+    assert.equal(result.admission.maxOutputTokens, config.profile.maxOutputTokens);
+    const view = result.messages.find(message => message.kind === fragment.kind);
+    assert.equal(view.content.includes(diagnosis), retained);
+    assert.equal(view.content.includes(unfinished), false);
+    if (retained) assert.match(view.content, /Unverified diagnosis.*No action from the interrupted response was applied/s);
+    assert.equal(state.messages.find(message => message.kind === fragment.kind).content, original);
+  }
+});

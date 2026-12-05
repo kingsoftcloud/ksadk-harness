@@ -19,7 +19,7 @@ import { currentInstructionContribution, hostInstructionContribution } from './c
 import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
 import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
 
 export interface ContextCounters {
@@ -36,8 +36,23 @@ export const contextMessageRef = (message: Message, index: number, digest: (valu
 
 function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string) {
   const retired = new Map<string, string>();
+  let currentDraft: { id: string; content: string } | undefined;
   if (config.outputRecoveryPolicy === 'response-boundary/v9' && config.hostVerification?.workspaceScopePath
     && boundWorkspaceReceiptDelivery(snapshot, config)) {
+    const canRetainDiagnosis = !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
+      && snapshot.verificationToolCalls === snapshot.usage.toolCalls
+      && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length
+      && !snapshot.executionRoutingTakeover?.pending && snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId;
+    let afterCheck = -1;
+    if (canRetainDiagnosis) {
+      for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+        const message = snapshot.messages[index]!;
+        if (message.role === 'user' && message.kind === 'verification_observation' && !message.history) {
+          afterCheck = index;
+          break;
+        }
+      }
+    }
     for (let index = 1; index < snapshot.messages.length; index++) {
       const fragment = snapshot.messages[index - 1]!, observation = snapshot.messages[index]!;
       const id = fragment.continuationResponseId;
@@ -47,7 +62,17 @@ function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, di
         || observation.continuationMode !== 'task_resume' || observation.continuationResponseId !== id
         || observation.continuationFragmentDigest !== digest(fragment.content)) continue;
       retired.set(id, fragment.content);
+      // Brief visible diagnoses can help the next inference reuse work. Only
+      // keep the latest one after the current check, and only complete prose.
+      if (afterCheck < 0 || index - 1 <= afterCheck) continue;
+      currentDraft = undefined;
+      if (fragment.content.length > 512 || fragment.content.includes('```')) continue;
+      const end = [...fragment.content.matchAll(/[。！？]|[.!?](?=\s|$)/gu)].at(-1);
+      if (end !== undefined) currentDraft = { id, content: fragment.content.slice(0, end.index + 1) };
     }
+    if (afterCheck >= 0 && snapshot.messages.slice(afterCheck + 1).some(message => message.role === 'tool'
+      || message.role === 'user' && (message.inputId !== undefined || !message.kind
+        || message.kind === 'user_input' || message.kind === 'guidance'))) currentDraft = undefined;
   }
   // This affects the counted request only. The original fragment remains
   // visible in the journal, and sealed response suffixes keep their text.
@@ -55,6 +80,9 @@ function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, di
     if (message.role !== 'assistant' || message.kind !== 'continuation_fragment' || !message.continuationResponseId
       || retired.get(message.continuationResponseId) !== message.content) return message;
     const { providerReplay: _replay, replayToolIds: _ids, providerReplayProjection: _projection, ...visible } = message;
+    if (message.continuationResponseId === currentDraft?.id) return { ...visible,
+      content: 'Unverified diagnosis from the interrupted repair attempt: ' + currentDraft.content
+        + '\nCheck it against the current source and verification evidence. If it fits, make one small in-place repair for the first reported failure. No action from the interrupted response was applied.' };
     return { ...visible, content: 'The previous workspace repair attempt reached the output limit before completing an action. Continue from the current workspace and the committed verification receipts.' };
   }) : messages;
 }

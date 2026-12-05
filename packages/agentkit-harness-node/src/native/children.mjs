@@ -17,7 +17,7 @@ import { CHILD_CAPABILITY_POLICY, admitChildCapabilities } from './child-capabil
 import { createNativeWorkspaceInstructions, nativeWorkspaceInstructionTimeoutRecovery } from './workspace-instructions.mjs';
 import { nativeWorkspaceContextBinding, validateNativeWorkspaceContext } from './workspace-context.mjs';
 import { nativeInstructionTouches } from './instruction-context.mjs';
-import { passingExecutorCommand } from './engine-verification.mjs';
+import { observedExecutorCommand } from './engine-verification.mjs';
 
 export const STUDIO_NATIVE_CHILD_CONTRACT = 'agentkit.studio-native-children/v2';
 export const STUDIO_NATIVE_CHILD_SKILLS_CONTRACT = 'agentkit.studio-child-borrowed-skills/v1';
@@ -198,7 +198,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     const { role, deliveryMode } = configuration.childOwnerBinding;
     const run = parent.snapshot, parentConfig = parent.configuration;
     const allowed = (run.taskContract ?? parentConfig.contract).allowedToolNames;
-    if (role !== 'routemind-executor' || deliveryMode !== 'foreground' || snapshot.phase !== 'completed'
+    if (role !== 'routemind-executor' || deliveryMode !== 'foreground' || !['completed', 'failed'].includes(snapshot.phase)
       || !boundWorkspaceReceiptDelivery(run, parentConfig)
       || !parentConfig.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly
         && tool.approvalPolicy === undefined && !tool.hostApprovalRequired)
@@ -211,9 +211,14 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     if (!expectedBinding) return null;
     try {
       const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
-      const receipt = passingExecutorCommand(child, run.goal, routedLeadCommand(run.goal), bound.root);
-      const diff = receipt && fileWorkspaces.files.reviewTextChange(bound.workspace, path, snapshot.workspaceRevision);
-      return diff ? { path, diff, child_check: receipt, instruction:
+      const receipt = observedExecutorCommand(child, run.goal, routedLeadCommand(run.goal), bound.root);
+      if (!receipt) return null;
+      const diff = fileWorkspaces.files.reviewTextChange(bound.workspace, path, snapshot.workspaceRevision);
+      if (!diff) return null;
+      if (receipt.exit_code !== 0) return { path, child_check: receipt, instruction:
+        'The declared check failed on the isolated child revision. The parent still has its own workspace. '
+        + 'Use the failure evidence to make the next scoped correction and verify the parent revision.' };
+      return snapshot.phase === 'completed' ? { path, diff, child_check: receipt, instruction:
         'This is the actual isolated patch and its child check receipt. Review the patch here; reading the parent file cannot show the proposed changes. '
         + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' } : null;
     } catch { return null; }

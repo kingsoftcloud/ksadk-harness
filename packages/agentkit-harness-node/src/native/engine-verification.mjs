@@ -155,7 +155,7 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
   return { calls: ordered, context, unknownDeclaredCommand };
 }
 
-export function passingExecutorCommand(record, goal, command, workspaceRoot) {
+export function observedExecutorCommand(record, goal, command, workspaceRoot) {
   const revision = record.snapshot.workspaceRevision;
   const { calls, unknownDeclaredCommand } = verificationEvidence(record, {
     verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null,
@@ -167,7 +167,10 @@ export function passingExecutorCommand(record, goal, command, workspaceRoot) {
       && resolve(workspaceRoot, args.cwd ?? '.') === workspaceRoot
       && capturedCommandRevision(entry) === revision;
   });
-  return latest?.content.exit_code === 0 ? { command, workspace_revision: revision, event_id: latest.eventId } : null;
+  if (!latest) return null;
+  const { exit_code, failedChecks, numericMismatches } = latest.content;
+  return { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
+    ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) };
 }
 
 function passedCommandCheckpoint(request, definition, workspaceRevision) {

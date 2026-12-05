@@ -25,6 +25,7 @@ export interface ContextCounters {
   countRequest(messages: Message[], tools: ToolDefinition[], purpose: 'task' | 'compaction' | 'delivery_review', maxOutputTokens: number): Promise<number>;
   countText(text: string): Promise<number>;
   countMessage?(message: Message): Promise<number>;
+  confirmReadViews?: (views: import('./contracts.mjs').WorkspaceReadView[]) => Promise<boolean>;
 }
 const emptyState = (): ContextPlanningState => ({ history: null, compaction: null, compactions: 0,
   compactionsWithoutProgress: 0, progressDigest: null, lastModelCall: 0 });
@@ -359,8 +360,8 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   return best;
 }
 /** Fresh, bounded source identities are protected before applying token ceilings. */
-function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration,
-  groups: number[][], indexes: number[], refs: string[]): number[][] {
+async function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration,
+  groups: number[][], indexes: number[], refs: string[], confirmReadViews?: ContextCounters['confirmReadViews']): Promise<number[][]> {
   const limit = config.contextPolicy!.readWorkingSetCount;
   if (!limit) return [];
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
@@ -373,14 +374,30 @@ function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, co
   const staleHistory = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
     || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
   const seen = new Set<string>(), selected: number[][] = [];
+  const recheck: { group: number[]; identities: string[]; views: import('./contracts.mjs').WorkspaceReadView[] }[] = [];
   for (const group of [...groups].reverse()) {
     if (seen.size >= limit) break;
     const observation = sourceWorkingSetGroup(group.map(index => snapshot.messages[index]!), config.tools, snapshot.artifactRefs);
-    if (!observation || !observation.immutable
-      && (group[0]! <= lastMutation || group.some(index => staleHistory.has(refs[index]!)))) continue;
+    if (!observation) continue;
+    if (!observation.immutable && (group[0]! <= lastMutation || group.some(index => staleHistory.has(refs[index]!)))) {
+      const target = config.hostVerification?.workspaceScopePath;
+      if (confirmReadViews && target && recheck.length < limit
+        && observation.completeReads && observation.completeReads.every(view => view.path !== target))
+        recheck.push({ group, identities: observation.identities, views: observation.completeReads });
+      continue;
+    }
     const identities = new Set([...seen, ...observation.identities]);
     if (identities.size === seen.size || identities.size > limit) continue;
     for (const identity of observation.identities) seen.add(identity);
+    selected.push(group);
+  }
+  let checked = 0;
+  if (confirmReadViews) for (const { group, identities, views } of recheck) {
+    const next = new Set([...seen, ...identities]);
+    if (next.size === seen.size || next.size > limit || views.length > limit - checked) continue;
+    checked += views.length;
+    if (!await confirmReadViews(views)) continue;
+    for (const identity of identities) seen.add(identity);
     selected.push(group);
   }
   return selected;
@@ -700,7 +717,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const handoff = snapshot.executionRoutingTakeover?.pending;
   const preserveHandoffReads = Boolean(handoff?.limits);
   const workingSet = forceCompaction && !preserveHandoffReads ? []
-    : workingSetGroups(snapshot, state, config, groups, indexes, refs);
+    : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
+      preserveHandoffReads && !handoff?.returnToDefault ? counters.confirmReadViews : undefined);
   const firstRecoveryView = recoveryViewPending(snapshot, config);
   const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
   const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision

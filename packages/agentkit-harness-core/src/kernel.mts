@@ -1855,6 +1855,11 @@ export class NativeKernel {
           const tools = modelToolCatalog(snapshot, configuration, this.policies);
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
+            ...(this.ports.workspace?.confirmReadViews && snapshot.executionRoutingTakeover?.pending?.limits
+              ? { confirmReadViews: async views => {
+                try { return await this.ports.workspace!.confirmReadViews!({ ...context, views: copy(views) }); }
+                catch { context.signal.throwIfAborted(); return false; }
+              } } : {}),
             ...(counter.countMessage ? { countMessage: async (message: Message) => {
               context.signal.throwIfAborted(); assertBinding();
               const count = await counter.countMessage!({ ...context, profile: copy(configuration.profile), message: copy(message),

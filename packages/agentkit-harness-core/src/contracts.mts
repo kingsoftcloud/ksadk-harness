@@ -747,7 +747,12 @@ export interface WorkspaceObservationSubject {
 }
 export interface WorkspaceObservation { revision: string | null; changedPaths: string[]; status: 'ok' | 'unavailable'; reason: string | null;
   subject?: WorkspaceObservationSubject }
-export interface WorkspacePort { observe(request: PortContext & { subject?: WorkspaceObservationSubject }): Promise<WorkspaceObservation> }
+export interface WorkspaceReadView { path: string; content: string; lineNumbers: boolean }
+export interface WorkspacePort {
+  observe(request: PortContext & { subject?: WorkspaceObservationSubject }): Promise<WorkspaceObservation>;
+  /** Revalidates previously admitted complete text views without running a tool or granting write authority. */
+  confirmReadViews?(request: PortContext & { views: WorkspaceReadView[] }): Promise<boolean>;
+}
 /** Claim Host-admitted input only after its Native intent has been persisted. */
 export interface TurnInputMessage extends ToolContextMessage { retention?: 'persistent' | 'normal' }
 export interface TurnInputPort {

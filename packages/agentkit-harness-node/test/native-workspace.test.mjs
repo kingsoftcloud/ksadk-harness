@@ -27,6 +27,29 @@ function setup({ authorize, sessionId = 's1' } = {}) {
   return { base, workspaceRoot, stateDir, tools, call, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
+test('handoff confirms exact full views and rejects changed content', async t => {
+  const { tools, workspaceRoot, call, cleanup } = setup();
+  t.after(cleanup);
+  const file = join(workspaceRoot, 'check.js');
+  writeFileSync(file, 'const count = 4;\nconst expected = 8;\n');
+  const withLines = await call('read_workspace_file', { path: 'check.js' });
+  const withoutLines = await call('read_workspace_file', { path: 'check.js', include_line_numbers: false });
+  assert.equal(withLines.status, 'ok');
+  assert.equal(withLines.content.partial, false);
+  const views = [
+    { path: 'check.js', lineNumbers: true, content: withLines.content.content },
+    { path: 'check.js', lineNumbers: false, content: withoutLines.content.content },
+  ];
+  assert.equal(await tools.confirmReadViews({ sessionId: 's1', views }), true);
+  assert.equal(await tools.confirmReadViews({ sessionId: 'different', views }), false);
+  assert.equal(await tools.confirmReadViews({ sessionId: 's1', views: [{ ...views[0], path: '../other' }] }), false);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(tools.confirmReadViews({ sessionId: 's1', signal: controller.signal, views }), { name: 'AbortError' });
+  writeFileSync(file, 'const count = 5;\nconst expected = 8;\n');
+  assert.equal(await tools.confirmReadViews({ sessionId: 's1', views }), false);
+});
+
 test('definitions expose all ten tools with correct read-only and permission metadata', () => {
   const { tools, cleanup } = setup();
   try {

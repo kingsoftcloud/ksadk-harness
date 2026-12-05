@@ -1,4 +1,4 @@
-import type { ArtifactRef, Json, Message, ObjectValue, ToolDefinition } from './contracts.mjs';
+import type { ArtifactRef, Json, Message, ObjectValue, ToolDefinition, WorkspaceReadView } from './contracts.mjs';
 import { parseNativeJson } from './model-json.mjs';
 import { canonical } from './values.mjs';
 
@@ -10,12 +10,13 @@ const nonnegative = (value: Json | undefined): value is number => typeof value =
 /** Recognize already observed source data under sealed roles. This keeps context;
  * it cannot grant a reference, current-file coverage, or an edit precondition. */
 export function sourceWorkingSetGroup(messages: Message[], definitions: ToolDefinition[], artifacts: ArtifactRef[]):
-  { identities: string[]; immutable: boolean } | null {
+  { identities: string[]; immutable: boolean; completeReads?: WorkspaceReadView[] } | null {
   try {
     const declaration = messages[0], calls = declaration?.toolCalls;
     if (declaration?.role !== 'assistant' || !calls?.length || messages.length !== calls.length + 1
       || new Set(calls.map(call => call.callId)).size !== calls.length) return null;
     const identities = new Set<string>(), byName = new Map(definitions.map(definition => [definition.name, definition]));
+    const completeReads: WorkspaceReadView[] = [];
     let immutable = true;
     for (const [index, call] of calls.entries()) {
       const message = messages[index + 1]!, definition = byName.get(call.name), args = call.arguments;
@@ -63,6 +64,10 @@ export function sourceWorkingSetGroup(messages: Message[], definitions: ToolDefi
         if (object(range)) {
           if (!positive(range.start) || !positive(range.end) || range.end < range.start) return null;
           identities.add(canonical(['workspace', args.path, range.start, range.end]));
+          if (call.name === 'read_workspace_file' && content.partial === false && content.truncated === false
+            && range.start === 1 && range.end === content.total_lines
+            && (args.include_line_numbers === undefined || typeof args.include_line_numbers === 'boolean'))
+            completeReads.push({ path: args.path, content: content.content, lineNumbers: args.include_line_numbers !== false });
         } else if (range == null) identities.add(canonical(['workspace', args.path, null, null]));
         else return null;
       } else if (definition.contextRole === 'workspace_search') {
@@ -73,6 +78,7 @@ export function sourceWorkingSetGroup(messages: Message[], definitions: ToolDefi
         identities.add(canonical(['search', args]));
       } else return null;
     }
-    return identities.size ? { identities: [...identities], immutable } : null;
+    return identities.size ? { identities: [...identities], immutable,
+      ...(completeReads.length === calls.length ? { completeReads } : {}) } : null;
   } catch { return null; }
 }

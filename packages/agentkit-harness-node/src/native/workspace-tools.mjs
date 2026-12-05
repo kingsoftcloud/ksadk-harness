@@ -1237,6 +1237,34 @@ export function createNativeWorkspaceTools({
     }
   }
 
+  async function confirmReadViews({ sessionId, signal, views }) {
+    if (sessionId !== store.sessionId || !Array.isArray(views) || !views.length) return false;
+    try {
+      checkRootBoundary();
+      for (const view of views) {
+        signal?.throwIfAborted();
+        if (typeof view.path !== 'string' || typeof view.content !== 'string' || typeof view.lineNumbers !== 'boolean') return false;
+        const target = resolvePath(view.path);
+        if (relativeOf(target) !== view.path) return false;
+        const before = statSync(target, { bigint: true });
+        if (!before.isFile() || Number(before.size) > TWO_MB) return false;
+        const { text, error } = readWorkspaceText(target);
+        if (error) return false;
+        const after = statSync(target, { bigint: true });
+        if (resolvePath(view.path) !== target || before.dev !== after.dev || before.ino !== after.ino
+          || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.size !== after.size) return false;
+        const visible = splitlines(text).map((line, index) => view.lineNumbers ? `${index + 1} | ${line}` : line).join('\n');
+        if (visible !== view.content) return false;
+      }
+      checkRootBoundary();
+      signal?.throwIfAborted();
+      return true;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+  }
+
   /**
    * Compute a workspace revision by scanning the directory tree twice and
    * requiring the two captures to agree. A single scan would treat a file
@@ -1517,7 +1545,7 @@ export function createNativeWorkspaceTools({
       check();
     }
   }
-  return { definitions, execute, observe, recordReceipt, observeReceipt, repairWorkspace, recordRepairReceipt,
+  return { definitions, execute, observe, confirmReadViews, recordReceipt, observeReceipt, repairWorkspace, recordRepairReceipt,
     pendingConversationRewind: accepted => {
       const rows = checkpoints.pendingControlRows().filter(row => row.controlBinding && row.status !== 'failed'
         && !accepted.some(marker => marker.commandId === row.controlBinding.commandId && marker.requestDigest === row.controlBinding.requestDigest));

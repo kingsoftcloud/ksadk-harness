@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryRunStore, NativeKernel, canonical, contextMessageRef, emptyUsage, hookResult, planNativeContext, validateContextMessages } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
-import { digest, fixture, scope, tool } from './fixtures.mjs';
+import { acceptance, digest, fixture, scope, tool } from './fixtures.mjs';
 import { sourceWorkingSetGroup } from '../dist/source-working-set-group.mjs';
 
 const policy = overrides => ({ tokenizerId: 'fixture-counter', tokenizerDigest: 'fixture-count/v1', enabled: true,
@@ -731,4 +731,54 @@ test('a sealed handoff summary is fitted against the actual limit without droppi
   assert.ok(admitted.messages.some(message => message.callId === 'receipt-4'));
   validateContextMessages(admitted.messages);
   assert.equal(snapshot.messages.filter(message => message.role === 'tool').length, 5);
+});
+
+test('scoped takeover retains only budgeted complete support reads rechecked on this workspace', async t => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = setup(t, {
+    contract: { objective: 'Fix target.js.', acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+    contextPolicy: { keepRecentTokens: 20, budgetTiming: 'before-model/v1',
+      readWorkingSetCount: 6, readWorkingSetMaxTokens: 350, readWorkingSetTotalMaxTokens: 650 },
+  });
+  const read = (path, content, partial = false) => [
+    { role: 'assistant', content: '', toolCalls: [{ callId: path, name: 'read_workspace_file', arguments: { path } }] },
+    { role: 'tool', name: 'read_workspace_file', callId: path, toolOutcome: 'ok', content: canonical({
+      ok: true, path, content, partial, truncated: partial, total_lines: 1, read_range: { start: 1, end: 1 },
+    }) },
+  ];
+  const messages = [...snapshot.messages, ...read('kept.js', '1 | guard();'), ...read('changed.js', '1 | old();'),
+    ...read('fragment.js', '1 | partial();', true), ...read('target.js', '1 | before();'),
+    ...read('oversize.js', 'x'.repeat(2000)),
+    { role: 'assistant', content: '', toolCalls: [{ callId: 'edit', name: 'edit_workspace_file', arguments: { path: 'target.js' } }] },
+    { role: 'tool', name: 'edit_workspace_file', callId: 'edit', toolOutcome: 'ok', content: 'Edited' }];
+  const state = { ...snapshot, phase: 'compacting', workspaceRevision: 'edited', messages,
+    executionRoutingTakeover: { evaluated: 'trial', pending: { modelId: 'candidate', profileId: 'trial',
+      workspaceRevision: 'edited', goalRevision: snapshot.goalRevision, previousCompactions: 0,
+      previousContext: null, previousPhase: 'preparing_context', receiptKeys: [],
+      limits: { contextWindow: 2400, maxInputTokens: 1200, maxOutputTokens: 128, maxModelCalls: 6 } } } };
+  const checked = [];
+  const counters = {
+    countRequest: async (messages, tools) => count(messages, tools),
+    countText: async text => Math.ceil(text.length / 4),
+    countMessage: async message => Math.ceil(canonical(message).length / 4),
+    async confirmReadViews(views) {
+      checked.push(...views.map(view => view.path));
+      return views.every(view => view.path !== 'changed.js');
+    },
+  };
+  const plan = await planNativeContext(state, config, config.tools, counters, digest, true, true);
+  assert.equal(plan.action, 'compact', plan.reason);
+  assert.ok(checked.includes('kept.js') && checked.includes('changed.js'));
+  assert.ok(!checked.includes('target.js') && !checked.includes('fragment.js'));
+  const retained = plan.state.compaction.retainedRefs;
+  const refs = path => messages.flatMap((message, index) => message.callId === path || message.toolCalls?.some(call => call.callId === path)
+    ? [contextMessageRef(message, index, digest)] : []);
+  assert.ok(refs('kept.js').every(ref => retained.includes(ref)));
+  for (const omitted of ['changed.js', 'oversize.js', 'target.js', 'fragment.js'])
+    assert.ok(refs(omitted).every(ref => !retained.includes(ref)), omitted);
+  assert.equal(state.messages, messages);
 });

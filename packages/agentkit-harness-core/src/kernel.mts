@@ -23,6 +23,7 @@ import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming } from './verification.mjs';
+import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -1888,6 +1889,16 @@ export class NativeKernel {
             content: { code: 'pre_tool_hook_denied', executed: false } };
           const planDenied = this.policies.forRun(configuration).planning.planModeDenial(snapshot, configuration, call, definition);
           if (planDenied) return planDenied;
+          if (calls.length === 1 && !intent.payload.interaction && definition.workspaceChangePolicy === 'observed-command/v1'
+            && this.ports.workspace) {
+            const command = acceptanceReuseCommand(snapshot, configuration, call);
+            const reuse = command && acceptanceReceiptToReuse(this.store.load(snapshot.scope, snapshot.runId), call, command);
+            if (reuse) {
+              const current = await this.ports.workspace.observe(context).catch(() => null);
+              context.signal.throwIfAborted();
+              if (current && sameAcceptanceWorkspace(current, reuse)) return reuse;
+            }
+          }
           const sourceReadBudget = sourceReadBudgetFor(snapshot, configuration, call, this.digest);
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY && (definition.sourceObservationPolicy || call.name === 'ArtifactRead')
             && !sourceReadBudget) return { status: 'error' as const, content: { code: call.name === 'ArtifactRead'

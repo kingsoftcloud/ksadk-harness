@@ -93,6 +93,89 @@ test('a new workspace test receipt can checkpoint before delivery artifacts are 
   assert.equal(checkpointCandidate(withReceipt(testCall.arguments, { ...receipt, toolOutcome: 'uncertain' }), bound, digest), null);
 });
 
+for (const scenario of ['same revision', 'external change', 'different timeout', 'unconfirmed revision']) {
+  test(`acceptance receipt after restart: ${scenario}`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'native-acceptance-reuse-')), filename = join(directory, 'runs.sqlite');
+    let store = new SqliteRunStore(filename);
+    t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+    const verifierRef = 'engine.workspace-command-receipt';
+    const command = 'npm test', workspace = '/workspace';
+    const { config, snapshot } = fixture({
+      outputRecoveryPolicy: 'response-boundary/v9',
+      contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+        acceptance: [acceptance({ verifierRef })] },
+      hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+        evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+      limits: { verificationIdleToolCalls: 1 },
+      modelSurface: { contract: 'bound-model-surface/v1',
+        environment: { workspaceRoot: workspace, cwd: workspace, platform: 'linux', date: '2026-12-06',
+          commandCwd: workspace, commandBackend: 'local_process', environmentNames: [], supportsImages: false } },
+      tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false,
+        workspaceChangePolicy: 'observed-command/v1', parameters: { type: 'object', properties: {
+          command: { type: 'string' }, cwd: { type: 'string' }, timeout: { type: 'integer' },
+        }, required: ['command'], additionalProperties: false } })],
+    });
+    let modelCalls = 0, revision = 'v0';
+    const executed = [];
+    const ports = {
+      workspace: { async observe() {
+        return scenario === 'unconfirmed revision' && modelCalls >= 3 && executed.length === 1
+          ? { status: 'unavailable', revision: null, changedPaths: [], reason: 'inventory_unavailable' }
+          : { status: 'ok', revision, changedPaths: [], reason: null };
+      } },
+      tools: { async execute({ call }) {
+        executed.push(call.callId);
+        return { status: 'ok', content: { ok: true, task_id: 'task-' + call.callId, command,
+          backend: 'sandbox/local_process', status: 'failed', exit_code: 1, evidence_incomplete: false },
+          workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
+            status: 'captured', reason: null, revision } };
+      } },
+      model: { async generate(request) {
+        modelCalls++;
+        if (modelCalls === 2) return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 5000 };
+        if (modelCalls <= 3) {
+          if (modelCalls === 3 && scenario === 'external change') revision = 'v1';
+          return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'run_command',
+            callId: modelCalls === 1 ? 'original' : 'repeat', arguments: { command, cwd: modelCalls === 1 ? workspace : '.',
+              ...(modelCalls === 3 && scenario === 'different timeout' ? { timeout: 60 } : {}) } }] };
+        }
+        const receipt = JSON.parse(request.messages.find(message => message.role === 'tool' && message.callId === 'repeat').content);
+        assert.equal(receipt.code === 'workspace_acceptance_receipt_reused', scenario === 'same revision');
+        if (scenario === 'same revision') {
+          assert.equal(receipt.original_task_id, 'task-original');
+          assert.equal(receipt.executed, false);
+          assert.equal(receipt.exit_code, 1);
+        }
+        return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
+      } },
+      verification: { async verify(request) {
+        const original = store.load(scope, 'run');
+        const commandKey = original.receipts.findLast(receipt => receipt.result.results?.some(result =>
+          result.content?.backend === 'sandbox/local_process'))?.operationKey;
+        const evidence = original.events.find(event => event.kind === 'effect.settled' && event.payload.operationKey === commandKey);
+        assert.ok(evidence);
+        return verificationReport(request, { status: 'failed', reason: 'required_test_failed',
+          workspaceDependency: 'required', failureFingerprint: 'required_test_failed',
+          checks: [{ id: 'test', status: 'failed', verifierId: verifierRef, verifierVersion: '1',
+            verificationMethod: 'deterministic', evidenceRefs: [evidence.eventId], repairable: true, safeSummary: 'One required test failed.' }] });
+      } },
+    };
+    let kernel = new NativeKernel({ store, owner: 'first', digest, ports });
+    kernel.start(snapshot, config);
+    const waiting = await kernel.runUntilIdle(scope, 'run', { waitForRetry: false });
+    assert.ok(waiting.retryNotBefore > Date.now());
+    assert.equal(waiting.verification.status, 'failed');
+    assert.deepEqual(executed, ['original']);
+    store.close();
+    store = new SqliteRunStore(filename);
+    kernel = new NativeKernel({ store, owner: 'reopened', digest, ports, now: () => Date.now() + 60000 });
+    kernel.attach(scope, 'run', config);
+    await kernel.runUntilIdle(scope, 'run');
+    assert.equal(modelCalls, 4);
+    assert.deepEqual(executed, scenario === 'same revision' ? ['original'] : ['original', 'repeat']);
+  });
+}
+
 test('a fresh browser observation checkpoints each changed web revision once', () => {
   const { config, snapshot } = fixture({ workspaceObservationPolicy: { role: 'browser', pathSuffixes: ['.html'] } });
   const current = { ...snapshot, workspaceRevision: 'v2', workspaceDirtySinceCheckpoint: true,

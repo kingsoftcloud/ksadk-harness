@@ -174,7 +174,9 @@ function verificationEvidence(record, definition, goal, workspaceRevision, works
     if (!Array.isArray(admitted) || !Array.isArray(results) || admitted.length !== results.length) continue;
     for (let offset = 0; offset < admitted.length; offset++) {
       const call = admitted[offset], result = results[offset];
-      if (!tools.has(call.name) || !result || result.status === 'approval_required') continue;
+      if (!tools.has(call.name) || !result || result.status === 'approval_required'
+        || call.name === 'run_command' && result.content?.code === 'workspace_acceptance_receipt_reused'
+          && result.content.executed === false) continue;
       // A command-based verifier needs the exact admitted arguments and the
       // observed workspace revision, not model-authored output or a preview.
       const boundCommand = commandVerifier && call.name === 'run_command';

@@ -190,12 +190,19 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
     check(terminal(record.snapshot.phase) && record.snapshot.phase !== 'interrupted' && !unsafeReceipt(record), 'child_receipt_unavailable');
     const parent = store.load(record.configuration.childOwnerBinding.parent.scope, record.configuration.childOwnerBinding.parent.runId);
     const review = reviewChild?.(parent, record);
-    const content = {
+    let content = {
       child_run_id: record.snapshot.runId, status: record.snapshot.phase, outcome: record.snapshot.outcome,
       reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' };
-    const reviewed = review ? { ...content, workspace_review: review } : null;
-    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error',
-    content: reviewed && canonical(reviewed).length <= 8192 ? reviewed : content,
+    if (review) {
+      const reviewed = { ...content, workspace_review: review };
+      if (canonical(reviewed).length <= 8192) content = reviewed;
+      else {
+        // The isolated diff is the review input. The complete prose result still lives in the child journal.
+        const compact = { ...reviewed, result: '', result_truncated: true };
+        if (canonical(compact).length <= 8192) content = compact;
+      }
+    }
+    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error', content,
     resourceUsage: addUsage(record.snapshot.usage, record.snapshot.descendantUsage),
     ...(includeResponses && parent.configuration.childTaskPolicy === CHILD_TASK_POLICY
       ? { coordinatorResponses: responses(record, parent.snapshot.childResponseCursors) } : {}),

@@ -1531,7 +1531,8 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const passes of [false, true]) test(`a settled executor patch is checked before the next lead request (passes=${passes})`, async t => {
+for (const [passes, longResult] of [[false, false], [true, false], [true, true]])
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1540,7 +1541,7 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
   writeFileSync(join(workspace, 'smoke.test.cjs'), "require('node:assert/strict').equal(require('./solution.cjs'),42);");
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   let childRunId, parentCalls = 0, childCalls = 0;
-  let review;
+  let review, trimmedNarrative;
   const write = n => ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = ' + n + ';', overwrite: true }];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1', apiKey: async () => 'fixture' },
@@ -1564,6 +1565,7 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
           assert.equal(observation.childRunId, childRunId);
           assert.equal(observation.parentAcceptance, 'not_evaluated');
           review = delegate.workspace_review;
+          trimmedNarrative = delegate.result_truncated;
         }
         action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
           ['native_child_merge', { child_run_id: childRunId }],
@@ -1572,7 +1574,8 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
       }
       const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
       const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
-        function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : { content: 'Patch available.' };
+        function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : {
+          content: longResult ? 'Patch available. '.repeat(600) : 'Patch available.' };
       const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
         usage: { prompt_tokens: 10, completion_tokens: 5 } };
       return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -1606,6 +1609,7 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
     assert.match(review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 42;/);
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
+    assert.equal(trimmedNarrative === true, longResult);
   } else {
     assert.equal(review, undefined);
   }

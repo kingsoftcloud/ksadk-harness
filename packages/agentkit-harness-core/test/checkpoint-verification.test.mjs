@@ -406,7 +406,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   const { config, snapshot } = fixture({
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null },
+      evidenceTools: ['run_command'], contextSourceId: null, ...(requiredEdits === 2 ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, providerFamily },
     tools: ['read_workspace_file', 'edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
@@ -448,6 +448,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
           assert.equal(state.reasoningStallRetry, false);
           assert.equal(state.verification.status, 'failed');
           assert.equal(request.reasoningActionRecovery, true);
+          assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file', 'read_workspace_file']);
+          assert.deepEqual(request.tools[0].parameters.properties.path.enum, ['module.js']);
         }
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'repair-' + requests.length, name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };

@@ -159,6 +159,15 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
     && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
       || recoveryEditPaths(snapshot).length > 0) && workspaceReceiptRepairPending(snapshot, config);
 }
+function currentReasoningRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
+  return snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
+    && canRequestReasoningRepair(snapshot, config, config.tools) ? config.hostVerification?.workspaceScopePath : undefined;
+}
+
+function workspaceFileMutation(name: string): boolean {
+  return name === 'edit_workspace_file' || name === 'write_workspace_file';
+}
+
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
   if (policies.forRun(config).review.reviewPending(snapshot)) return policies.forRun(config).review.deliveryReviewTools(snapshot, config);
@@ -174,6 +183,12 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const executorEdit = executorTarget && tools.find(tool => tool.name === 'edit_workspace_file');
   if (executorTarget && executorEdit)
     return [{ ...executorEdit, parameters: workspacePathParameters(executorEdit, [executorTarget]) }];
+  const scopedRepairPath = currentReasoningRepairPath(snapshot, config);
+  if (scopedRepairPath) {
+    const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
+    if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
+      ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file' || tool.name === 'read_command_output'))];
+  }
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
@@ -222,7 +237,7 @@ export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration
     });
     return discoveryModelTools(snapshot, config, tools);
   }
-  if (firstScopedEditAfterCutoff(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
+  if (firstScopedEditAfterCutoff(snapshot, config) || currentReasoningRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
@@ -668,10 +683,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
       const executorTarget = firstScopedEditAfterCutoff(beforeCall, config);
-      const paths = executorTarget ? [executorTarget]
+      const scopedRepairPath = currentReasoningRepairPath(beforeCall, config);
+      const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
         : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
           ? recoveryEditPaths(beforeCall) : [];
-      if (paths.length && result.toolCalls.some(call => call.name === 'edit_workspace_file' && !paths.includes(String(call.arguments.path)))) {
+      if (paths.length && result.toolCalls.some(call => (call.name === 'edit_workspace_file'
+        || scopedRepairPath && workspaceFileMutation(call.name)) && !paths.includes(String(call.arguments.path)))) {
         const errors = snapshot.modelErrors + 1;
         return { ...base, pendingTools: [], modelErrors: errors, phase: errors > config.profile.maxRetries ? 'paused' : 'preparing_context',
           context: { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,

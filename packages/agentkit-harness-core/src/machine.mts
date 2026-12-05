@@ -79,16 +79,20 @@ export function initialPlanMessages(snapshot: RunSnapshot, config: RunConfigurat
     : 'First give a concise step-by-step execution plan for the current user request. Tools are unavailable in this step. The next step will execute the plan.';
   return [{ role: 'system', content: instruction }, ...messages];
 }
-// A file mentioned only as evidence (e.g. in the acceptance command) is
-// not an edit target. Ambiguous prose keeps the normal tool admission.
-export function namedRepairTarget(snapshot: RunSnapshot, path: unknown): path is string {
+// A path named only in acceptance evidence does not establish edit scope.
+export function explicitRepairTargets(goal: string): string[] {
+  const targets = new Set<string>();
+  for (const line of goal.split(/\r?\n/)) {
+    const match = /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+|fix\s+)\s*[`"]?([^\s`"，。,;；]+?)[`"]?(?:[。.]?$|[，；;])/i.exec(line.trim());
+    if (match?.[1]) targets.add(match[1]);
+  }
+  return [...targets];
+}
+
+export function namedRepairTarget(snapshot: Pick<RunSnapshot, 'goal' | 'workspaceModifiedPaths'>, path: unknown): path is string {
   if (typeof path !== 'string' || !path || path.startsWith('/') || path.includes('\\')
     || path.split('/').some(part => !part || part === '.' || part === '..')) return false;
-  const targets = [];
-  for (const line of snapshot.goal.split(/\r?\n/)) {
-    const match = /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+|fix\s+)\s*[`"]?([^\s`"，。,;；]+?)[`"]?(?:[。.]?$|[，；;])/i.exec(line.trim());
-    if (match?.[1]) targets.push(match[1]);
-  }
+  const targets = explicitRepairTargets(snapshot.goal);
   return targets.length ? targets.includes(path) : snapshot.workspaceModifiedPaths.includes(path);
 }
 /** One repair inference after the recovery view fetched a source named in the goal.

@@ -1,6 +1,7 @@
 import { CONTEXT_CONTRIBUTION_CONTRACT, canonical, invariant } from '@kingsoftcloud/agentkit-harness-core';
 import { redactDiagnosticText } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { resolve } from 'node:path';
+import { hasUnsafeChildReceipt } from './owned-child.mjs';
 
 export const ENGINE_VERIFICATION = 'agentkit.engine-verification/v1';
 export const ENGINE_COMMAND_VERIFIER = 'engine.workspace-command-receipt';
@@ -71,6 +72,7 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
   // Give the host evidence for commands named in the original task even
   // after a long run. The host still owns command, cwd and revision matching.
   const namedCommands = commandVerifier ? new Set(Array.from(goal.matchAll(/`([^`\r\n]{1,1024})`/g), match => match[1].trim())) : null;
+  if (definition.executorCommand) namedCommands?.add(definition.executorCommand);
   let available = EVIDENCE_BYTES, contextSeen = false;
   const append = (target, item) => {
     const size = Buffer.byteLength(canonical(item));
@@ -155,11 +157,12 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
   return { calls: ordered, context, unknownDeclaredCommand };
 }
 
-export function observedExecutorCommand(record, goal, command, workspaceRoot) {
+export function observedExecutorCommand(record, command, workspaceRoot) {
+  if (!command || hasUnsafeChildReceipt(record)) return null;
   const revision = record.snapshot.workspaceRevision;
   const { calls, unknownDeclaredCommand } = verificationEvidence(record, {
-    verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null,
-  }, goal, revision);
+    verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null, executorCommand: command,
+  }, '', revision);
   if (unknownDeclaredCommand || !revision) return null;
   const latest = calls.find(entry => {
     const args = entry.call.arguments;
@@ -171,6 +174,39 @@ export function observedExecutorCommand(record, goal, command, workspaceRoot) {
   const { exit_code, failedChecks, numericMismatches } = latest.content;
   return { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
     ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) };
+}
+
+/** The delegated check approves the isolated revision only. Parent publication
+ * and verification have their own authorization and evidence. */
+export function executorVerificationPort({ store, workspace, isolated, verifyScope, binding }) {
+  return {
+    available: configuration => canonical(configuration.hostVerification ?? null) === canonical(binding),
+    verify(request) {
+      const { candidate, contract, snapshot, scope, runId, signal } = request;
+      const item = contract.acceptance[0];
+      const command = binding.executorCommand;
+      signal.throwIfAborted();
+      const record = store.load(scope, runId);
+      const workspaceRevision = workspace.capture(request).revision;
+      const receipt = workspaceRevision && workspaceRevision === candidate.workspaceRevision
+        ? observedExecutorCommand(record, command, isolated.root) : null;
+      const [path] = snapshot.workspaceModifiedPaths;
+      const passed = receipt?.exit_code === 0 && snapshot.workspaceModifiedPaths.length === 1
+        && verifyScope(path, workspaceRevision);
+      const failed = receipt != null && receipt.exit_code !== 0;
+      signal.throwIfAborted();
+      const status = passed ? 'passed' : failed ? 'failed' : 'blocked';
+      const reason = 'executor_workspace_check_' + status;
+      const summary = failed
+        ? [reason, ...receipt.failed_checks, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
+      return { candidateId: candidate.candidateId, contractRevision: contract.revision, binding: candidate.binding,
+        workspaceRevision: candidate.workspaceRevision, workspaceDependency: 'required',
+        status: status === 'blocked' ? 'unverified' : status, reason,
+        checks: [{ id: item.id, status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
+          verificationMethod: item.verificationMethod, safeSummary: summary, repairable: failed,
+          evidenceRefs: passed || failed ? [receipt.event_id] : [] }] };
+    },
+  };
 }
 
 function passedCommandCheckpoint(request, definition, workspaceRevision) {

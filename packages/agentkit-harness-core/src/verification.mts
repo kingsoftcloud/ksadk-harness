@@ -28,11 +28,20 @@ export function routedLeadCommand(goal: string): string | undefined {
   return goal.trimEnd().split(/\r?\n/).at(-1)?.match(/^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`]+)`[。.]?$/i)?.[1];
 }
 
+function executorWorkspaceCommand(config: RunConfiguration): string | null {
+  const owner = config.childOwnerBinding, verifier = config.hostVerification;
+  return owner?.role === 'routemind-executor' && owner.deliveryMode === 'foreground'
+    && verifier?.verifierRef === workspaceCommandVerifier && verifier.verifierVersion === '3'
+    ? verifier.executorCommand ?? null : null;
+}
+
 function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
   if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null
     || required.length !== 1 || required[0]!.verifierRef !== binding.verifierRef
     || required[0]!.verifierVersion !== binding.verifierVersion || required[0]!.verificationMethod !== 'deterministic') return null;
+  const executorCommand = executorWorkspaceCommand(config);
+  if (executorCommand) return executorCommand;
   const lines = snapshot.goal.trim().split(/\r?\n/);
   const command = binding.verifierVersion === '2' && lines.length === 1 ? standaloneCommand.exec(lines[0]!)
     : binding.verifierVersion === '1' && !declaredCommand.test(lines.at(-2)?.trim() ?? '') ? declaredCommand.exec(lines.at(-1)!.trim()) : null;
@@ -87,7 +96,8 @@ export function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config:
   const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
   return config.contract.constraints.length === 0 && config.contract.finalSubmissionSchema === null
     && config.contract.finalOutputFormat === 'text'
-    && /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
+    && (executorWorkspaceCommand(config) !== null
+      || /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine));
 }
 
 export function boundWorkspaceReceiptDelivery(snapshot: RunSnapshot, config: RunConfiguration): boolean {

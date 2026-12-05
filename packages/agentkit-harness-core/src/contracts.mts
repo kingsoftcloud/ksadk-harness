@@ -152,6 +152,7 @@ export interface AcceptanceItem {
 export interface HostVerificationBinding {
   verifierRef: string; verifierVersion: string; bindingDigest: string;
   evidenceTools: string[]; contextSourceId: string | null;
+  executorCommand?: string;
 }
 export interface TaskContract {
   objective: string; revision: string; constraints: string[]; acceptance: AcceptanceItem[];

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canonical, configure, invariant, submissionOutputFormat, artifactToolDefinitions, isArtifactTool, toolDiscoveryDefinitions,
   TOOL_SEARCH, DEFERRED_TOOL_CALL, TODO_READ, TODO_WRITE, RESPOND_TO_COORDINATOR, CHILD_TASK_POLICY,
   COORDINATOR_RESPONSE_POLICY, todoToolDefinitions, coordinatorResponseDefinition,
-  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, boundWorkspaceReceiptDelivery, namedRepairTarget, routedLeadCommand } from '@kingsoftcloud/agentkit-harness-core';
+  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, boundWorkspaceReceiptDelivery, explicitRepairTargets, namedRepairTarget, routedLeadCommand } from '@kingsoftcloud/agentkit-harness-core';
 import { createNativeChildOwner, CHILD_ALLOCATION_POLICY, roleAllocationDefaults } from '@kingsoftcloud/agentkit-harness-node/native/child-owner';
 import { createNativeChildResultTools } from '@kingsoftcloud/agentkit-harness-node/native/child-readers';
 import { nativeChildModelSurface } from './child-model-surface.mjs';
@@ -17,7 +17,7 @@ import { CHILD_CAPABILITY_POLICY, admitChildCapabilities } from './child-capabil
 import { createNativeWorkspaceInstructions, nativeWorkspaceInstructionTimeoutRecovery } from './workspace-instructions.mjs';
 import { nativeWorkspaceContextBinding, validateNativeWorkspaceContext } from './workspace-context.mjs';
 import { nativeInstructionTouches } from './instruction-context.mjs';
-import { observedExecutorCommand } from './engine-verification.mjs';
+import { ENGINE_COMMAND_VERIFIER, executorVerificationPort, observedExecutorCommand } from './engine-verification.mjs';
 
 export const STUDIO_NATIVE_CHILD_CONTRACT = 'agentkit.studio-native-children/v2';
 export const STUDIO_NATIVE_CHILD_SKILLS_CONTRACT = 'agentkit.studio-child-borrowed-skills/v1';
@@ -193,6 +193,23 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
   const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
+  function executorVerificationBinding(parentConfig, isolated) {
+    const goal = parentConfig.contract.objective;
+    if (!isolated || !boundWorkspaceReceiptDelivery({ goal }, parentConfig)) return undefined;
+    const targets = explicitRepairTargets(goal);
+    const executorCommand = routedLeadCommand(goal);
+    if (targets.length !== 1 || !namedRepairTarget({ goal, workspaceModifiedPaths: [] }, targets[0])
+      || !executorCommand || executorCommand.trim() !== executorCommand || executorCommand.length > 1024) return undefined;
+    return { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'], contextSourceId: null,
+      bindingDigest: 'sha256:' + hash([parentConfig.hostVerification, executorCommand, targets[0], isolated.binding]), executorCommand };
+  }
+  function executorVerifier(parentConfig, workspace, isolated, binding) {
+    const target = explicitRepairTargets(parentConfig.contract.objective)[0];
+    return executorVerificationPort({ store, workspace, isolated, binding, verifyScope(path, revision) {
+      if (path !== target) return false;
+      try { return !!fileWorkspaces.files.reviewTextChange(isolated.workspace, path, revision); } catch { return false; }
+    } });
+  }
   function reviewChild(parent, child) {
     const { snapshot, configuration } = child;
     const { role, deliveryMode } = configuration.childOwnerBinding;
@@ -211,7 +228,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     if (!expectedBinding) return null;
     try {
       const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
-      const receipt = observedExecutorCommand(child, run.goal, routedLeadCommand(run.goal), bound.root);
+      const receipt = observedExecutorCommand(child, routedLeadCommand(run.goal), bound.root);
       if (!receipt) return null;
       const diff = fileWorkspaces.files.reviewTextChange(bound.workspace, path, snapshot.workspaceRevision);
       if (!diff) return null;
@@ -264,6 +281,15 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         existing: Boolean(source), ...(source ? { expectedBinding: source.configuration.hostRecoveryBinding?.childWorkspace } : {}) }) : null;
       invariant(!source || !bound.isolatedWrite || source.configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
+      const foreground = args.background === false || request.call.name === 'native_delegate' && args.background !== true;
+      const parent = parentDeliveryReserve && role.name === 'routemind-executor' && foreground
+        && args.continuation_of === undefined && !output && !contract.acceptance?.length && available.commandResource
+        && bound.tools.some(tool => tool.name === 'run_command') ? store.authority(request.parent.scope, request.parent.runId) : null;
+      const executorBinding = parent && parent.snapshot.goal === parent.configuration.contract.objective
+        ? executorVerificationBinding(parent.configuration, isolated) : undefined;
+      if (executorBinding) contract.acceptance = [{ id: 'verify-executor-workspace', required: true,
+        verifierRef: executorBinding.verifierRef, verifierVersion: executorBinding.verifierVersion,
+        verificationMethod: 'deterministic', description: 'Run the original required check on the isolated implementation.' }];
       const childContext = source ? source.configuration.hostRecoveryBinding?.workspaceContext
         : workspaceContext ? nativeWorkspaceContextBinding(isolated?.root ?? workspaceContext.workspaceRoot,
           { instructionRoots: workspaceContext.instructionSource.globalRoots }) : undefined;
@@ -293,7 +319,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(childSkills ? { inheritedSkills: childSkills } : {}),
         ...(isolated ? { childWorkspace: isolated.binding } : {}),
         ...(executionResource ? { childExecutionResource: executionResource } : {}),
-        ...(parentOutputDigest ? { parentOutputDigest } : {}) });
+        ...(parentOutputDigest ? { parentOutputDigest } : {}),
+        ...(executorBinding ? { executorBinding } : {}) });
       const ports = bindTools({ scope: child, store, sessionId: request.childSessionId,
         expectedHostBindingDigest: hostBindingDigest,
         toolNames: gatewayToolNames(bound.tools, artifactPolicy, bound.toolDiscoveryPolicy, childTaskPolicy),
@@ -302,10 +329,12 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(bound.mcpBinding ? { mcpBinding: bound.mcpBinding } : {}),
         ...(isolated ? { workspaceRoot: isolated.root, workspaceBinding: isolated.binding } : {}),
         ...(executionResource ? { executionResource } : {}) });
-      const verification = await verificationFactory({ scope: child, sessionId: request.childSessionId,
-        ...(isolated ? { workspaceRoot: isolated.root } : {}) });
+      const verification = executorBinding ? executorVerifier(parent.configuration, ports.workspace, isolated, executorBinding)
+        : await verificationFactory({ scope: child, sessionId: request.childSessionId,
+          ...(isolated ? { workspaceRoot: isolated.root } : {}) });
       request.signal.throwIfAborted();
       return { scope: child, configuration: configure({ profile: bound.model.profile, contextPolicy: bound.model.contextPolicy,
+        ...(executorBinding ? { hostVerification: executorBinding } : {}),
         ...(instructionSource ? { contextSources: [instructionSource.source], inputPolicy: 'before-first-model/v1' } : {}),
         ...(modelSurface ? { modelSurface: nativeChildModelSurface(modelSurface, { workspaceRoot: isolated?.root,
           supportsImages: bound.model.supportsImages, tools: bound.tools }) } : {}),
@@ -363,6 +392,11 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         role, existing: true, expectedBinding: configuration.hostRecoveryBinding?.childWorkspace }) : null;
       invariant(!bound?.isolatedWrite || configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
+      const executorBinding = configuration.hostVerification?.executorCommand
+        ? executorVerificationBinding(parent.configuration, isolated) : undefined;
+      invariant(!configuration.hostVerification?.executorCommand
+        || canonical(executorBinding ?? null) === canonical(configuration.hostVerification),
+        'studio_native_executor_verification_binding_changed');
       const childContext = configuration.hostRecoveryBinding?.workspaceContext;
       validateInstructionWorkspace(childContext, isolated, workspaceContext);
       const instructionSource = childContext ? createNativeWorkspaceInstructions(childContext,
@@ -423,7 +457,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
           ...(childSkills ? { inheritedSkills: childSkills } : {}),
           ...(isolated ? { childWorkspace: isolated.binding } : {}),
           ...(executionResource ? { childExecutionResource: executionResource } : {}),
-          ...(parentOutputDigest ? { parentOutputDigest } : {}) }), 'studio_native_child_restore_binding_changed');
+          ...(parentOutputDigest ? { parentOutputDigest } : {}),
+          ...(executorBinding ? { executorBinding } : {}) }), 'studio_native_child_restore_binding_changed');
       const restoredPorts = bindTools({ scope: identity.scope, store, sessionId: identity.sessionId,
         expectedHostBindingDigest: configuration.hostBindingDigest,
         toolNames: gatewayToolNames(bound.tools, artifactPolicy, bound.toolDiscoveryPolicy, childTaskPolicy),
@@ -436,8 +471,9 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(artifactPolicy ? { artifacts: await artifactFactory(identity.scope) } : {}),
         model: bound.model.model, ...instructionPorts(instructionSource, { context: bound.model.context,
           input: restoredPorts.input, store, scope: identity.scope, sessionId: identity.sessionId, tools: bound.tools }),
-        verification: await verificationFactory({ scope: identity.scope, sessionId: identity.sessionId,
-          ...(isolated ? { workspaceRoot: isolated.root } : {}) }) };
+        verification: executorBinding ? executorVerifier(parent.configuration, restoredPorts.workspace, isolated, executorBinding)
+          : await verificationFactory({ scope: identity.scope, sessionId: identity.sessionId,
+            ...(isolated ? { workspaceRoot: isolated.root } : {}) }) };
     },
   });
   return { owner, contract: STUDIO_NATIVE_CHILD_CONTRACT, roles: structuredClone(roles),

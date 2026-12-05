@@ -1531,14 +1531,21 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails] of [[false, false, false], [true, false, false], [true, true, false], [false, false, true]])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails})`, async t => {
+for (const [passes, longResult, childFails, wrongCwd] of [
+  [false, false, false, false], [true, false, false, false], [true, true, false, false],
+  [false, false, true, false], [true, false, false, true],
+])
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
   const command = 'node --test smoke.test.cjs';
   writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 1;');
   writeFileSync(join(workspace, 'smoke.test.cjs'), "require('node:assert/strict').equal(require('./solution.cjs'),42);");
+  if (wrongCwd) {
+    mkdirSync(join(workspace, 'nested'));
+    writeFileSync(join(workspace, 'nested', 'smoke.test.cjs'), 'process.exit(0);');
+  }
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   let childRunId, parentCalls = 0, childCalls = 0;
   let review, trimmedNarrative;
@@ -1547,14 +1554,18 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1', apiKey: async () => 'fixture' },
     authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
     subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.', tools: ['read_workspace_file', 'write_workspace_file', 'run_command'],
-      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: 4 }],
+      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd ? 6 : 4,
+      ...(longResult ? { outputSchema: { type: 'object' } } : {}) }],
     async fetchImpl(url, options) {
       const child = url.includes('%3Aexecutor/');
       let action;
       if (child) {
         if (++childCalls === 1) action = ['read_workspace_file', { path: 'solution.cjs' }];
         else if (childCalls === 2) action = write(passes ? 42 : 2);
-        else if (childCalls === 3) action = ['run_command', { command }];
+        else if (childCalls === 3) action = ['run_command', { command, ...(wrongCwd ? { cwd: 'nested' } : {}) }];
+        else if (wrongCwd && childCalls === 4) action = ['run_command', { command }];
+        else if (longResult) action = ['submit_final_output', { output: { summary: 'Patch available. '.repeat(600) } }];
+        else if (passes) assert.fail('A passing isolated revision does not require a final model call.');
         else if (childFails) return Response.json({ error: { message: 'Fixture provider rejected final reply.' } }, { status: 400 });
       } else {
         if (parentCalls === 1) {
@@ -1566,6 +1577,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           assert.equal(observation.childRunId, childRunId);
           assert.equal(observation.parentAcceptance, 'not_evaluated');
           if (childFails) assert.equal(delegate.status, 'failed');
+          if (passes && !longResult) assert.equal(delegate.outcome, 'verified');
           review = delegate.workspace_review;
           trimmedNarrative = delegate.result_truncated;
         }
@@ -1578,7 +1590,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
       const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
         function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : {
-          content: longResult ? 'Patch available. '.repeat(600) : 'Patch available.' };
+          content: 'Patch available.' };
       const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
         usage: { prompt_tokens: 10, completion_tokens: 5 } };
       return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -1613,6 +1625,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
+    assert.equal(childCalls, longResult || wrongCwd ? 4 : 3);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1623,7 +1636,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, ['write_workspace_file', 'run_command', ...(childFails ? [] : ['native_child_merge', 'run_command']),
+  assert.deepEqual(approvals, ['write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
+    ...(childFails ? [] : ['native_child_merge', 'run_command']),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
   assert.equal(parentCalls, passes ? 2 : 4);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
@@ -1631,4 +1645,6 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
   assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
     .map(event => event.payload.content.exit_code), passes || childFails ? [0] : [1, 0]);
+  assert.equal((await runtime.run('parent')).outcome, 'verified');
+  assert.equal(runtime.events('parent', 0).length, events.length);
 });

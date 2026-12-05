@@ -317,6 +317,12 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && verifier.evidenceTools.every(name => config.tools.some(tool => tool.name === name))
       && (verifier.contextSourceId === null || config.contextSources.some(source => source.sourceId === verifier.contextSourceId)),
     'invalid_host_verification_binding');
+    invariant(verifier.executorCommand === undefined || verifier.verifierRef === 'engine.workspace-command-receipt'
+      && verifier.verifierVersion === '3' && verifier.contextSourceId === null && verifier.evidenceTools.includes('run_command')
+      && typeof verifier.executorCommand === 'string' && /^[^`\r\n]{1,1024}$/.test(verifier.executorCommand)
+      && verifier.executorCommand.trim() === verifier.executorCommand
+      && (!config.childOwnerBinding || config.childOwnerBinding.role === 'routemind-executor'
+        && config.childOwnerBinding.deliveryMode === 'foreground'), 'invalid_executor_verification_binding');
   }
   invariant(config.initialPlanPolicy === undefined || config.initialPlanPolicy === 'plan-act-observe/v1',
     'invalid_initial_plan_policy');

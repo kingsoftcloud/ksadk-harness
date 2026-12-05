@@ -26,7 +26,7 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
@@ -932,6 +932,9 @@ export class NativeKernel {
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
+    const firstActionMs = routingReserve && idleModel && !responseContinuationPending(snapshot, configuration)
+      && this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
+      && modelRoom(snapshot, configuration) >= 2 ? takeoverFirstActionMs(snapshot, configuration, wallRemaining) : undefined;
     const allowWorkspaceRepair = taskRecovery ? workspaceRepairCanUseReserve(snapshot, configuration)
       : workspaceRepairInDeliveryWindow(snapshot, configuration);
     const normalReserve = (handoff || taskRecovery) && !allowWorkspaceRepair ? reserve : 0;
@@ -944,6 +947,7 @@ export class NativeKernel {
     let deadline = started + timeoutMs;
     let timeoutCode = wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
     let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(timeoutMs));
+    let firstActionDeadline = Infinity, producedVisibleOutput = false;
     const renewActivity = (event: ModelStreamEvent) => {
       if (!idleModel) return;
       const valid = event && typeof event.text === 'string' && (event.kind === 'activity'
@@ -952,10 +956,20 @@ export class NativeKernel {
       const now = this.monotonicNow();
       // Late progress cannot revive the expired attempt or its wall allowance.
       if (now >= deadline) { abort.abort(new NativeError(timeoutCode)); return; }
-      if (!taskRecovery && (event.kind === 'tool_delta' || event.kind === 'text' && event.text.trim())) routingReserve = 0;
-      const wallDeadline = wallBoundary();
-      deadline = Math.min(now + portTimeout, wallDeadline);
-      timeoutCode = wallDeadline <= now + portTimeout ? boundaryCode() : 'effect_timeout';
+      const producedAction = (event.kind === 'tool_delta' || event.kind === 'text') && !!event.text.trim();
+      if (!taskRecovery && producedAction) routingReserve = 0;
+      if (firstActionMs !== undefined) {
+        if (producedAction) {
+          producedVisibleOutput = true;
+          firstActionDeadline = Infinity;
+        } else if (!producedVisibleOutput && event.kind === 'thinking' && event.text.trim()) {
+          firstActionDeadline = started + firstActionMs;
+        }
+      }
+      const wallDeadline = wallBoundary(), hardDeadline = Math.min(wallDeadline, firstActionDeadline);
+      deadline = Math.min(now + portTimeout, hardDeadline);
+      timeoutCode = firstActionDeadline <= deadline ? 'routing_first_action_unavailable'
+        : wallDeadline <= deadline ? boundaryCode() : 'effect_timeout';
       clearTimeout(timer);
       timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(Math.max(0, deadline - now)));
     };
@@ -1468,6 +1482,15 @@ export class NativeKernel {
           phase: intent.payload.purpose === 'compaction' ? 'compacting' : 'preparing_context',
           diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
         facts.push({ kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey } });
+      } else if (code === 'routing_first_action_unavailable' && firstActionMs !== undefined && takeover && routing
+        && abort.signal.aborted && error === abort.signal.reason && !signal.aborted) {
+        raw = { code }; status = 'failed';
+        changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+          continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+          executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
+        facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
+          remainingMs: Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started))),
+          previousModelId: routing.modelId } });
       } else if (code === 'routing_summary_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };

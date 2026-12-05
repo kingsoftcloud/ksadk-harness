@@ -56,18 +56,32 @@ export function routingRateLimit(snapshot: RunSnapshot, result: ModelResult): Ro
   return { ...state, active: { ...active, rateLimitedAttempts: (active.rateLimitedAttempts ?? 0) + 1 } };
 }
 
-/** Keep enough time to act and verify if another takeover attempt spends
- * the same time on reasoning and returns without a usable action. */
+function cutoffReturnWindow(snapshot: RunSnapshot, config: RunConfiguration) {
+  const state = snapshot.executionRoutingTakeover, active = state?.active;
+  const limits = active?.limits;
+  if (!state || !active || active.budgetRunId !== snapshot.runId || state.pending || state.returnRequested
+    || state.cutoffReturnAttempted || !limits?.firstActionMs || !limits.deliveryReserveMs
+    || !canRequestReasoningRepair(snapshot, config, config.tools)) return;
+  const reserve = Math.max(limits.deliveryReserveMs, config.limits.finalizationReserveWallMs);
+  return { state, active, firstActionMs: limits.firstActionMs, repairWindow: reserve + limits.firstActionMs };
+}
+
+/** Bound the first attempt if a return still leaves time for a repair and recheck. */
+export function takeoverFirstActionMs(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number): number | undefined {
+  const window = cutoffReturnWindow(snapshot, config);
+  if (!window || window.active.startedModelCalls === undefined || !Number.isFinite(remainingMs)
+    || snapshot.usage.modelCalls !== window.active.startedModelCalls + (window.active.rateLimitedAttempts ?? 0) + 1
+    || remainingMs <= window.firstActionMs + window.repairWindow) return;
+  return window.firstActionMs;
+}
+
+/** Preserve a repair opportunity after a completed response with no usable action. */
 export function requestCutoffReturn(snapshot: RunSnapshot, config: RunConfiguration, result: ModelResult,
   remainingMs: number): RoutingTakeoverState | undefined {
-  const state = snapshot.executionRoutingTakeover, active = state?.active;
-  const limits = active?.limits, duration = result.transportObservation?.elapsedMs;
-  if (!state || !active || active.budgetRunId !== snapshot.runId || state.pending || state.returnRequested
-    || state.cutoffReturnAttempted || snapshot.phase !== 'preparing_context' || snapshot.reasoningStallRetry !== true
-    || !limits?.firstActionMs || !limits.deliveryReserveMs || duration === undefined
-    || !reasoningOnlyCutoff(result, true) || !canRequestReasoningRepair(snapshot, config, config.tools)) return;
-  const reserve = Math.max(limits.deliveryReserveMs, config.limits.finalizationReserveWallMs);
-  const repairWindow = reserve + limits.firstActionMs;
+  const window = cutoffReturnWindow(snapshot, config), duration = result.transportObservation?.elapsedMs;
+  if (!window || snapshot.phase !== 'preparing_context' || snapshot.reasoningStallRetry !== true
+    || duration === undefined || !reasoningOnlyCutoff(result, true)) return;
+  const { state, repairWindow } = window;
   if (remainingMs <= repairWindow || remainingMs >= duration + repairWindow) return;
   return { ...state, returnRequested: true, cutoffReturnAttempted: true };
 }

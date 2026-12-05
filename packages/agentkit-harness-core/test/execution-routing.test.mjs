@@ -7,7 +7,7 @@ import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, transition }
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
-import { requestCutoffReturn } from '../dist/execution-routing-takeover.mjs';
+import { requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
@@ -28,12 +28,19 @@ test('only a sealed pure-thinking cutoff increments the streak and faults do not
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, outputBoundary: 'tool-call/v1' }, 'partial-tool').pureCutoffsWithoutProgress, 0);
 });
 
-test('a slow cascade cutoff returns to the admitted default once and verifies the repair in the same run', async () => {
+const takeoverStreams = {
+  cutoff: 'a slow completed cascade cutoff returns once and verifies in the same run',
+  reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
+  action: 'a tool draft within the first action budget lets the takeover finish and verify',
+};
+for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
     evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' };
   const { config, snapshot } = fixture({ hostVerification: verifier,
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
+      streaming: true, streamTimeoutPolicy: 'idle/v1' },
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
       acceptance: [acceptance({ verifierRef })] },
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
@@ -46,7 +53,7 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
   const checks = (status, evidenceRefs = ['original-check']) => [{ id: config.contract.acceptance[0].id,
     verifierId: verifierRef, verifierVersion: '1', status, verificationMethod: 'deterministic', repairable: status !== 'passed',
     safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
-  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: 1,
+  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: stream === 'cutoff' ? 1 : 2,
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
@@ -68,6 +75,10 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
   assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 118_000), undefined);
   assert.equal(requestCutoffReturn({ ...afterCutoff, verification: null }, config, cutoff, 85_000), undefined);
   assert.equal(requestCutoffReturn(afterCutoff, config, { ...cutoff, outputBoundary: 'tool-call/v1' }, 85_000), undefined);
+  const firstClaim = { ...start, usage: { ...start.usage, modelCalls: active.startedModelCalls + 1 } };
+  assert.equal(takeoverFirstActionMs(firstClaim, config, 80_001), 25_000);
+  assert.equal(takeoverFirstActionMs(firstClaim, config, 80_000), undefined);
+  assert.equal(takeoverFirstActionMs({ ...firstClaim, verification: null }, config, 100_000), undefined);
 
   let clock = 0, revision = 'v1', routes = 0, summaries = 0, cutoffs = 0, defaultCalls = 0;
   const effects = [], checked = ['v1'];
@@ -80,7 +91,7 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
         async countText({ text }) { return Math.ceil(text.length / 4); },
         async countRequest({ messages }) { return 100 + Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4); } } },
       workspace: { async observe() { return { status: 'ok', revision, changedPaths: [] }; } },
-      model: { async generate(request) {
+      model: { async generate(request, emit) {
         if (request.purpose === 'compaction') {
           summaries++; assert.equal(request.routingModel, undefined);
           assert.equal(request.disableRoutingSummaryThinking, true);
@@ -88,7 +99,18 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
         }
         if (request.routingModel) {
           assert.equal(request.routingModel.modelId, 'slow-model');
-          if (cutoffs++ === 0) {
+          cutoffs++;
+          if (stream !== 'cutoff') {
+            emit({ kind: 'thinking', text: 'Considering the failed check' });
+            clock += 10_000;
+            emit(stream === 'action' ? { kind: 'tool_delta', text: '{"path":' } : { kind: 'activity', text: '' });
+            clock += stream === 'action' ? 53_000 : 16_000;
+            emit({ kind: 'activity', text: '' });
+            if (stream === 'reasoning') assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
+            return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
+              callId: stream === 'action' ? 'takeover-edit' : 'must-not-execute', arguments: { path: 'module.js' } }] };
+          }
+          if (cutoffs === 1) {
             return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
           }
@@ -106,6 +128,7 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
         if (call.name === 'read_workspace_file') return { status: 'ok', content:
           { ok: true, path: 'module.js', content: 'return 4;', partial: false, truncated: false } };
         if (call.name === 'edit_workspace_file') {
+          assert.equal(call.callId, stream === 'action' ? 'takeover-edit' : 'default-edit');
           revision = 'v2';
           return { status: 'ok', content: 'Changed', workspaceChangedPaths: ['module.js'] };
         }
@@ -132,14 +155,20 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
   assert.equal(result.verification.workspaceRevision, 'v2');
   assert.deepEqual(effects, ['read_workspace_file', 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
-  assert.equal(summaries, 1);
-  assert.equal(cutoffs, 2);
-  assert.equal(defaultCalls, 1);
+  assert.equal(summaries, stream === 'action' ? 0 : 1);
+  assert.equal(cutoffs, stream === 'cutoff' ? 2 : 1);
+  assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
   assert.equal(routes, 0);
-  assert.equal(result.executionRoutingTakeover.active, undefined);
-  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, true);
+  assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
+  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' ? undefined : true);
   const events = store.events(scope, 'run');
-  assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, 1);
+  assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
+  if (stream === 'reasoning') {
+    const returned = events.find(event => event.kind === 'routing.return_requested');
+    assert.equal(returned.payload.reason, 'first_action_window_exhausted');
+    assert.equal(returned.payload.remainingMs, 139_000);
+    assert.equal(result.diagnostics.providerUsageIncomplete, true);
+  }
 });
 
 test('a failed workspace receipt keeps the cutoff incident until verified progress', () => {

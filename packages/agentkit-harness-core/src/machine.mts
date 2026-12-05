@@ -641,8 +641,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
                 instruction: 'The whole batch was not executed. Complete definitions for the listed tools are loaded in the next request. Resubmit valid calls by their exact names; normal permissions and approvals still apply.' } : {}) }) }))] };
       }
       const routeRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
-        && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
-        && result.toolCalls.some(call => typeof call.arguments.path === 'string' && snapshot.workspaceModifiedPaths.includes(call.arguments.path));
+        && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;
       if ((recoveryViewPending(snapshot, config) || routeRepair) && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
         && result.toolCalls.length && result.toolCalls.every(call => call.name === 'read_workspace_file')
         && result.toolCalls.some(call => namedRepairTarget(snapshot, call.arguments.path))) {

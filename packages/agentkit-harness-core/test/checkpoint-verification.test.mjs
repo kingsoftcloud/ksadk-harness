@@ -441,6 +441,11 @@ test('after a stalled repair reads the named source, only its next inference foc
     executionRoutingTakeover: { active: { budgetRunId: failed.runId } } };
   assert.ok(reduceModel(takeover, read('module.js'), config, 0, 0, digest).context?.recoveryRepairRead);
   assert.equal(reduceModel(takeover, read('tests.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
+  const unchanged = { ...takeover, workspaceModifiedPaths: [],
+    goal: '修改范围：只改 module.js，可以局部编辑。\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`' };
+  assert.ok(reduceModel(unchanged, read('module.js'), config, 0, 0, digest).context?.recoveryRepairRead);
+  assert.equal(reduceModel(unchanged, read('tests.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
+
   const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const [edit] = advertisedTools(ready, config);

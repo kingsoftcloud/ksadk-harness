@@ -224,7 +224,7 @@ export function splitContextContinuity(continuity: ObjectValue): { fixed: Object
   }
   return { fixed: fixed as ObjectValue, current: current as ObjectValue };
 }
-const CONTINUITY_STATE = 'execution_continuity_state';
+export const CONTINUITY_STATE = 'execution_continuity_state';
 
 function latestContinuityState(messages: Message[]): Message | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {

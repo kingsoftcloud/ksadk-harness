@@ -22,13 +22,14 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
-import { executionContinuityView, nextContinuityState } from './context-planning.mjs';
+import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { reduceCoordinatorResponses } from './coordinator-response.mjs';
 import { RESULT_DELIVERY_POLICY } from './deliverables.mjs';
 import { validateModelTransport } from './model-transport.mjs';
 import { validateModelFailure } from './model-failure.mjs';
+import { toolInputRejection } from './tool-input.mjs';
 import { failedDeliveryCommands } from './delivery-command-checks.mjs';
 import { TODO_WRITE, isTodoCall } from './todos.mjs';
 
@@ -113,11 +114,12 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
     || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return [];
   const ids = read.callIds;
-  // A host todo reminder can be appended after the tool receipts, before any
-  // new inference. New user input and all other intervening messages still win.
+  // The host can append reminders and continuity data before inference. Keep
+  // the read binding across these frames, but not across new user input.
   let end = snapshot.messages.length;
   while (end > 0 && snapshot.messages[end - 1]!.role === 'user'
-    && snapshot.messages[end - 1]!.kind === 'todo_reminder' && !snapshot.messages[end - 1]!.history) end--;
+    && !snapshot.messages[end - 1]!.history && snapshot.messages[end - 1]!.inputId === undefined
+    && (snapshot.messages[end - 1]!.kind === 'todo_reminder' || snapshot.messages[end - 1]!.kind === CONTINUITY_STATE)) end--;
   if (end <= ids.length) return [];
   const receipts = snapshot.messages.slice(end - ids.length, end);
   const turn = snapshot.messages[end - ids.length - 1];
@@ -183,10 +185,21 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
     || snapshot.context.takeoverSourceRead === active.compactionDigest
     || toolErrorStreakExhausted(snapshot) || policies.forRun(config).review.reviewPending(snapshot)) return null;
   const path = currentScopedRepairPath(snapshot, config);
-  if (!path || !namedRepairTarget(snapshot, path) || !advertisedTools(snapshot, config, policies)
-    .some(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read')) return null;
-  const call = { callId: 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24),
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  if (!path || !namedRepairTarget(snapshot, path) || !reader) return null;
+  let call: ToolCall = { callId: 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24),
     name: 'read_workspace_file', arguments: { path } };
+  // Reserve a bounded plain-source view. Line-number prefixes can turn a
+  // target near the normal preview limit into a partial read. The handoff
+  // still counts the actual wire input before issuing a model request.
+  const properties = reader.parameters.properties;
+  if (properties && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'include_line_numbers')) {
+    const maxChars = Math.min(active.limits?.maxInputTokens ?? 0, 24_000);
+    const plain = { ...call, arguments: { path, include_line_numbers: false,
+      ...(maxChars > 20_000 && Object.hasOwn(properties, 'max_chars') ? { max_chars: maxChars } : {}) } };
+    if (!toolInputRejection(reader, plain)) call = plain;
+  }
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     context: { ...snapshot.context, takeoverSourceRead: active.compactionDigest,
       recoveryRepairRead: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,

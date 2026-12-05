@@ -818,12 +818,23 @@ test('after a stalled repair reads the named source, only its next inference foc
   for (const incomplete of [false, true]) {
     const sourceResult = { ...receipt, callId: sourceRead.callId,
       content: JSON.stringify({ ok: true, path: 'module.js', partial: incomplete, truncated: incomplete, content: 'export default 1;' }) };
+    const continuity = { role: 'user', kind: 'execution_continuity_state',
+      content: JSON.stringify({ type: 'execution_continuity_state', goalRevision: unchanged.goalRevision }) };
     const returned = { ...source.snapshot, phase: 'preparing_context', pendingTools: [],
-      messages: [...source.snapshot.messages, sourceResult] };
+      messages: [...source.snapshot.messages, sourceResult, continuity] };
     assert.deepEqual(modelToolCatalog(returned, scoped).map(tool => tool.name),
       incomplete ? ['edit_workspace_file', 'write_workspace_file', 'read_workspace_file'] : ['edit_workspace_file']);
     assert.ok(!prepare(returned).events.some(event => event.kind === 'routing.takeover_source_scheduled'));
   }
+
+  const readable = { ...scoped, tools: scoped.tools.map(definition => definition.name !== 'read_workspace_file' ? definition : {
+    ...definition, parameters: { type: 'object', additionalProperties: false, properties: { path: { type: 'string' },
+      include_line_numbers: { type: 'boolean' }, max_chars: { type: 'integer', minimum: 1000, maximum: 100000 } }, required: ['path'] },
+  }) };
+  const boundedTakeover = { ...takeoverStart, executionRoutingTakeover: { active: { ...takeoverStart.executionRoutingTakeover.active,
+    limits: { contextWindow: 128000, maxInputTokens: 22000, maxOutputTokens: 8192, maxModelCalls: 6 } } } };
+  const readerCall = plan(boundedTakeover, readable, { context: false, workspace: false, verification: false }, digest).snapshot.pendingTools[0];
+  assert.deepEqual(readerCall.arguments, { path: 'module.js', include_line_numbers: false, max_chars: 22000 });
 
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const reminder = { role: 'user', kind: 'todo_reminder', content: 'TodoWrite has not been used recently.' };

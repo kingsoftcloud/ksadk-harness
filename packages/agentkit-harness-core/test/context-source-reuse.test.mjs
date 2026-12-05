@@ -78,6 +78,61 @@ test('the planner counts and admits the reused view while the canonical source t
   assert.equal(planned.admission.countedInputTokens,await counters.countRequest(planned.messages,f.config.tools));
   assert.deepEqual(f.snapshot,before);validateContextMessages(planned.messages);
 });
+
+test('a scoped takeover fits the original support batch beside its complete target read', async () => {
+  const { config, snapshot } = setup();
+  const path = 'solution.py', compactionDigest = 'handoff';
+  config.hostVerification = { workspaceScopePath: path };
+  snapshot.context.takeoverSourceRead = compactionDigest;
+  snapshot.executionRoutingTakeover = { active: { budgetRunId: snapshot.runId, compactionDigest } };
+  const anchorId = 'takeover-source-' + digest([snapshot.runId, compactionDigest, path]).slice(0, 24);
+  const lines = Array.from({ length: 90 }, (_, index) => `source line ${index + 1} with an illustrative test fixture`);
+  const page = lines.slice(0, 60).map((line, index) => `${index + 1} | ${line}`).join('\n');
+  const read = (callId, path, content, start, end, total, numbered = true) => {
+    const name = 'read_workspace_file', partial = start !== 1 || end !== total;
+    return [{ name, callId, arguments: { path, include_line_numbers: numbered } },
+      { role: 'tool', name, callId, toolOutcome: 'ok', content: canonical({
+        ok: true, content, path, partial, truncated: partial, total_lines: total, read_range: { start, end },
+      }) }];
+  };
+  const [older, earlierReceipt] = read('partial', path, page, 1, 60, 90);
+  const [support, supportReceipt] = read('support', 'public.json', 'Public test cases', 1, 1, 1, false);
+  const [anchor, anchorReceipt] = read(anchorId, path, lines.join('\n'), 1, 90, 90, false);
+  snapshot.messages = [snapshot.messages[0],
+    { role: 'assistant', content: '', toolCalls: [older, support] }, earlierReceipt, supportReceipt,
+    { role: 'assistant', content: '', toolCalls: [anchor] }, anchorReceipt];
+
+  const before = structuredClone(snapshot);
+  const project = sourceReuseProjector(snapshot, config, digest);
+  const view = project(snapshot.messages);
+  assert.equal(JSON.parse(view[2].content).retained_call_id, anchorId);
+  assert.equal(view[3].content, supportReceipt.content);
+  assert.equal(view[5].content, anchorReceipt.content);
+  assert.equal(project(snapshot.messages.slice(0, -2))[2].content, earlierReceipt.content);
+  assert.deepEqual(snapshot, before);
+  validateContextMessages(view);
+
+  const counters = { countRequest: async (messages, tools) => Math.ceil(canonical({ messages, tools }).length / 4),
+    countText: async text => Math.ceil(text.length / 4) };
+  const unconstrained = await planNativeContext(snapshot, config, config.tools, counters, digest, false, false);
+  assert.equal(unconstrained.action, 'ready', unconstrained.reason);
+  const inputBudget = { request: unconstrained.admission.countedInputTokens };
+  assert.ok(await counters.countRequest(snapshot.messages, config.tools) > inputBudget.request);
+  const planned = await planNativeContext(snapshot, config, config.tools, counters, digest, false, false, [], undefined, inputBudget);
+  assert.equal(planned.action, 'ready', planned.reason);
+  assert.ok(planned.messages.some(message => message.callId === support.callId));
+  assert.ok(planned.admission.countedInputTokens <= inputBudget.request);
+  for (const scenario of ['changed lines', 'invalid numbering', 'different run']) {
+    const changed = structuredClone(snapshot);
+    const original = JSON.parse(changed.messages[2].content);
+    if (scenario === 'different run') changed.executionRoutingTakeover.active.budgetRunId = 'another run';
+    if (scenario === 'changed lines') original.content = page.replace('illustrative', 'different');
+    if (scenario === 'invalid numbering') original.content = page.replace('1 | ', '2 | ');
+    changed.messages[2].content = canonical(original);
+    assert.equal(reused(sourceReuseProjector(changed, config, digest)(changed.messages)).length, 0, scenario);
+  }
+});
+
 test('legacy immediate history is enriched only by the exact committed receipt, never status prose or older ancestry',()=>{
   for(const kind of ['known','error','different-view','older-ancestry']){
     const f=setup(),messages=f.pairs.slice(0,1).flat();delete messages[1].toolOutcome;

@@ -1,9 +1,71 @@
-import type { Message, ObjectValue, RunConfiguration, RunSnapshot } from './contracts.mjs';
+import type { Message, ObjectValue, RunConfiguration, RunSnapshot, ToolCall } from './contracts.mjs';
 import { CAPTURED_SOURCE_MEDIA_TYPE } from './captured-source.mjs';
 import { canonical, copy } from './values.mjs';
 import { parseNativeJson } from './model-json.mjs';
 
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function sourcePage(message: Message, call: ToolCall | undefined, path: string) {
+  if (message.role !== 'tool' || message.history || message.name !== 'read_workspace_file' || message.toolOutcome !== 'ok'
+    || message.persistent || message.media?.length || call?.name !== message.name || call.arguments.path !== path
+    || message.content.length > 128_000) return null;
+  try {
+    const raw = parseNativeJson(message.content);
+    const receipt = object(raw) && raw.status === 'ok' ? raw.content : raw;
+    if (!object(receipt) || receipt.ok !== true || receipt.path !== path || receipt.source_state === 'unread'
+      || typeof receipt.content !== 'string' || !object(receipt.read_range)) return null;
+    const { start, end } = receipt.read_range;
+    const total = receipt.total_lines;
+    if (typeof start !== 'number' || typeof end !== 'number' || typeof total !== 'number'
+      || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(total)
+      || start < 1 || end < start || total < end) return null;
+    const lines = receipt.content.split('\n');
+    if (lines.length !== end - start + 1) return null;
+    if (call.arguments.include_line_numbers !== false) for (const [index, line] of lines.entries()) {
+      const prefix = `${start + index} | `;
+      if (!line.startsWith(prefix)) return null;
+      lines[index] = line.slice(prefix.length);
+    }
+    return { start, end, total, lines, complete: receipt.partial === false && receipt.truncated === false && start === 1 && end === total };
+  } catch { return null; }
+}
+
+function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>,
+  digest: (value: unknown) => string): (messages: Message[]) => Message[] {
+  const active = snapshot.executionRoutingTakeover?.active;
+  const path = config.hostVerification?.workspaceScopePath;
+  const keep = (messages: Message[]) => messages;
+  if (!path || active?.budgetRunId !== snapshot.runId || snapshot.context.takeoverSourceRead !== active.compactionDigest
+    || !config.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read'
+      && tool.contextRetention !== 'persistent')) return keep;
+  const anchorId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+  const anchorIndex = snapshot.messages.findIndex(message => message.callId === anchorId);
+  if (anchorIndex < 0) return keep;
+  const anchor = snapshot.messages[anchorIndex]!, complete = sourcePage(anchor, calls.get(anchorId), path);
+  if (!complete?.complete) return keep;
+  const replacements = new Map<string, { original: string; reference: string }>();
+  for (const message of snapshot.messages.slice(0, anchorIndex)) {
+    if (!message.callId) continue;
+    const page = sourcePage(message, calls.get(message.callId), path);
+    if (!page || page.total !== complete.total
+      || !page.lines.every((line, index) => line === complete.lines[page.start - 1 + index])) continue;
+    const reference = canonical({ type: 'historical_source_reused', status: 'ok', path, retained_call_id: anchorId,
+      read_range: { start: page.start, end: page.end },
+      notice: 'These identical historical lines are included in the complete source read. This reference does not establish current file contents.' });
+    if (reference.length < message.content.length) replacements.set(message.callId, { original: message.content, reference });
+  }
+  return messages => {
+    if (!replacements.size || !messages.some(message => message.callId === anchorId && message.content === anchor.content)) return messages;
+    return messages.map(message => {
+      const replace = message.callId ? replacements.get(message.callId) : undefined;
+      if (!replace || replace.original !== message.content) return message;
+      const view = { ...message, content: replace.reference };
+      delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
+      return view;
+    });
+  };
+}
+
 /** Index once per planning call. Each selected view chooses its own retained
  * anchor, so pruning or summary selection cannot leave a dangling text-only
  * reference. Immutable receipts and canonical history are never changed.
@@ -16,6 +78,7 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
   type Entry = { original: string; key: string; ref: string; digest: string; path: string };
   const entries = new Map<string, Entry | null>();
   const calls = new Map(snapshot.messages.flatMap(message => message.toolCalls ?? []).map(call => [call.callId, call]));
+  const replaceSupersededPages = supersededTakeoverPages(snapshot, config, calls, digest);
   const originals = new Map(snapshot.messages.filter(message => message.role === 'tool' && message.callId).map(message => [message.callId!, message]));
   const inspect = (message: Message): Entry | null => {
     const call = message.callId ? calls.get(message.callId) : undefined, definition = call ? definitions.get(call.name) : undefined;
@@ -43,7 +106,7 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
     for (const message of messages) if (message.role === 'assistant' && message.toolCalls?.length)
       latestCalls = message.toolCalls.map(call => call.callId);
     const fresh = new Set(latestCalls), anchors = new Map<string, string>();
-    return messages.map(message => {
+    return replaceSupersededPages(messages.map(message => {
       const original = message.callId ? originals.get(message.callId) : undefined;
       if (!original || message.content !== original.content || message.role !== 'tool' || message.toolOutcome !== 'ok'
         || message.persistent || message.media?.length) return message;
@@ -60,6 +123,6 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
       if (content.length >= message.content.length) return message;
       const view = { ...copy(message), content }; delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
       return view;
-    });
+    }));
   };
 }

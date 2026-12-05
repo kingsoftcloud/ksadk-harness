@@ -15,13 +15,13 @@ import { executeTimedTool } from './tool-execution.mjs';
 import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
-import { addUsage, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel,
+import { addUsage, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel,
   reduceTools, settle, validateModelResult } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, workspaceReceiptRepairPending } from './verification.mjs';
+import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -1584,13 +1584,8 @@ export class NativeKernel {
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
           : deliveryTaskMessages(beforeCall, configuration, browserTaskMessages(beforeCall, configuration, modelContextMessages(snapshot, this.digest)));
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
-    const activeRoute = snapshot.executionRoutingTakeover?.active;
-    const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
-    const actionRequired = configuration.outputRecoveryPolicy === 'response-boundary/v9'
-      && (snapshot.reasoningStallRetry || reservedRepair)
-      && !review && !intent.payload.finalizationOnly && tools.length > 0
-      && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file')
-      && workspaceReceiptRepairPending(snapshot, configuration);
+    const actionRequired = !review && !intent.payload.finalizationOnly && focusedReceiptRepair(beforeCall, configuration)
+      && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     return { ...context, profile, ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,

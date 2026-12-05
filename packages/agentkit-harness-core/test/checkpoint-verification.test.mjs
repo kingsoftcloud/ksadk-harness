@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { MemoryRunStore, NativeKernel, checkpointCandidate, emptyUsage, hookResult, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
+import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, checkpointCandidate, emptyUsage, hookResult, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -413,4 +413,39 @@ test('reasoning-only cutoff obtains the missing receipt before repair with ample
   assert.deepEqual(receipts, [0, 1]);
   assert.equal(requests[2].toolChoice, 'required');
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
+});
+
+test('after a stalled repair reads the named source, only its next inference focuses on editing', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }), tool({ name: 'run_command' })],
+  });
+  const failed = { ...snapshot, goal: objective, reasoningStallRetry: true, continuations: 3,
+    context: { reasoningRecoveryViewGoal: snapshot.goalRevision }, usage: { ...snapshot.usage, modelCalls: 2 },
+    workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
+    verification: { status: 'failed', contractRevision: config.contract.revision, workspaceDependency: 'required', workspaceRevision: 'v1',
+      checks: [{ status: 'failed', repairable: true, verificationMethod: 'deterministic', verifierId: verifierRef, evidenceRefs: ['receipt'] }] } };
+  const read = path => ({ ...call('read_workspace_file'), toolCalls: [{ name: 'read_workspace_file', callId: 'focus', arguments: { path } }] });
+  const admitted = reduceModel(failed, read('module.js'), config, 0, 0, digest);
+  assert.equal(admitted.phase, 'executing_tools');
+  assert.equal(reduceModel(failed, read('other.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
+  const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
+  const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
+  for (const catalog of [advertisedTools, modelToolCatalog]) {
+    const names = state => catalog(state, config).map(tool => tool.name);
+    assert.deepEqual(names(structuredClone(ready)), ['edit_workspace_file']);
+    for (const changed of [
+      { goalRevision: ready.goalRevision + 1 }, { workspaceRevision: 'v2' }, { verification: null },
+      { usage: { ...ready.usage, modelCalls: 3 } }, { queuedGuidance: [{ role: 'user', content: 'Wait.' }] },
+      { messages: [...admitted.messages, { ...receipt, toolOutcome: 'error' }] },
+      { messages: [...admitted.messages, { ...receipt, callId: 'other' }] },
+      { messages: [...ready.messages, { role: 'user', content: 'Read only.' }] },
+    ]) assert.ok(names({ ...ready, ...changed }).includes('run_command'), JSON.stringify(changed));
+  }
 });

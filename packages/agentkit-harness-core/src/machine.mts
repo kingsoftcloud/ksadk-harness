@@ -79,6 +79,26 @@ export function initialPlanMessages(snapshot: RunSnapshot, config: RunConfigurat
     : 'First give a concise step-by-step execution plan for the current user request. Tools are unavailable in this step. The next step will execute the plan.';
   return [{ role: 'system', content: instruction }, ...messages];
 }
+/** One repair inference after the recovery view fetched a source named in the goal.
+ * Bind it to the same failed checkpoint and the actual read receipts. */
+function completedRepairRead(snapshot: RunSnapshot): boolean {
+  const read = snapshot.context.recoveryRepairRead;
+  if (!read || typeof read !== 'object' || Array.isArray(read) || read.goalRevision !== snapshot.goalRevision
+    || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
+    || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return false;
+  const ids = read.callIds;
+  const receipts = snapshot.messages.slice(-ids.length);
+  return receipts.length === ids.length && receipts.every((receipt, index) => !receipt.history
+    && receipt.role === 'tool' && receipt.name === 'read_workspace_file' && receipt.toolOutcome === 'ok'
+    && receipt.callId === ids[index]);
+}
+
+export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const active = snapshot.executionRoutingTakeover?.active;
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+    && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
+      || completedRepairRead(snapshot)) && workspaceReceiptRepairPending(snapshot, config);
+}
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
   if (policies.forRun(config).review.reviewPending(snapshot)) return policies.forRun(config).review.deliveryReviewTools(snapshot, config);
@@ -93,8 +113,12 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
-  if (config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || reservedRepair)
-    && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)) {
+  if (focusedReceiptRepair(snapshot, config)) {
+    if (completedRepairRead(snapshot)) {
+      const edit = admitted.find(tool => tool.name === 'edit_workspace_file');
+      if (edit) return [edit];
+      return [...admitted, ...(submission ? [submission] : [])];
+    }
     const hasSource = snapshot.messages.some(message => !message.history && message.role === 'tool'
       && message.name === 'read_workspace_file' && message.toolOutcome === 'ok');
     if (recoveryViewPending(snapshot, config) || reservedRepair && (!hasSource || modelRoom(snapshot, config) > 1)) {
@@ -118,10 +142,7 @@ export interface PlanCapabilities {
 /** Stable declaration is distinct from the per-turn execution admission above. */
 export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
-  const activeRoute = snapshot.executionRoutingTakeover?.active;
-  const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
-  if (config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || reservedRepair)
-    && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)) {
+  if (focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
@@ -572,6 +593,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               ...(discovery ? { loaded_tool_names: discovery.names,
                 instruction: 'The whole batch was not executed. Complete definitions for the listed tools are loaded in the next request. Resubmit valid calls by their exact names; normal permissions and approvals still apply.' } : {}) }) }))] };
       }
+      if (recoveryViewPending(snapshot, config) && workspaceReceiptRepairPending(snapshot, config)
+        && result.toolCalls.length && result.toolCalls.every(call => call.name === 'read_workspace_file')
+        && result.toolCalls.some(call => typeof call.arguments.path === 'string' && call.arguments.path.length
+          && snapshot.goal.includes(call.arguments.path))) {
+        base.context = { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
+          workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
+          callIds: result.toolCalls.map(call => call.callId) } };
+      }
       return { ...base, phase: 'executing_tools', pendingTools: result.toolCalls,
         messages: [...snapshot.messages, { ...message, toolCalls: result.toolCalls }],
         continuations: 0, modelErrors: 0,
@@ -858,9 +887,13 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
       if (result.sourceObservationState !== 'unread') Object.assign(updated, advanceObservedProgress(updated, result, definition, digest));
       Object.assign(updated, advanceDiagnosticRecovery(updated, updated, call, result, definition, digest));
     }
+    if (result.sourceObservationState === 'unread' && call.name === 'read_workspace_file' && updated.context.recoveryRepairRead) {
+      delete updated.context.recoveryRepairRead;
+    }
     updated.messages.push({ ...projectToolResultContext(result, config),
       role: 'tool', callId: call.callId, name: call.name,
       ...(config.contextPolicy?.pruneToolResults || config.contextPolicy?.sourceReusePolicy
+        || call.name === 'read_workspace_file' && updated.context.recoveryRepairRead
         || call.name === TODO_WRITE && isTodoCall(config, call) && config.modelSurface?.verificationProjection === 'readable-evidence/v1'
         ? { toolOutcome: result.status } : {}),
       ...(definition?.contextRetention === 'persistent' ? { persistent: true } : {}) });

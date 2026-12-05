@@ -1635,12 +1635,15 @@ export class NativeKernel {
           && report.checks.some(check => check.status === 'not_run' && check.verificationMethod === 'deterministic'));
     if (result?.diagnosis && pending?.revalidationDigest && sameGoal && !halted
       && awaitingVerification) return false;
-    const advice = current && !halted && typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
+    const diagnosis = typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
+    const advice = current && !halted ? diagnosis : '';
     if (advice && (snapshot.phase !== 'preparing_context' || snapshot.pendingIntent)) return false;
     // Settle under the driver's lease. An orphaned reservation may already
     // have been billed, so only the original in-flight observer can supply usage.
     const status = advice ? 'completed' as const : 'unconfirmed' as const;
-    const consultations = [...ledger.consultations.slice(0, -1), { ...outstanding, status }];
+    const staleDiagnostic = diagnosis && sameGoal && !halted && !current ? pending?.revalidationDigest : undefined;
+    const consultations = [...ledger.consultations.slice(0, -1),
+      { ...outstanding, status, ...(staleDiagnostic ? { staleDiagnostic } : {}) }];
     const message: Message | null = advice ? { role: 'user', kind: 'routing_advisor_observation', content: canonical({
       type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
     }) } : null;
@@ -1685,7 +1688,13 @@ export class NativeKernel {
     if (scoped && !routingAdvisorHasStalled(snapshot, diagnostic)) return false;
     const cursor = routing.operationKey;
     if (ledger.evaluated === cursor) return false;
-    const consultationId = this.digest({ goalRevision: evidence.goalRevision, fingerprint: evidence.fingerprint });
+    const originalId = this.digest({ goalRevision: evidence.goalRevision, fingerprint: evidence.fingerprint });
+    const original = ledger.consultations.find(row => row.id === originalId);
+    // A verifier can keep the same failure fingerprint as its diagnosis changes.
+    // Replace stale advice once, after the new diagnostic is independently repeated.
+    if (original && (!scoped || !original.staleDiagnostic || original.staleDiagnostic === diagnostic
+      || routing.failure?.advisorDiagnostic?.repeated !== true || routing.failure.advisorDiagnostic.digest !== diagnostic)) return false;
+    const consultationId = original ? this.digest({ replacementFor: originalId }) : originalId;
     if (ledger.consultations.some(row => row.id === consultationId)) return false;
     const remainingMs = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
     if (remainingMs <= 1000) return false;

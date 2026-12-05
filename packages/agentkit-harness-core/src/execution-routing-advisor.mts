@@ -21,6 +21,7 @@ export type RoutingConsultation = {
   id: string;
   modelId: string;
   status: 'dispatched' | 'completed' | 'unconfirmed';
+  staleDiagnostic?: string;
 };
 
 export function routingAdvisorChecks(report: VerificationReport): RoutingAdvisorEvidence['checks'] {

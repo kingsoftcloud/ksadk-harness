@@ -624,9 +624,11 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
-for (const scenario of ['unchanged', 'changed', 'immediate']) {
+for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']) {
   test(`async scoped advice uses a freshly verified diagnostic (${scenario})`, async () => {
-    const unchangedDiagnostic = scenario !== 'changed', immediate = scenario === 'immediate';
+    const repeatChangedDiagnostic = scenario === 'changed-repeated', immediate = scenario === 'immediate';
+    const unchangedDiagnostic = scenario !== 'changed' && !repeatChangedDiagnostic;
+    const passingRevision = repeatChangedDiagnostic ? 7 : 4;
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
       outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
@@ -636,7 +638,7 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
         evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
       tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
         ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
-      limits: { maxModelCalls: 10, verificationIdleToolCalls: 1 },
+      limits: { maxModelCalls: repeatChangedDiagnostic ? 12 : 10, verificationIdleToolCalls: 1 },
     });
     const store = new MemoryRunStore(), tested = [];
     let revision = 0, requests = 0, consultations = 0;
@@ -650,9 +652,10 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
         if (requests === 2) return { ...finish(), kind: 'output_limit', text: '',
           textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
-        assert.equal(consultations, revision < 2 ? 0 : 1);
+        const expectedConsultations = revision < 2 ? 0 : repeatChangedDiagnostic && revision >= 4 ? 2 : 1;
+        assert.equal(consultations, expectedConsultations);
         assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'),
-          immediate ? revision >= 2 : unchangedDiagnostic && revision === 3);
+          (immediate && revision >= 2) || (unchangedDiagnostic && revision === 3) || (repeatChangedDiagnostic && revision >= 4));
         if (immediate && revision === 2) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.context.pendingRepairAdvice.workspaceRevision, 'v2');
@@ -677,25 +680,27 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
         assert.equal(action.arguments.command, 'npm test');
         assert.ok(!tested.includes(revision));
         tested.push(revision);
-        return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision === 4 ? 0 : 1 } };
+        return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision === passingRevision ? 0 : 1 } };
       } },
       verification: { async verify(request) {
         const ran = tested.includes(revision);
-        const status = ran ? revision === 4 ? 'passed' : 'failed' : 'not_run';
-        const summary = revision === 0 ? '4 !== 14' : revision === 3 && !unchangedDiagnostic ? '12 !== 14' : '8 !== 14';
+        const status = ran ? revision === passingRevision ? 'passed' : 'failed' : 'not_run';
+        const summary = revision === 0 ? '4 !== 14' : repeatChangedDiagnostic && revision >= 5 ? '13 !== 14'
+          : revision >= 3 && !unchangedDiagnostic ? '12 !== 14' : '8 !== 14';
         return verificationReport(request, { status: ran ? status : 'unverified', failureFingerprint: 'required-command',
           workspaceDependency: 'required', checks: [{ id: 'test', status, verifierId: verifierRef, verifierVersion: '1',
             verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: summary, evidenceRefs: ['receipt'] }] });
       } },
     }, routingAdvisor: {
       async select(_runId, evidence) {
-        assert.equal(evidence.workspaceRevision, 'v2');
-        assert.equal(evidence.checks[0].summary, '8 !== 14');
+        assert.equal(evidence.workspaceRevision, consultations === 0 ? 'v2' : 'v4');
+        assert.equal(evidence.checks[0].summary, consultations === 0 ? '8 !== 14' : '12 !== 14');
         return { modelId: 'advisor' };
       },
       consult() {
         consultations++;
-        return immediate ? Promise.resolve({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } })
+        return immediate || consultations === 2
+          ? Promise.resolve({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } })
           : new Promise(resolve => { respond = resolve; });
       },
     } });
@@ -703,11 +708,12 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
     const result = await kernel.runUntilIdle(scope, 'run');
     assert.equal(result.outcome, 'verified', JSON.stringify({ requests, tested, consultations, reason: result.reason,
       events: store.events(scope, 'run').filter(event => event.kind.startsWith('routing.advisor')).map(event => event.payload) }));
-    assert.equal(consultations, 1);
+    assert.equal(consultations, repeatChangedDiagnostic ? 2 : 1);
     assert.equal(retriedAdvice, immediate);
-    assert.deepEqual(tested, [0, 1, 2, 3, 4]);
-    assert.equal(result.executionRoutingAdvisor.consultations[0].status, unchangedDiagnostic ? 'completed' : 'unconfirmed');
-    assert.equal(result.usage.inputTokens, 16);
+    assert.deepEqual(tested, Array.from({ length: passingRevision + 1 }, (_, index) => index));
+    assert.deepEqual(result.executionRoutingAdvisor.consultations.map(entry => entry.status),
+      repeatChangedDiagnostic ? ['unconfirmed', 'completed'] : [unchangedDiagnostic ? 'completed' : 'unconfirmed']);
+    assert.equal(result.usage.inputTokens, consultations * 16);
   });
 }
 

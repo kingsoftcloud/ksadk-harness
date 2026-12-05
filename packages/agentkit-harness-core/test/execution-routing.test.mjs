@@ -18,6 +18,11 @@ test('only a sealed pure-thinking cutoff increments the streak and faults do not
   snapshot.executionRoutingEvidence = first;
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, kind: 'provider_retryable_error' }, '429'), undefined);
   assert.equal(modelRoutingEvidence(snapshot, cutoff, 'second').pureCutoffsWithoutProgress, 2);
+  const overreported = { ...cutoff, usage: { ...cutoff.usage, outputTokens: 8192, reasoningTokens: 8193 } };
+  assert.equal(modelRoutingEvidence(snapshot, overreported, 'unconfirmed').pureCutoffsWithoutProgress, 0);
+  assert.equal(modelRoutingEvidence(snapshot, { ...overreported, reasoningOutputObserved: 'provider-thinking/v1' },
+    'sealed-thinking').pureCutoffsWithoutProgress, 2);
+  assert.equal(overreported.usage.reasoningTokens, 8193);
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, outputBoundary: 'tool-call/v1' }, 'partial-tool').pureCutoffsWithoutProgress, 0);
 });
 

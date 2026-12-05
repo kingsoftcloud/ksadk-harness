@@ -142,9 +142,10 @@ export function reasoningOnlyCutoff(result: ModelResult, allowObservedThinking: 
     || result.failureDiagnostic || result.usageReported !== true) return false;
   const { outputTokens, reasoningTokens } = result.usage;
   if (outputTokens <= 0) return false;
-  // Some providers report only total output even when the sealed stream
-  // exclusively contained thinking. Keep that evidence separate from billing.
-  if (reasoningTokens === undefined) return allowObservedThinking && result.reasoningOutputObserved === 'provider-thinking/v1';
-  return reasoningTokens > 0 && reasoningTokens <= outputTokens
-    && outputTokens - reasoningTokens <= 16 && reasoningTokens >= outputTokens * .99;
+  // The provider may omit the split or report more reasoning than total
+  // output. A sealed thinking-only stream still supplies recovery evidence.
+  // Leave both counters unchanged for billing and diagnostics.
+  if (reasoningTokens === undefined || reasoningTokens > outputTokens)
+    return allowObservedThinking && result.reasoningOutputObserved === 'provider-thinking/v1';
+  return reasoningTokens > 0 && outputTokens - reasoningTokens <= 16 && reasoningTokens >= outputTokens * .99;
 }

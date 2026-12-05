@@ -669,6 +669,26 @@ test('after a stalled repair reads the named source, only its next inference foc
   assert.equal(reduceModel(unchanged, read('tests.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
 
   const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
+  const scoped = { ...config, hostVerification: { ...config.hostVerification, workspaceScopePath: 'module.js' },
+    tools: [...config.tools, tool({ name: 'write_workspace_file', readOnly: false, concurrentSafe: false })] };
+  const firstTakeoverTools = modelToolCatalog(unchanged, scoped);
+  assert.deepEqual(firstTakeoverTools.map(tool => tool.name), ['edit_workspace_file', 'write_workspace_file', 'read_workspace_file']);
+  assert.deepEqual(firstTakeoverTools.slice(0, 2).map(tool => tool.parameters.properties.path.enum), [['module.js'], ['module.js']]);
+  for (const state of [{ ...unchanged, executionRoutingTakeover: null }, { ...unchanged, workspaceRevision: 'new-revision' }])
+    assert.ok(modelToolCatalog(state, scoped).some(tool => tool.name === 'run_command'));
+  const tookRead = reduceModel(unchanged, read('module.js'), scoped, 0, 0, digest);
+  const nextTakeover = { ...unchanged, ...tookRead, pendingTools: [], messages: [...tookRead.messages, receipt] };
+  assert.deepEqual(modelToolCatalog(nextTakeover, scoped).map(tool => tool.name), ['edit_workspace_file']);
+  const proposed = path => ({ ...call('edit_workspace_file'),
+    toolCalls: [{ name: 'edit_workspace_file', callId: 'second', arguments: { path } }] });
+  const claiming = { ...nextTakeover, usage: { ...nextTakeover.usage, modelCalls: 3 } };
+  const rejectedScope = reduceModel(claiming, proposed('tests.js'), scoped, 0, 0, digest);
+  assert.deepEqual(rejectedScope.pendingTools, []);
+  assert.equal(JSON.parse(rejectedScope.messages.at(-1).content).reason, 'repair_edit_outside_target');
+  const scopedEdit = reduceModel(claiming, proposed('module.js'), scoped, 0, 0, digest);
+  assert.equal(scopedEdit.phase, 'executing_tools');
+  assert.equal(scopedEdit.context.repairAcceptancePending.goalRevision, unchanged.goalRevision);
+
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const reminder = { role: 'user', kind: 'todo_reminder', content: 'TodoWrite has not been used recently.' };
   for (const catalog of [advertisedTools, modelToolCatalog]) {

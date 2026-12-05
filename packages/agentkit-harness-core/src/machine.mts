@@ -159,9 +159,12 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
     && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
       || recoveryEditPaths(snapshot).length > 0) && workspaceReceiptRepairPending(snapshot, config);
 }
-function currentReasoningRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
-  return snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
-    && canRequestReasoningRepair(snapshot, config, config.tools) ? config.hostVerification?.workspaceScopePath : undefined;
+function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
+  const takeover = snapshot.executionRoutingTakeover?.active;
+  const scopedRepair = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
+    || takeover?.budgetRunId === snapshot.runId;
+  return scopedRepair && canRequestReasoningRepair(snapshot, config, config.tools)
+    ? config.hostVerification?.workspaceScopePath : undefined;
 }
 
 function workspaceFileMutation(name: string): boolean {
@@ -183,9 +186,13 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const executorEdit = executorTarget && tools.find(tool => tool.name === 'edit_workspace_file');
   if (executorTarget && executorEdit)
     return [{ ...executorEdit, parameters: workspacePathParameters(executorEdit, [executorTarget]) }];
-  const scopedRepairPath = currentReasoningRepairPath(snapshot, config);
+  const scopedRepairPath = currentScopedRepairPath(snapshot, config);
   if (scopedRepairPath) {
     const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
+    const edit = edits.find(tool => tool.name === 'edit_workspace_file');
+    if (edit && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
+      && recoveryEditPaths(snapshot).includes(scopedRepairPath))
+      return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
     if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
       ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file' || tool.name === 'read_command_output'))];
   }
@@ -237,7 +244,7 @@ export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration
     });
     return discoveryModelTools(snapshot, config, tools);
   }
-  if (firstScopedEditAfterCutoff(snapshot, config) || currentReasoningRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
+  if (firstScopedEditAfterCutoff(snapshot, config) || currentScopedRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
@@ -685,7 +692,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
       const executorTarget = firstScopedEditAfterCutoff(beforeCall, config);
-      const scopedRepairPath = currentReasoningRepairPath(beforeCall, config);
+      const scopedRepairPath = currentScopedRepairPath(beforeCall, config);
       const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
         : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
           ? recoveryEditPaths(beforeCall) : [];
@@ -726,7 +733,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
           callIds: result.toolCalls.map(call => call.callId) } };
       }
-      if (executorTarget && result.toolCalls.every(call => call.name === 'edit_workspace_file')) {
+      if ((executorTarget || scopedRepairPath) && result.toolCalls.every(call => workspaceFileMutation(call.name))) {
         base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }

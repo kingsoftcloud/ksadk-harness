@@ -99,8 +99,14 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
     || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return [];
   const ids = read.callIds;
-  const receipts = snapshot.messages.slice(-ids.length);
-  const turn = snapshot.messages.at(-ids.length - 1);
+  // A host todo reminder can be appended after the tool receipts, before any
+  // new inference. New user input and all other intervening messages still win.
+  let end = snapshot.messages.length;
+  while (end > 0 && snapshot.messages[end - 1]!.role === 'user'
+    && snapshot.messages[end - 1]!.kind === 'todo_reminder' && !snapshot.messages[end - 1]!.history) end--;
+  if (end <= ids.length) return [];
+  const receipts = snapshot.messages.slice(end - ids.length, end);
+  const turn = snapshot.messages[end - ids.length - 1];
   if (turn?.role !== 'assistant' || turn.history || turn.toolCalls?.length !== ids.length
     || !receipts.every((receipt, i) => !receipt.history && receipt.role === 'tool'
       && receipt.callId === ids[i] && turn.toolCalls![i]!.callId === ids[i])) return [];

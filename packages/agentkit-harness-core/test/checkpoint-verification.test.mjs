@@ -448,6 +448,13 @@ test('after a stalled repair reads the named source, only its next inference foc
 
   const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
+  const reminder = { role: 'user', kind: 'todo_reminder', content: 'TodoWrite has not been used recently.' };
+  for (const catalog of [advertisedTools, modelToolCatalog]) {
+    const afterReminder = { ...ready, messages: [...ready.messages, reminder] };
+    assert.deepEqual(catalog(afterReminder, config).map(tool => tool.name), ['edit_workspace_file']);
+    const steered = { ...ready, messages: [...ready.messages, { role: 'user', kind: 'user_input', content: 'Review only.' }, reminder] };
+    assert.ok(catalog(steered, config).some(tool => tool.name === 'read_workspace_file'));
+  }
   const [edit] = advertisedTools(ready, config);
   assert.deepEqual(edit.parameters.properties.path.enum, ['module.js']);
   const mixed = ['module.js', 'grade.js'].map((path, i) => ({ callId: String(i), name: 'edit_workspace_file', arguments: { path } }));

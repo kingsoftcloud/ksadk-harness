@@ -238,6 +238,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         + 'Use the failure evidence to make the next scoped correction and verify the parent revision.' };
       return snapshot.phase === 'completed' ? { path, diff, child_check: receipt, instruction:
         'This is the actual isolated patch and its child check receipt. Review the patch here; reading the parent file cannot show the proposed changes. '
+        + 'Read a specific file only when this review lacks evidence you need to decide. '
         + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' } : null;
     } catch { return null; }
   }

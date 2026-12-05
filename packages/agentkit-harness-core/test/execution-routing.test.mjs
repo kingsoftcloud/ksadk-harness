@@ -116,7 +116,7 @@ test('the same verification failure receives one durable read-only consultation 
   let incoming;
   t.after(() => { store.close(); rmSync(data, { recursive: true, force: true }); });
   const { config, snapshot } = fixture({ limits: { maxRepairs: 3 },
-    contract: { objective: 'Repair the fixture', acceptance: [acceptance()] } });
+    contract: { objective: 'Repair the fixture. Authorization: Bearer fixture-credential', acceptance: [acceptance()] } });
   const ports = {
     model: { async generate(request) {
       calls++;
@@ -139,9 +139,10 @@ test('the same verification failure receives one durable read-only consultation 
         assert.deepEqual(evidence.checks, [{ id: 'test', summary: 'expected 2, got 1' }]);
         return { modelId: 'advisor' };
       },
-      async consult({ modelId, consultationId }) {
+      async consult({ modelId, consultationId, evidence }) {
         assert.equal(modelId, 'advisor');
         assert.match(consultationId, /^[a-f0-9]{64}$/);
+        assert.equal(evidence.objective, 'Repair the fixture. Authorization: [redacted]');
         consultations++;
         return { diagnosis: 'Check the carried byte.', usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } };
       },

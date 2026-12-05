@@ -1,10 +1,12 @@
 import type { RunSnapshot, Usage } from './contracts.mjs';
+import { redactDiagnosticText } from './error-presentation.mjs';
 
 export interface RoutingAdvisorEvidence {
   fingerprint: string;
   goalRevision: number;
   workspaceRevision: string;
   failedEdits: number;
+  objective?: string;
   checks: { id: string; summary: string }[];
 }
 
@@ -33,5 +35,6 @@ export function routingConsultationEvidence(snapshot: RunSnapshot): RoutingAdvis
     && (check.repairable || report.repairable) && check.evidenceRefs?.length && check.safeSummary?.trim())
     .slice(0, 4).map(check => ({ id: check.id, summary: check.safeSummary!.trim().slice(0, 900) }));
   if (!checks.length) return null;
-  return { ...failure, goalRevision: routing.goalRevision, checks };
+  const objective = redactDiagnosticText(snapshot.goal.trim(), 1000);
+  return { ...failure, goalRevision: routing.goalRevision, checks, ...(objective ? { objective } : {}) };
 }

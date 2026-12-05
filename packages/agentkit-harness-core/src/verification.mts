@@ -1,6 +1,7 @@
-import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, VerificationReport, WorkspaceObservation } from './contracts.mjs';
 import { fullBudgetOutputRecovery } from './response-continuation.mjs';
 import { canonical, invariant } from './values.mjs';
+import { toolInputRejection } from './tool-input.mjs';
 import { outstandingChildCalls } from './child-budget.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { deliveryScopeEnabled, currentDeliveryManifest } from './deliverables.mjs';
@@ -62,17 +63,61 @@ export function handoffToDeadlineAcceptance(snapshot: RunSnapshot, config: RunCo
     context: { ...(changes.context ?? snapshot.context), deadlineAcceptance: { goalRevision: snapshot.goalRevision, reason: changes.reason! } } };
 }
 
+function acceptanceTiming(snapshot: RunSnapshot, commandDigest: string) {
+  const timing = snapshot.context.workspaceAcceptanceTiming;
+  return timing && typeof timing === 'object' && !Array.isArray(timing)
+    && timing.goalRevision === snapshot.goalRevision && timing.commandDigest === commandDigest
+    && typeof timing.maxElapsedMs === 'number' && typeof timing.lastWorkspaceRevision === 'string'
+    && typeof timing.comparableRevisions === 'number'
+    ? { maxElapsedMs: timing.maxElapsedMs, lastWorkspaceRevision: timing.lastWorkspaceRevision,
+      comparableRevisions: timing.comparableRevisions } : null;
+}
+
+/** Learn the duration only from a settled foreground command at the nominated workspace revision. */
+export function observeAcceptanceTiming(snapshot: RunSnapshot, config: RunConfiguration, changes: Partial<RunSnapshot>,
+  calls: ToolCall[], results: ToolResult[], elapsedMs: number, digest: (value: unknown) => string): void {
+  if (config.limits.maxWallMs === null || config.limits.finalizationReserveWallMs <= 0 || calls.length !== 1
+    || !Number.isFinite(elapsedMs) || elapsedMs <= 0 || !workspaceReceiptDeliveryRequested(snapshot, config)) return;
+  const [call] = calls, [result] = results;
+  if (!call || call.name !== 'run_command' || call.arguments.background || call.arguments.env
+    || call.arguments.sandbox_permissions || call.arguments.timeout != null
+    || call.arguments.cwd != null && call.arguments.cwd !== '.') return;
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || call.arguments.command !== command || result?.status !== 'ok') return;
+  const { content, workspaceChangeObservation: observation } = result;
+  if (!content || typeof content !== 'object' || Array.isArray(content) || content.backend !== 'sandbox/local_process'
+    || content.command !== command || content.evidence_incomplete !== false || !Number.isSafeInteger(content.exit_code)
+    || !(content.status === 'completed' || content.status === 'failed' && content.exit_code !== 0)
+    || observation?.status !== 'captured' || !snapshot.workspaceRevision || observation.revision !== snapshot.workspaceRevision
+    || result.workspaceChangedPaths?.length !== 0) return;
+  const commandDigest = digest(command), previous = acceptanceTiming(snapshot, commandDigest);
+  const comparableRevisions = previous && (previous.comparableRevisions >= 2 || previous.lastWorkspaceRevision !== observation.revision) ? 2 : 1;
+  changes.context = { ...(changes.context ?? snapshot.context), workspaceAcceptanceTiming: { goalRevision: snapshot.goalRevision,
+    commandDigest, comparableRevisions, lastWorkspaceRevision: observation.revision,
+    maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs) } };
+}
+
 export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string): ToolCall | null {
   const command = workspaceAcceptanceCommand(snapshot, config), report = snapshot.verification;
+  const tool = config.tools.find(tool => tool.name === 'run_command');
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
     || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
     || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
       && check.evidenceRefs?.length)
-    || !config.tools.some(tool => tool.name === 'run_command')
+    || !tool
     || config.contract.allowedToolNames !== null && !config.contract.allowedToolNames.includes('run_command')) return null;
   const callId = 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
   if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
-  return { callId, name: 'run_command', arguments: { command } };
+  const acceptance = { callId, name: 'run_command', arguments: { command } };
+  const reserve = config.limits.finalizationReserveWallMs;
+  if (config.limits.maxWallMs === null || reserve <= 0 || tool.workspaceChangePolicy !== 'observed-command/v1') return acceptance;
+  const timing = acceptanceTiming(snapshot, digest(command));
+  if (!timing || timing.comparableRevisions < 2) return acceptance;
+  // Keep room for the supervisor to settle the process and for the model to use the failed receipt.
+  const timeout = Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
+  if (config.limits.maxWallMs - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
+  const bounded = { ...acceptance, arguments: { command, timeout } };
+  return toolInputRejection(tool, bounded) ? acceptance : bounded;
 }
 
 export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {

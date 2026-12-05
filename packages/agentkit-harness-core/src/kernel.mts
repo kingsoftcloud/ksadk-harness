@@ -21,7 +21,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -1192,6 +1192,7 @@ export class NativeKernel {
           const calls = intent.payload.calls as unknown as ToolCall[];
           const results = raw.results as unknown as ToolResult[];
           changes = stagePostHooks(snapshot, reduceTools(snapshot, results, calls, intent, configuration, this.digest, this.policies), configuration, calls, results);
+          observeAcceptanceTiming(snapshot, configuration, changes, calls, results, this.monotonicNow() - started, this.digest);
           for (const [index, result] of results.entries()) if (result.browserIsolation
             && configuration.tools.find(tool => tool.name === calls[index]!.name)?.recoveryPolicy === 'ephemeral-browser/v1') {
             facts.push({ kind: 'browser.isolated', payload: { operationKey: intent.operationKey, callId: calls[index]!.callId,

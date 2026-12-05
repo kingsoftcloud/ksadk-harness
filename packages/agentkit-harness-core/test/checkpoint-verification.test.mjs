@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, checkpointCandidate, emptyUsage, hookResult, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
+import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -14,6 +14,43 @@ const call = name => ({ ...finish(), kind: 'tool_calls', text: '', toolCalls: [{
 const stopHook = { hookId: 'stop', sourceRef: 'host://stop', bindingDigest: `sha256:${'a'.repeat(64)}`,
   executionPolicyDigest: `sha256:${'b'.repeat(64)}`, readOnly: true, events: ['Stop'], timeoutMs: 100,
   maxInputBytes: 64000, maxOutputBytes: 64000, failureMode: 'block' };
+
+test('automatic acceptance budgets use two distinct, confirmed revisions of the declared command', () => {
+  const verifierRef = 'engine.workspace-command-receipt', check = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000 },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'integer' } },
+        required: ['command'], additionalProperties: false } })],
+  });
+  const action = { callId: 'check', name: 'run_command', arguments: { command: 'npm test' } };
+  const observe = (context, revision, elapsed, overrides = {}) => {
+    const result = { status: 'ok', content: { backend: 'sandbox/local_process', command: 'npm test', status: 'failed',
+      evidence_incomplete: false, exit_code: 1 }, workspaceChangedPaths: [],
+      workspaceChangeObservation: { status: 'captured', revision }, ...overrides };
+    const changes = {};
+    observeAcceptanceTiming({ ...snapshot, context, workspaceRevision: revision }, config, changes, [action], [result], elapsed, digest);
+    return changes.context ?? context;
+  };
+  const pending = (context, activeElapsedMs = 99_453, messages = snapshot.messages) => pendingAcceptanceTool({
+    ...snapshot, context, activeElapsedMs, messages, workspaceRevision: 'candidate',
+    verification: { contractRevision: config.contract.revision, workspaceRevision: 'candidate', workspaceDependency: 'required',
+      checks: [{ status: 'not_run', repairable: true, verifierId: verifierRef, evidenceRefs: ['workspace-revision:candidate'] }] },
+  }, config, digest);
+  const first = observe(snapshot.context, 'initial', 340);
+  const repeated = observe(first, 'initial', 790);
+  assert.deepEqual(pending(repeated).arguments, { command: 'npm test' });
+  assert.equal(observe(repeated, 'second', 402, { status: 'uncertain' }), repeated);
+  const second = observe(repeated, 'second', 402);
+  const bounded = pending(second);
+  assert.deepEqual(bounded.arguments, { command: 'npm test', timeout: 30 });
+  assert.equal(bounded.callId, pending(snapshot.context).callId);
+  assert.deepEqual(pending(second, 200_000).arguments, { command: 'npm test' });
+  assert.equal(pending(second, 100_000, [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [bounded] }]), null);
+});
 
 test('checkpoint boundaries require changed work, model room and a current workspace revision', () => {
   const { config, snapshot } = fixture({ limits: { verificationIdleToolCalls: 4 } });

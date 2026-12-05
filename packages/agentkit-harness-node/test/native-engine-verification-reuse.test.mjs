@@ -123,6 +123,13 @@ test('an executor only schedules a missing check for its current scoped patch', 
   assert.equal(check().status, 'not_run');
   settled.workspaceChangeObservation.revision = 'patched';
   assert.equal(check().status, 'passed');
+  settled.content = { exit_code: 124, evidence_incomplete: false, status: 'timed_out' };
+  assert.equal(check().status, 'failed');
+  assert.equal(check().repairable, true);
+  assert.deepEqual(check().evidenceRefs, ['checked']);
+  assert.match(check().safeSummary, /executor_workspace_check_timed_out/);
+  settled.content.evidence_incomplete = true;
+  assert.equal(check().status, 'blocked');
   receipt.result.results = [{ status: 'ok', content: { evidence_incomplete: true, status: 'unknown' } }];
   assert.equal(check().status, 'blocked');
   receipt.result.results = [{ status: 'error', content: { executed: false, retryable: false } }];

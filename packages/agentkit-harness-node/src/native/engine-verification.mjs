@@ -51,13 +51,16 @@ function numericTestMismatches(output) {
   return [...mismatches];
 }
 
+function confirmedCommandOutcome(result) {
+  const content = result?.content;
+  return result?.status === 'ok' && content?.evidence_incomplete === false
+    && Number.isSafeInteger(content.exit_code)
+    && (content.status === 'completed' || ['failed', 'timed_out'].includes(content.status) && content.exit_code !== 0);
+}
+
 function capturedCommandRevision(entry) {
   const observation = entry?.workspaceChangeObservation;
-  const content = entry?.content;
-  return entry?.status === 'ok' && content?.evidence_incomplete === false
-    && Number.isSafeInteger(content.exit_code)
-    && (content.status === 'completed' || content.status === 'failed' && content.exit_code !== 0)
-    && observation?.status === 'captured' ? observation.revision ?? null : null;
+  return confirmedCommandOutcome(entry) && observation?.status === 'captured' ? observation.revision ?? null : null;
 }
 
 function verificationEvidence(record, definition, goal, workspaceRevision) {
@@ -131,10 +134,7 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
         const key = canonical(entry.call.arguments);
         const prior = declaredCalls.get(key);
         const priorRevision = capturedCommandRevision(prior?.entry);
-        const observed = result.content;
-        const unknown = observed?.executed !== false
-          && (result.status !== 'ok' || observed?.evidence_incomplete !== false || !Number.isSafeInteger(observed?.exit_code)
-            || !['completed', 'failed'].includes(observed?.status));
+        const unknown = result.content?.executed !== false && !confirmedCommandOutcome(result);
         // A restored file state may match an earlier command receipt. Only
         // bypass a newer, fully confirmed receipt from a different revision.
         if ((!prior && declaredCalls.size < 64) || (workspaceRevision && priorRevision && priorRevision !== workspaceRevision
@@ -171,8 +171,9 @@ function executorCommandEvidence(record, command, workspaceRoot) {
   });
   const latest = matching.find(entry => capturedCommandRevision(entry) === revision);
   if (!latest) return { receipt: null, safeToSchedule: matching.every(entry => capturedCommandRevision(entry) !== null) };
-  const { exit_code, failedChecks, numericMismatches } = latest.content;
+  const { exit_code, status, failedChecks, numericMismatches } = latest.content;
   return { safeToSchedule: false, receipt: { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
+    ...(status === 'timed_out' ? { timed_out: true } : {}),
     ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) } };
 }
 
@@ -202,7 +203,7 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const needsCheck = safeToSchedule && binding.executorTarget === path && scopedPatch;
       signal.throwIfAborted();
       const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
-      const reason = 'executor_workspace_check_' + status;
+      const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out' : 'executor_workspace_check_' + status;
       const summary = failed
         ? [reason, ...receipt.failed_checks, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
       return { candidateId: candidate.candidateId, contractRevision: contract.revision, binding: candidate.binding,

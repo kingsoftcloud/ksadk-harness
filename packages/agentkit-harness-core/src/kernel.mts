@@ -1,3 +1,4 @@
+import { balancedInputRecovery } from './balanced-input-recovery.mjs';
 import { recoveryViewPending } from './response-continuation.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
@@ -1973,7 +1974,8 @@ export class NativeKernel {
           const summarizeOnDefault = repairBudgetReturn || takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault;
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
-            ...(this.ports.workspace?.confirmReadViews && (takeover?.pending?.limits || takeover?.active?.limits)
+            ...(this.ports.workspace?.confirmReadViews
+              && (takeover?.pending?.limits || takeover?.active?.limits || balancedInputRecovery(snapshot, configuration))
               ? { confirmReadViews: async views => {
                 try { return await this.ports.workspace!.confirmReadViews!({ ...context, views: copy(views) }); }
                 catch { context.signal.throwIfAborted(); return false; }

@@ -1,6 +1,7 @@
+import { balancedInputRecovery, beginBalancedInputRecovery } from './balanced-input-recovery.mjs';
 import { emptyUsage } from './contracts.mjs';
 import { advanceDirectoryProgress } from './directory-progress.mjs';
-import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolResult, Usage } from './contracts.mjs';
+import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, Usage } from './contracts.mjs';
 import { copy, invariant, canonical } from './values.mjs';
 import { prepareEffect, transition } from './transitions.mjs';
 import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
@@ -168,7 +169,7 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
 function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   const takeover = snapshot.executionRoutingTakeover?.active;
   const scopedRepair = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
-    || takeover?.budgetRunId === snapshot.runId;
+    || takeover?.budgetRunId === snapshot.runId || balancedInputRecovery(snapshot, config);
   return scopedRepair && canRequestReasoningRepair(snapshot, config, config.tools)
     ? config.hostVerification?.workspaceScopePath : undefined;
 }
@@ -206,24 +207,40 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   if (!path || !namedRepairTarget(snapshot, path) || !reader) return null;
-  let call: ToolCall = { callId: 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24),
-    name: 'read_workspace_file', arguments: { path } };
-  // Reserve a bounded plain-source view. Line-number prefixes can turn a
-  // target near the normal preview limit into a partial read. The handoff
-  // still counts the actual wire input before issuing a model request.
-  const properties = reader.parameters.properties;
-  if (properties && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'include_line_numbers')) {
-    const maxChars = Math.min(active.limits?.maxInputTokens ?? 0, 24_000);
-    const plain = { ...call, arguments: { path, include_line_numbers: false,
-      ...(maxChars > 20_000 && Object.hasOwn(properties, 'max_chars') ? { max_chars: maxChars } : {}) } };
-    if (!toolInputRejection(reader, plain)) call = plain;
-  }
+  const call = focusedSourceCall(reader,
+    'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24), path, active.limits?.maxInputTokens);
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     context: { ...snapshot.context, takeoverSourceRead: active.compactionDigest,
       recoveryRepairRead: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
         modelCalls: snapshot.usage.modelCalls, callIds: [call.callId], completeSource: true } },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
   [{ kind: 'routing.takeover_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
+function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, inputLimit?: number): ToolCall {
+  const call: ToolCall = { callId, name: reader.name, arguments: { path } };
+  const properties = reader.parameters.properties;
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)
+    || !Object.hasOwn(properties, 'include_line_numbers')) return call;
+  const maxChars = Math.min(inputLimit ?? 0, 24_000);
+  const plain = { ...call, arguments: { path, include_line_numbers: false,
+    ...(maxChars > 20_000 && Object.hasOwn(properties, 'max_chars') ? { max_chars: maxChars } : {}) } };
+  return toolInputRejection(reader, plain) ? call : plain;
+}
+
+function planBalancedRecoverySource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry): CommitBatch | null {
+  if (snapshot.phase !== 'preparing_context' || toolErrorStreakExhausted(snapshot)
+    || policies.forRun(config).review.reviewPending(snapshot) || modelRoom(snapshot, config) <= 0) return null;
+  const recovery = balancedInputRecovery(snapshot, config);
+  if (!recovery || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === recovery.sourceCallId))) return null;
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  if (!reader || !namedRepairTarget(snapshot, recovery.path)) return null;
+  const call = focusedSourceCall(reader, recovery.sourceCallId, recovery.path);
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+    [{ kind: 'context.balanced_recovery_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
@@ -516,8 +533,9 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         reason: deadlineAcceptance, outcome: null, context },
         [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
     }
-    const takeoverSource = planTakeoverSource(snapshot, config, policies, digest);
-    if (takeoverSource) return takeoverSource;
+    const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
+      ?? planBalancedRecoverySource(snapshot, config, policies);
+    if (recoverySource) return recoverySource;
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {
       // Adopt the new view at a fresh context boundary. Prepared model effects
       // and in-progress compactions keep their admitted transcript and receipts.
@@ -1012,6 +1030,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const delay = retryDelay(result, budget?.delayAttempt ?? attempts, config, random);
       const providerRetryNotBefore = providerRetryDeadline(result, now, config, delay);
       const providerWait = providerRetryNotBefore === undefined ? {} : { providerRetryNotBefore };
+      const recoveryContext = beginBalancedInputRecovery(snapshot, config, result, digest);
+      if (recoveryContext) base.context = recoveryContext;
       // An unavailable provider is not a task failure: pause with a fresh budget so the Host can resume later.
       if (provider && exhausted && ['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '')) return { ...base, phase: 'paused',
         resumePhase: 'preparing_context', outcome: null, reason: 'provider_unavailable', providerErrors: 0,

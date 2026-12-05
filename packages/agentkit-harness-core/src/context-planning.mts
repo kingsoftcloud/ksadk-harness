@@ -1,3 +1,4 @@
+import { balancedInputRecovery } from './balanced-input-recovery.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
   ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage } from './contracts.mjs';
@@ -18,7 +19,7 @@ import { currentInstructionContribution, hostInstructionContribution } from './c
 import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand } from './verification.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -411,6 +412,34 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   }
   return best;
 }
+async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][],
+  digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']): Promise<number[] | undefined> {
+  const recovery = balancedInputRecovery(snapshot, config);
+  const command = recovery && workspaceAcceptanceCommand(snapshot, config);
+  if (!recovery || !command) return undefined;
+  const messages = snapshot.messages;
+  const source = groups.find(group => group.some(index => messages[index]!.callId === recovery.sourceCallId));
+  if (!source) return undefined;
+  const reads = sourceWorkingSetGroup(source.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
+  if (!reads || !reads.some(read => read.path === recovery.path) || confirmReadViews && !await confirmReadViews(reads)) return undefined;
+  const requiredCall = workspaceAcceptanceCallId(snapshot, command, digest);
+  const receipt = groups.find(group => group.some(index => {
+    const message = messages[index]!;
+    return message.role === 'tool' && !message.history && message.callId === requiredCall && message.toolOutcome === 'ok';
+  }));
+  const report = [...groups].reverse().find(group => group.some(index => {
+    const message = messages[index]!;
+    return message.role === 'user' && !message.history && message.kind === 'verification_observation';
+  }));
+  if (!receipt || !report || receipt[0]! > report[0]!) return undefined;
+  const keep = mandatoryIndexes(snapshot, groups, config);
+  for (const index of [...receipt, ...report]) keep.add(index);
+  return groups.flatMap(group => group[0]! >= source[0]! || group.some(index => {
+    const message = messages[index]!;
+    return keep.has(index) || message.kind === 'guidance' || message.media?.length;
+  }) ? group : []);
+}
+
 /** Fresh, bounded source identities are protected before applying token ceilings. */
 async function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration,
   groups: number[][], indexes: number[], refs: string[], confirmReadViews?: ContextCounters['confirmReadViews']): Promise<number[][]> {
@@ -777,6 +806,18 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const retainScopedSupport = preserveHandoffReads && !handoff?.returnToDefault
     || !fits && Boolean(state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId);
+  if (!forceCompaction && !handoff && !state.compaction) {
+    const selected = await balancedRepairIndexes(snapshot, config, groups, digest, counters.confirmReadViews);
+    if (selected && selected.length < indexes.length) {
+      const focused = view(selected);
+      const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
+      if (canSend(post) && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
+        assertHookFeedbackRetained(snapshot, focused);
+        return result('ready', 'balanced_rate_limit_repair_context', focused,
+          { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
+      }
+    }
+  }
   const workingSet = forceCompaction && !preserveHandoffReads ? []
     : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
       retainScopedSupport ? counters.confirmReadViews : undefined);

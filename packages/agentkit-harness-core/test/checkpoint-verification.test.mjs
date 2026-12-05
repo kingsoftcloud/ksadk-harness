@@ -720,13 +720,17 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
 for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cutoff'], ['routed', 'hard-deadline'],
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
-  ['fixed', 'balanced-draft-cutoff-fallback']])
+  ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
+  ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
-  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff;
+  const inputLimited = scenario.includes('input-limit');
+  const incompleteRead = scenario.endsWith('partial-read');
+  const changedSource = scenario.endsWith('changed-source');
+  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff || inputLimited;
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const verifierRef = 'engine.workspace-command-receipt';
@@ -737,7 +741,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       evidenceTools: ['run_command'], contextSourceId: null, ...(needsFollowup ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, requestTimeoutMs: 220_000, providerFamily: 'openai-chat',
-      ...(balanced ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}) },
+      ...(balanced ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}),
+      ...(inputLimited ? { maxRateLimitRetries: 3 } : {}) },
+    ...(inputLimited ? { providerRecoveryPolicy: 'provider-recovery/v3', rateLimitRetryPolicy: 'short-exponential/v2' } : {}),
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
@@ -748,15 +754,20 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const store = new MemoryRunStore();
   const receipts = [];
   const requestsSeen = [];
-  let elapsed = 0, revision = 0, requests = 0;
+  let elapsed = 0, revision = 0, requests = 0, recoveryReads = 0;
   const kernel = new NativeKernel({ store, owner: 'late-routed-repair', digest, monotonicNow: () => elapsed, ports: {
-    workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+    workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; },
+      async confirmReadViews() { return !changedSource; } },
     context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1',
-      countRequest: async () => 20, countText: async () => 10 } },
+      countRequest: async ({ messages }) => inputLimited
+        ? messages.reduce((count, message) => count + Math.ceil(message.content.length / 4), 20) : 20,
+      countText: async () => 10 } },
     model: { async generate(request) {
       requestsSeen.push({ tools: request.tools.map(tool => tool.name), choice: request.toolChoice });
       if (++requests === 1) {
         if (!cutoff) elapsed = 211_000;
+        if (inputLimited) return { ...call('read_workspace_file'),
+          toolCalls: [{ callId: 'support-read', name: 'read_workspace_file', arguments: { path: 'support.js' } }] };
         return call('read_workspace_file');
       }
       if (requests === 2 && route === 'fixed') return {
@@ -777,6 +788,13 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.equal(reduceModel(unchecked, finish(), config, 0, 0, digest).phase, 'verifying');
         return { ...finish(), text: 'I could not finish the repair.' };
       }
+      if (inputLimited && requests === repairRequest + 1) {
+        assert.deepEqual(receipts, [0, 1]);
+        assert.ok(request.messages.some(message => message.callId === 'support-read'));
+        return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit', retryAfterMs: 1,
+          failureDiagnostic: { contract: 'model-failure-diagnostic/v4', protocol: 'openai-chat', phase: 'http-error',
+            code: 'http_rate_limit', httpStatus: 429, gateway: { type: 'IPM Ratelimit' } } };
+      }
       if (draftCutoff && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);
         return { ...finish(), kind: 'output_limit', text: 'I would edit the remaining case by',
@@ -793,11 +811,22 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.equal(request.toolChoice, undefined);
         assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
       }
-      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff) + Number(rejectedSelection)) {
+      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff || inputLimited) + Number(rejectedSelection)) {
         const state = store.load(scope, 'run').snapshot;
         assert.equal(state.reasoningStallRetry, false);
         assert.equal(state.verification.status, 'failed');
         assert.deepEqual(receipts, [0, 1]);
+        if (inputLimited) {
+          assert.equal(recoveryReads, Number(balanced));
+          assert.equal(request.messages.some(message => message.callId === 'support-read'), !balanced || incompleteRead || changedSource);
+          if (balanced) assert.ok(request.messages.some(message => message.role === 'tool'
+            && message.name === 'read_workspace_file' && message.content.includes('module.exports = 1;')));
+          assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'run_command'));
+          assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
+          assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);
+          assert.equal(store.events(scope, 'run').filter(event => event.kind === 'context.balanced_recovery_source_scheduled').length,
+            Number(balanced));
+        }
         assert.ok(request.tools.some(tool => tool.name === 'edit_workspace_file'
           && tool.parameters.properties.path.enum[0] === 'module.js'));
         assert.ok(!request.tools.some(tool => tool.name === 'run_command' || tool.name === 'submit_final_output'));
@@ -822,13 +851,21 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       if (deadlineExpired) elapsed = 240_001;
       else if (scenario === 'retry-crosses-reserve') elapsed = 211_530;
       if (needsFollowup) {
-        elapsed = 223_261;
+        if (!inputLimited) elapsed = 223_261;
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'first-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
       return call('edit_workspace_file');
     } },
     tools: { async execute({ call: action }) {
+      if (inputLimited && action.name === 'read_workspace_file') {
+        const { path } = action.arguments;
+        if (action.callId !== 'support-read') recoveryReads++;
+        return { status: 'ok', content: { ok: true, path,
+          content: path === 'module.js' ? '1 | module.exports = 1;' : ('old support text '.repeat(1000)),
+          partial: incompleteRead && path === 'module.js', truncated: false,
+          read_range: { start: 1, end: 1 }, total_lines: 1 } };
+      }
       if (action.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
       if (action.name === 'edit_workspace_file') {
         elapsed += 100;
@@ -862,7 +899,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff) + Number(rejectedSelection));
+  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff || inputLimited) + Number(rejectedSelection));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

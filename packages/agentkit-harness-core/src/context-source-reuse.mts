@@ -66,6 +66,21 @@ function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration
   };
 }
 
+function terminalCommandOutput(message: Message, call: ToolCall): ObjectValue | null {
+  if (message.history || message.content.length < 384 || message.content.length > 128_000) return null;
+  try {
+    const output = parseNativeJson(message.content);
+    if (!object(output) || output.ok !== true || typeof output.task_id !== 'string' || output.task_id !== call.arguments.task_id
+      || !(output.status === 'completed' || output.status === 'failed')
+      || output.evidence_incomplete !== false || output.output_may_be_truncated !== false
+      || !Number.isSafeInteger(output.exit_code) || typeof output.stdout_cursor !== 'number' || output.stdout_cursor < 0
+      || !Number.isSafeInteger(output.stdout_cursor) || typeof output.stderr_cursor !== 'number' || output.stderr_cursor < 0
+      || !Number.isSafeInteger(output.stderr_cursor)
+      || typeof output.stdout !== 'string' || typeof output.stderr !== 'string') return null;
+    return output;
+  } catch { return null; }
+}
+
 /** Index once per planning call. Each selected view chooses its own retained
  * anchor, so pruning or summary selection cannot leave a dangling text-only
  * reference. Immutable receipts and canonical history are never changed.
@@ -74,9 +89,13 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
   (messages: Message[]) => Message[] {
   if (!config.contextPolicy?.enabled || config.contextPolicy.sourceReusePolicy !== 'captured-source/v1') return messages => messages;
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
+  const commandReader = definitions.get('read_command_output');
+  const reuseCommandOutput = commandReader?.readOnly === true && commandReader.contextRetention !== 'persistent'
+    && commandReader.recoveryPolicy === 'safe-read/v1';
   const artifacts = new Map(snapshot.artifactRefs.map(ref => [ref.uri, ref]));
   type Entry = { original: string; key: string; ref: string; digest: string; path: string };
   const entries = new Map<string, Entry | null>();
+  const commandOutputs = new Map<string, ObjectValue | null>();
   const calls = new Map(snapshot.messages.flatMap(message => message.toolCalls ?? []).map(call => [call.callId, call]));
   const replaceSupersededPages = supersededTakeoverPages(snapshot, config, calls, digest);
   const originals = new Map(snapshot.messages.filter(message => message.role === 'tool' && message.callId).map(message => [message.callId!, message]));
@@ -106,10 +125,28 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
     for (const message of messages) if (message.role === 'assistant' && message.toolCalls?.length)
       latestCalls = message.toolCalls.map(call => call.callId);
     const fresh = new Set(latestCalls), anchors = new Map<string, string>();
+    const commandAnchors = new Map<string, string>();
     return replaceSupersededPages(messages.map(message => {
       const original = message.callId ? originals.get(message.callId) : undefined;
       if (!original || message.content !== original.content || message.role !== 'tool' || message.toolOutcome !== 'ok'
         || message.persistent || message.media?.length) return message;
+      if (reuseCommandOutput && message.name === 'read_command_output' && message.callId) {
+        const call = calls.get(message.callId);
+        if (call?.name !== message.name) return message;
+        if (!commandOutputs.has(message.callId)) commandOutputs.set(message.callId, terminalCommandOutput(original, call));
+        const output = commandOutputs.get(message.callId);
+        if (!output) return message;
+        const anchor = commandAnchors.get(message.content);
+        if (!anchor) { commandAnchors.set(message.content, message.callId); return message; }
+        const { task_id, status, exit_code, stdout_cursor, stderr_cursor } = output;
+        const content = canonical({ type: 'terminal_command_output_reused', ok: true, task_id, status, exit_code,
+          stdout_cursor, stderr_cursor, output_may_be_truncated: false, retained_call_id: anchor,
+          notice: 'This finished command returned the same output page as the referenced tool call. Use that output to continue.' });
+        if (content.length >= message.content.length) return message;
+        const view = { ...message, content };
+        delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
+        return view;
+      }
       // Summarized/omitted source bodies are not parsed or hashed again.
       if (!entries.has(message.callId!)) entries.set(message.callId!, inspect(original));
       const entry = entries.get(message.callId!);

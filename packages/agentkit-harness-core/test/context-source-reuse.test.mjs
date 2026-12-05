@@ -59,6 +59,40 @@ test('selection and earlier cleanup cannot remove the anchor or resurrect a clea
   const cleared=structuredClone(f.snapshot.messages);cleared[2].content='{"type":"historical_tool_result_cleared"}';
   const view=project(cleared);assert.equal(reused(view).length,0);assert.equal(view[2].content,cleared[2].content);
 });
+test('only identical complete terminal command pages refer to an output already retained in the request', () => {
+  const { config, snapshot } = setup();
+  const name = 'read_command_output', task = 'a'.repeat(64);
+  config.tools.push(tool({ name, recoveryPolicy: 'safe-read/v1' }));
+  const output = {
+    ok: true, task_id: task, status: 'failed', exit_code: 1, evidence_incomplete: false, output_may_be_truncated: false,
+    stdout: 'failure details\n'.repeat(120), stderr: '', stdout_cursor: 1920, stderr_cursor: 0,
+  };
+  const pair = (callId, changes = {}, args = {}) => [
+    { role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: { task_id: task, ...args } }] },
+    { role: 'tool', callId, name, toolOutcome: 'ok', content: canonical({ ...output, ...changes }) },
+  ];
+  const first = pair('first-page'), duplicate = pair('duplicate-page');
+  const distinct = [
+    ...pair('pending', { status: 'running' }), ...pair('still-pending', { status: 'running' }),
+    ...pair('truncated', { output_may_be_truncated: true }), ...pair('still-truncated', { output_may_be_truncated: true }),
+    ...pair('uncertain', { evidence_incomplete: true }), ...pair('still-uncertain', { evidence_incomplete: true }),
+    ...pair('next-page', { stdout: 'A distinct page\n'.repeat(110), stdout_cursor: 3680 }, { stdout_cursor: 1920 }),
+  ];
+  snapshot.messages = [snapshot.messages[0], ...first, ...distinct, ...duplicate];
+  const before = structuredClone(snapshot);
+  const project = sourceReuseProjector(snapshot, config, digest);
+  const view = project(snapshot.messages);
+  assert.equal(view[2].content, first[1].content);
+  assert.deepEqual(view.slice(3, -2), distinct);
+  const reused = JSON.parse(view.at(-1).content);
+  assert.equal(reused.type, 'terminal_command_output_reused');
+  assert.equal(reused.retained_call_id, first[1].callId);
+  assert.equal(reused.exit_code, 1);
+  assert.equal(reused.stdout_cursor, output.stdout_cursor);
+  assert.equal(project([snapshot.messages[0], ...duplicate]).at(-1).content, duplicate[1].content);
+  assert.deepEqual(snapshot, before);
+  validateContextMessages(view);
+});
 test('omitted historical bodies are not inspected by the per-view source index',()=>{
   const f=setup(),message=f.pairs[1][1],body=message.content;let visits=0;
   Object.defineProperty(message,'content',{get(){visits++;return body;},enumerable:true});

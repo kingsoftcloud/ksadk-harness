@@ -296,3 +296,69 @@ for (const cutoff of [false, true]) test(`the last model slot repairs a failed w
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, 'verified');
   assert.deepEqual(tests, [1, 2]);
 });
+
+for (const patchPasses of [false, true]) test(`output recovery hands the current patch to acceptance (pass=${patchPasses})`, async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const item = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Repair the implementation.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [item] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: ['write', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false })),
+    outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+    profile: { ...fixture().config.profile, requestTimeoutMs: 210_000 },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 220_000 },
+  });
+  const store = new MemoryRunStore();
+  let elapsed = 0, models = 0, revision = 0;
+  const checks = [];
+  const kernel = new NativeKernel({ store, owner: 'deadline-acceptance', digest, monotonicNow: () => elapsed, ports: {
+    workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+    model: { async generate() {
+      switch (++models) {
+        case 1: return call('write');
+        case 2: return { ...call('run_command'), toolCalls: [{ callId: 'check-old', name: 'run_command', arguments: { command: 'npm test' } }] };
+        case 3: return { ...call('write'), toolCalls: [{ callId: 'patch', name: 'write', arguments: {} }] };
+        case 4:
+          elapsed = 189_480;
+          return { ...finish(), text: '', kind: 'output_limit', textCommitVersion: 'provider-finished-text/v1',
+            outputBoundary: 'no-visible-output/v1', usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        case 5:
+          elapsed = 210_011;
+          return { ...call('write'), toolCalls: [{ callId: 'late', name: 'write', arguments: {} }] };
+        default: assert.fail('The acceptance window must not issue a new model request');
+      }
+    } },
+    tools: { async execute({ call: action }) {
+      assert.notEqual(action.callId, 'late');
+      if (action.name === 'write') {
+        revision++;
+        return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['solution.js'] };
+      }
+      assert.equal(action.arguments.command, 'npm test');
+      assert.ok(!checks.includes(revision));
+      checks.push(revision);
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
+        exit_code: patchPasses && revision === 2 ? 0 : 1 } };
+    } },
+    verification: { async verify(request) {
+      const status = !checks.includes(revision) ? 'not_run' : patchPasses && revision === 2 ? 'passed' : 'failed';
+      return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+        checks: [{ id: item.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          repairable: status !== 'passed', safeSummary: 'Check receipt status', evidenceRefs: ['observed'] }] });
+    } },
+  } });
+  kernel.start(snapshot, config);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(result.phase, patchPasses ? 'completed' : 'paused', result.reason);
+  assert.equal(result.outcome, patchPasses ? 'verified' : null);
+  assert.equal(result.verification.workspaceRevision, 'v2');
+  assert.equal(result.verification.status, patchPasses ? 'passed' : 'failed');
+  assert.equal(models, 5);
+  assert.deepEqual(checks, [1, 2]);
+  assert.equal(revision, 2);
+  const reopened = new NativeKernel({ store, owner: 'replacement', digest, ports: {
+    model: { generate: () => assert.fail('No model replay') }, tools: { execute: () => assert.fail('No tool replay') },
+  } });
+  assert.equal((await reopened.runUntilIdle(scope, 'run')).phase, result.phase);
+});

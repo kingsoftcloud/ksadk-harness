@@ -207,3 +207,45 @@ for (const backend of ['memory', 'sqlite']) {
     assert.equal(starts, 1); assert.equal(models, 1);
   });
 }
+
+for (const outcome of ['settled', 'pending', 'lost claim']) test(`hard deadline admits one owned child cleanup (${outcome})`, async () => {
+  const loseClaim = outcome === 'lost claim';
+  const { config, snapshot } = fixture({ childLifecyclePolicy: 'owned-background/v2', limits: { maxWallMs: 240_000 } });
+  const allocation = reservation({ operationKey: 'start', call: call('start', 'start_child') });
+  const expired = { ...snapshot, phase: 'finalizing', activeElapsedMs: 240_000, outcome: 'budget_exhausted',
+    reason: 'wall_time_hard_limit', childBudgetReservations: [allocation], childRunIds: ['child'] };
+  const store = new MemoryRunStore();
+  store.create(config, snapshot);
+  const lease = store.acquire(scope, 'run', 'expired-worker', 1, 10);
+  const closed = transition(snapshot, expired);
+  store.commit(scope, 'run', lease, 2, snapshot.revision, closed);
+  if (loseClaim) {
+    const batch = prepareChildLifecycle(closed.snapshot, config);
+    store.commit(scope, 'run', lease, 3, closed.snapshot.revision, batch);
+    store.claim(scope, 'run', lease, 4, batch.intents[0].operationKey);
+  }
+  let cancels = 0;
+  const kernel = new NativeKernel({ store, owner: 'child-cleanup', digest, now: () => 100,
+    ports: {
+      model: { generate: () => assert.fail('No model after deadline') },
+      tools: { execute: () => assert.fail('No task tools after deadline') },
+      children: { async collect(request) {
+        cancels++;
+        assert.equal(request.action, 'cancel');
+        assert.deepEqual(request.reservations, [allocation]);
+        const results = outcome === 'settled' ? [{ status: 'error', content: { status: 'canceled' }, childRunIds: ['child'],
+          resourceUsage: emptyUsage(), childBudgetSettlement: { childRunId: 'child', parentOperationKey: allocation.parentOperationKey,
+            childRequestDigest: allocation.childRequestDigest, terminalSnapshotDigest: digest('canceled') } }] : [];
+        return { operationKey: request.operationKey, results, approvals: [], pendingChildRunIds: results.length ? [] : ['child'], errorCode: null };
+      }, reconcile: async () => null },
+    },
+  });
+  const result = await kernel.runUntilIdle(scope, 'run', { signal: AbortSignal.timeout(2000) });
+  assert.equal(result.phase, outcome === 'settled' ? 'failed' : 'interrupted');
+  assert.equal(result.childLifecycleFailure, outcome === 'settled' ? null : 'cancel');
+  assert.equal(Boolean(result.childBudgetReservations[0].settledUsageDigest), outcome === 'settled');
+  assert.equal(cancels, loseClaim ? 0 : 1);
+  const saved = store.load(scope, 'run');
+  assert.equal(saved.intents.filter(intent => intent.kind === 'child' && intent.payload.action === 'cancel').length, 1);
+  assert.deepEqual(await kernel.runUntilIdle(scope, 'run'), result);
+});

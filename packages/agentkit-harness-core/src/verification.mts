@@ -33,6 +33,20 @@ function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfigurat
   return command?.[1]?.trim() || null;
 }
 
+export function deadlineAcceptanceReason(snapshot: RunSnapshot): string | null {
+  const handoff = snapshot.context.deadlineAcceptance;
+  return handoff && typeof handoff === 'object' && !Array.isArray(handoff)
+    && handoff.goalRevision === snapshot.goalRevision && typeof handoff.reason === 'string' ? handoff.reason : null;
+}
+
+export function handoffToDeadlineAcceptance(snapshot: RunSnapshot, config: RunConfiguration,
+  changes: Partial<RunSnapshot>, available: boolean): Partial<RunSnapshot> {
+  if (!available || changes.phase !== 'paused' || !['output_recovery_deadline', 'routing_delivery_time_unavailable'].includes(changes.reason ?? '')
+    || !workspaceAcceptanceCommand(snapshot, config)) return changes;
+  return { ...changes, phase: 'preparing_context', reason: null, resumePhase: null, reasoningStallRetry: false,
+    context: { ...(changes.context ?? snapshot.context), deadlineAcceptance: { goalRevision: snapshot.goalRevision, reason: changes.reason! } } };
+}
+
 export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string): ToolCall | null {
   const command = workspaceAcceptanceCommand(snapshot, config), report = snapshot.verification;
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'

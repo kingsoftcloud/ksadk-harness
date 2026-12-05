@@ -897,9 +897,14 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       retainScopedSupport ? counters.confirmReadViews : undefined);
   const firstRecoveryView = recoveryViewPending(snapshot, config);
   const repairPath = config.hostVerification?.workspaceScopePath;
+  const fields = config.outputRecoveryPolicy === 'response-boundary/v9' && tools.length === 1 && tools[0]?.name === 'edit_workspace_file'
+    ? tools[0].parameters.properties : null;
+  const editPath = fields && typeof fields === 'object' && !Array.isArray(fields) ? fields.path : null;
+  const members = editPath && typeof editPath === 'object' && !Array.isArray(editPath) ? editPath.enum : null;
+  const focusedTarget = Array.isArray(members) && members.length === 1 && typeof members[0] === 'string' ? members[0] : undefined;
   const scopedFirstRecovery = policy.enabled && snapshot.reasoningStallRetry === true && snapshot.continuations === 1
-    && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision && repairPath
-    && canRequestReasoningRepair(snapshot, config, tools) ? repairPath : undefined;
+    && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision
+    ? focusedTarget ?? (repairPath && canRequestReasoningRepair(snapshot, config, tools) ? repairPath : undefined) : undefined;
   const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
   const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision
     && Array.isArray(savedRefs) ? new Set(savedRefs.filter((ref): ref is string => typeof ref === 'string')) : undefined;

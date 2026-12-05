@@ -1049,6 +1049,15 @@ test('the first scoped repair retry previews old support reads and preserves the
   assert.equal(plan.messages.find(message => message.callId === check.callId).content, 'Exit 1: expected 14; received 4.');
   assert.equal(plan.admission.maxOutputTokens, normal.admission.maxOutputTokens);
   assert.deepEqual(snapshot, before);
+  const scopedEdit = tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false,
+    parameters: { type: 'object', properties: { path: { type: 'string', enum: ['src/target.js'] } } } });
+  // An executor can already have the complete target and a one-file catalog
+  // when its first attempt cuts off, before a required check has run.
+  const firstEdit = await planNativeContext({ ...retry, verification: null },
+    { ...config, hostVerification: { ...config.hostVerification, workspaceScopePath: undefined } }, [scopedEdit], counters, digest, false, true);
+  assert.equal(firstEdit.reason, 'reasoning_recovery_scoped_source_previews');
+  assert.deepEqual(firstEdit.toolResultPruning.toolCallIds, ['support.js']);
+  assert.equal(firstEdit.messages.find(message => message.callId === './src/target.js').content, source('./src/target.js'));
 });
 
 test('spent parallel reads retain the first file and explicit task paths; a new read remains available in full', async () => {

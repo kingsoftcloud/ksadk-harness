@@ -139,7 +139,8 @@ export function contextContinuity(snapshot: RunSnapshot, config: RunConfiguratio
   const counts = ({ modelCalls, toolCalls }: Usage) => ({ modelCalls, toolCalls });
   const budgets = ['maxWallMs', 'maxModelCalls', 'maxToolCalls', 'maxRepairs', 'maxSubagentDepth',
     'finalizationReserveModelCalls', 'finalizationReserveWallMs', 'verificationReserveModelCalls'] as const;
-  const limits = Object.fromEntries(budgets.filter(key => config.limits[key] !== null).map(key => [key, config.limits[key]]));
+  const limits = { ...Object.fromEntries(budgets.filter(key => config.limits[key] !== null).map(key => [key, config.limits[key]])),
+    ...(config.limits.deadlineAt === undefined ? {} : { deadlineAt: config.limits.deadlineAt }) };
   const optional = ['workspaceRevision', 'workspaceModifiedPaths', 'artifactRefs', 'pendingInteraction', 'childBudgetReservations',
     'childRunIds', 'childApproval', 'children', 'backgroundCommands', 'verification'];
   const model = { ...full, schemaVersion: 'agentkit.native-context-continuity/v3', contract, limits,
@@ -173,7 +174,12 @@ export function splitContextContinuity(continuity: ObjectValue): { fixed: Object
     note: 'Fixed run facts. Current state is in the latest execution_continuity message with part=current; fields omitted there are empty.' };
   const current: Record<string, unknown> = { part: 'current' };
   for (const [key, value] of Object.entries(continuity)) {
-    if (STATIC_CONTINUITY_KEYS.includes(key)) fixed[key] = value;
+    if (key === 'limits' && value && typeof value === 'object' && !Array.isArray(value) && typeof value.deadlineAt === 'number') {
+      // The absolute deadline is stable. The driver-only active-time cap is
+      // recalculated even between preparation steps of the same request.
+      const { maxWallMs: _activeTimeCap, ...staticLimits } = value;
+      fixed.limits = staticLimits;
+    } else if (STATIC_CONTINUITY_KEYS.includes(key)) fixed[key] = value;
     else if (key === 'backgroundCommands' && Array.isArray(value)) {
       const pending = value.filter(command => !(command as { notified?: boolean }).notified);
       if (pending.length) current.backgroundCommands = pending;

@@ -712,9 +712,10 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
 }
 
 for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cutoff'], ['routed', 'hard-deadline'],
-  ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline']])
+  ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
+  const needsFollowup = scenario === 'committed-repair-crosses-reserve';
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const verifierRef = 'engine.workspace-command-receipt';
@@ -722,7 +723,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const { config, snapshot } = fixture({
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null },
+      evidenceTools: ['run_command'], contextSourceId: null, ...(needsFollowup ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, requestTimeoutMs: 220_000 },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
@@ -750,18 +751,37 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         ...call('run_command'), toolCalls: [{ callId: 'existing-check', name: 'run_command', arguments: { command: 'npm test' } }],
       };
       if (requests === cutoffRequest && cutoff) {
-        elapsed = scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
+        elapsed = needsFollowup ? 85_835 : scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
         return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
           outputBoundary: 'no-visible-output/v1', usageReported: true,
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
       }
+      if (needsFollowup && requests === repairRequest + 1) {
+        const state = store.load(scope, 'run').snapshot;
+        assert.equal(state.reasoningStallRetry, false);
+        assert.equal(state.verification.status, 'failed');
+        assert.deepEqual(receipts, [0, 1]);
+        assert.ok(request.tools.some(tool => tool.name === 'edit_workspace_file'
+          && tool.parameters.properties.path.enum[0] === 'module.js'));
+        assert.ok(!request.tools.some(tool => tool.name === 'run_command' || tool.name === 'submit_final_output'));
+        assert.ok(!request.messages.some(message => message.kind === 'deadline_delivery_policy'));
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'second-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      }
       assert.equal(requests, repairRequest, 'A passing required receipt completes the task.');
       assert.deepEqual(receipts, [0]);
-      assert.equal(request.toolChoice, 'required');
-      assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
+      if (!needsFollowup) {
+        assert.equal(request.toolChoice, 'required');
+        assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
+      }
       assert.ok(!request.messages.some(message => message.kind === 'deadline_delivery_policy'));
       if (deadlineExpired) elapsed = 240_001;
       else if (scenario === 'retry-crosses-reserve') elapsed = 211_530;
+      if (needsFollowup) {
+        elapsed = 223_261;
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'first-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      }
       return call('edit_workspace_file');
     } },
     tools: { async execute({ call: action }) {
@@ -774,13 +794,14 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       assert.equal(action.arguments.command, 'npm test');
       assert.ok(!receipts.includes(revision), 'Do not rerun an acceptance command on a checked revision.');
       receipts.push(revision);
-      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision ? 0 : 1 } };
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
+        exit_code: revision === (needsFollowup ? 2 : 1) ? 0 : 1 } };
     } },
     verification: {
       workspaceAcceptance: route === 'fixed' ? () => 'ready'
         : run => run.context.routedLeadRepairGoal === run.goalRevision ? 'ready' : 'lead_repair',
       async verify(request) {
-        const status = receipts.includes(revision) ? revision ? 'passed' : 'failed' : 'not_run';
+        const status = receipts.includes(revision) ? revision === (needsFollowup ? 2 : 1) ? 'passed' : 'failed' : 'not_run';
         return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
           checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
             repairable: status !== 'passed', safeSummary: 'Command status', evidenceRefs: ['current-revision-receipt'] }] });
@@ -792,12 +813,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const expectedOutcome = deadlineExpired ? 'budget_exhausted' : 'verified';
   assert.equal(result.outcome, expectedOutcome, JSON.stringify({ reason: result.reason, receipts, requestsSeen,
     events: store.events(scope, 'run').slice(-12).map(event => event.kind) }));
-  assert.equal(revision, deadlineExpired ? 0 : 1);
-  if (!deadlineExpired) assert.equal(result.verification.workspaceRevision, 'v1');
-  assert.deepEqual(receipts, deadlineExpired ? [0] : [0, 1]);
+  assert.equal(revision, deadlineExpired ? 0 : needsFollowup ? 2 : 1);
+  if (!deadlineExpired) assert.equal(result.verification.workspaceRevision, 'v' + revision);
+  assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
-  assert.deepEqual(receipts, deadlineExpired ? [0] : [0, 1]);
-  assert.equal(requests, repairRequest);
+  assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
+  assert.equal(requests, repairRequest + Number(needsFollowup));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

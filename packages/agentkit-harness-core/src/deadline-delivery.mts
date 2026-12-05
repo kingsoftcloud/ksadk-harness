@@ -36,7 +36,10 @@ export function workspaceRepairInDeliveryWindow(snapshot: RunSnapshot, config: R
     && read.goalRevision === snapshot.goalRevision && read.workspaceRevision === snapshot.workspaceRevision
     && read.modelCalls === snapshot.usage.modelCalls;
   return wallDeliveryOnly(snapshot, config) && workspaceRepairCanUseReserve(snapshot, config)
-    && (snapshot.context.routedLeadRepairGoal === snapshot.goalRevision || snapshot.reasoningStallRetry === true || !!readForRepair);
+    && (snapshot.context.routedLeadRepairGoal === snapshot.goalRevision || snapshot.reasoningStallRetry === true || !!readForRepair
+      // Committing a repair clears the cutoff flag. A fresh failed check can
+      // still require a follow-up edit within the already bound scope.
+      || !!config.hostVerification?.workspaceScopePath && snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision);
 }
 /** A failed, current required check still needs work. Leave runtime/route hard limits in force. */
 export function workspaceRepairCanUseReserve(snapshot: RunSnapshot, config: RunConfiguration): boolean {

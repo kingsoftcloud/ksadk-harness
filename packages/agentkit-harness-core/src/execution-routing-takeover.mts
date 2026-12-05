@@ -66,13 +66,19 @@ function cutoffReturnWindow(snapshot: RunSnapshot, config: RunConfiguration) {
   return { state, active, firstActionMs: limits.firstActionMs, repairWindow: reserve + limits.firstActionMs };
 }
 
-/** Bound the first attempt if a return still leaves time for a repair and recheck. */
+/** Bound reasoning before the first repair while a return still leaves time to act and verify. */
 export function takeoverFirstActionMs(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number): number | undefined {
   const window = cutoffReturnWindow(snapshot, config);
-  if (!window || window.active.startedModelCalls === undefined || !Number.isFinite(remainingMs)
-    || snapshot.usage.modelCalls !== window.active.startedModelCalls + (window.active.rateLimitedAttempts ?? 0) + 1
+  const startedModelCalls = window?.active.startedModelCalls;
+  if (!window || startedModelCalls === undefined || !Number.isFinite(remainingMs)
     || remainingMs <= window.firstActionMs + window.repairWindow) return;
-  return window.firstActionMs;
+  const { active } = window;
+  // Reading the remainder of a large file does not change the failed checkpoint.
+  // Existing handoffs without a revision seal retain the first-request bound.
+  const beforeRepair = active.startingWorkspaceRevision
+    ? active.startingWorkspaceRevision === snapshot.workspaceRevision
+    : snapshot.usage.modelCalls === startedModelCalls + (active.rateLimitedAttempts ?? 0) + 1;
+  return beforeRepair ? window.firstActionMs : undefined;
 }
 
 /** Preserve a repair opportunity after a completed response with no usable action. */
@@ -137,6 +143,7 @@ export interface RoutingTakeoverState {
   };
   active?: RoutingTakeoverSelection & {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
+    startingWorkspaceRevision?: string;
   };
 }
 
@@ -223,6 +230,7 @@ export function completedRoutingCompaction(snapshot: RunSnapshot, plan: ContextP
     || plan.admission.countedInputTokens > history.routingInputCeiling
     || plan.admission.countedInputTokens + 256 > pending.limits.maxInputTokens)) return null;
   return { evaluated: state.evaluated, active: { profileId: pending.profileId, modelId: pending.modelId,
+    startingWorkspaceRevision: pending.workspaceRevision,
     ...(pending.limits ? { limits: pending.limits, budgetRunId: snapshot.runId, startedModelCalls: snapshot.usage.modelCalls } : {}),
     receiptKeys: pending.receiptKeys, compactionDigest: digest(history) } };
 }

@@ -32,8 +32,11 @@ const takeoverStreams = {
   cutoff: 'a slow completed cascade cutoff returns once and verifies in the same run',
   reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
   action: 'a tool draft within the first action budget lets the takeover finish and verify',
+  'paged-source': 'reading another source page preserves the reasoning deadline until a repair changes the workspace',
 };
 for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
+  const startsWithRead = stream === 'cutoff' || stream === 'paged-source';
+  const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source';
   const verifierRef = 'engine.workspace-command-receipt';
   const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
     evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' };
@@ -53,7 +56,8 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const checks = (status, evidenceRefs = ['original-check']) => [{ id: config.contract.acceptance[0].id,
     verifierId: verifierRef, verifierVersion: '1', status, verificationMethod: 'deterministic', repairable: status !== 'passed',
     safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
-  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: stream === 'cutoff' ? 1 : 2,
+  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: startsWithRead ? 1 : 2,
+    ...(stream === 'paged-source' ? { startingWorkspaceRevision: 'v1' } : {}),
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
@@ -79,6 +83,9 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(takeoverFirstActionMs(firstClaim, config, 80_001), 25_000);
   assert.equal(takeoverFirstActionMs(firstClaim, config, 80_000), undefined);
   assert.equal(takeoverFirstActionMs({ ...firstClaim, verification: null }, config, 100_000), undefined);
+  assert.equal(takeoverFirstActionMs({ ...firstClaim, workspaceRevision: 'edited', checkpointWorkspaceRevision: 'edited',
+    verification: { ...firstClaim.verification, workspaceRevision: 'edited' } }, config, 100_000),
+  stream === 'paged-source' ? undefined : 25_000);
 
   let clock = 0, revision = 'v1', routes = 0, summaries = 0, cutoffs = 0, defaultCalls = 0;
   const effects = [], checked = ['v1'];
@@ -100,19 +107,19 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
         if (request.routingModel) {
           assert.equal(request.routingModel.modelId, 'slow-model');
           cutoffs++;
+          if (startsWithRead && cutoffs === 1) {
+            return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+              toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
+          }
           if (stream !== 'cutoff') {
             emit({ kind: 'thinking', text: 'Considering the failed check' });
             clock += 10_000;
             emit(stream === 'action' ? { kind: 'tool_delta', text: '{"path":' } : { kind: 'activity', text: '' });
             clock += stream === 'action' ? 53_000 : 16_000;
             emit({ kind: 'activity', text: '' });
-            if (stream === 'reasoning') assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
+            if (yieldsDuringStream) assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
             return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
               callId: stream === 'action' ? 'takeover-edit' : 'must-not-execute', arguments: { path: 'module.js' } }] };
-          }
-          if (cutoffs === 1) {
-            return { kind: 'tool_calls', text: '', usage: emptyUsage(),
-              toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
           }
           clock += 63_000;
           return cutoff;
@@ -156,14 +163,14 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.deepEqual(effects, ['read_workspace_file', 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
   assert.equal(summaries, stream === 'action' ? 0 : 1);
-  assert.equal(cutoffs, stream === 'cutoff' ? 2 : 1);
+  assert.equal(cutoffs, startsWithRead ? 2 : 1);
   assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
   assert.equal(routes, 0);
   assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
   assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' ? undefined : true);
   const events = store.events(scope, 'run');
   assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
-  if (stream === 'reasoning') {
+  if (yieldsDuringStream) {
     const returned = events.find(event => event.kind === 'routing.return_requested');
     assert.equal(returned.payload.reason, 'first_action_window_exhausted');
     assert.equal(returned.payload.remainingMs, 139_000);

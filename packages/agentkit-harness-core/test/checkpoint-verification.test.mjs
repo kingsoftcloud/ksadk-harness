@@ -487,6 +487,7 @@ for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
 test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
+  const exerciseReview = requiredEdits === 4;
   const { config, snapshot } = fixture({
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
@@ -494,15 +495,18 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, providerFamily, reasoningEffort: 'low' },
     tools: ['read_workspace_file', 'edit_workspace_file', 'run_command', ...(offScopeWrite ? ['write_workspace_file'] : [])]
-      .map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
+      .map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false,
+        ...(exerciseReview && name === 'run_command' ? { timeoutMs: 200_000, workspaceChangePolicy: 'observed-command/v1',
+          parameters: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'integer' } },
+            required: ['command'], additionalProperties: false } } : {}) })),
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
       triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
       maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2 },
-    limits: { maxModelCalls: 8, verificationIdleToolCalls: 1 },
+    limits: { maxModelCalls: 8, verificationIdleToolCalls: 1,
+      ...(exerciseReview ? { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 235_000 } : {}) },
   });
   const receipts = [], requests = [];
-  const exerciseReview = requiredEdits === 4;
-  let revision = 0;
+  let revision = 0, clockMs = 0;
   const directory = exerciseReview ? mkdtempSync(join(tmpdir(), 'native-repair-review-')) : null;
   const filename = directory ? join(directory, 'run.sqlite') : null;
   let store = filename ? new SqliteRunStore(filename) : new MemoryRunStore();
@@ -522,8 +526,16 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       assert.equal(call.arguments.command, 'npm test');
       assert.ok(!receipts.includes(revision));
       receipts.push(revision);
-      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
-        exit_code: revision === requiredEdits ? 0 : 1 } };
+      const passed = revision === requiredEdits;
+      if (!exerciseReview) return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
+        exit_code: passed ? 0 : 1 } };
+      assert.equal(call.arguments.timeout, revision >= 2 ? 30 : undefined);
+      const timedOut = revision === 2;
+      clockMs += timedOut ? 30_400 : 500;
+      return { status: 'ok', content: { backend: 'sandbox/local_process', command: call.arguments.command, evidence_incomplete: false,
+        status: timedOut ? 'timed_out' : passed ? 'completed' : 'failed', exit_code: timedOut ? 124 : passed ? 0 : 1 },
+        workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
+          status: 'captured', reason: null, revision: 'v' + revision } };
     } },
     model: { async generate(request) {
       requests.push(request);
@@ -545,6 +557,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
           if (focusedReview) {
             assert.match(request.messages.filter(message => message.kind === 'verification_observation').at(-1).content,
               /reconsider the implementation/);
+            assert.match(request.messages.filter(message => message.kind === 'verification_observation').at(-1).content,
+              /Required command timed out/);
             assert.equal(state.context.reasoningRepairReviewedGoalRevision, undefined);
             if (requests.length === 5) return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 5000 };
           }
@@ -568,11 +582,13 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       return verificationReport(request, { status: status === 'not_run' || status === 'blocked' ? 'unverified' : status, workspaceDependency: 'required',
         ...(exerciseReview && status === 'failed' ? { failureFingerprint: 'same-required-check' } : {}),
         checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
-          repairable: status === 'not_run' || status === 'failed', safeSummary: 'Current command status',
+          repairable: status === 'not_run' || status === 'failed',
+          safeSummary: exerciseReview && revision === 2 ? 'Required command timed out with a confirmed exit status' : 'Current command status',
           evidenceRefs: status === 'blocked' ? [] : ['receipt'] }] });
     } },
   };
-  let kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports });
+  const clock = exerciseReview ? { monotonicNow: () => clockMs } : {};
+  let kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports, ...clock });
   kernel.start(snapshot, config);
   if (filename) {
     const waiting = await kernel.runUntilIdle(scope, 'run', { waitForRetry: false });
@@ -583,7 +599,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
     store.close();
     store = new SqliteRunStore(filename);
     assert.deepEqual(store.load(scope, 'run').receipts, durableReceipts);
-    kernel = new NativeKernel({ store, owner: 'reattached-receipt-recovery', digest, ports, now: () => Date.now() + 60000 });
+    kernel = new NativeKernel({ store, owner: 'reattached-receipt-recovery', digest, ports, ...clock, now: () => Date.now() + 60000 });
     kernel.attach(scope, 'run', config);
   }
   const result = await kernel.runUntilIdle(scope, 'run');

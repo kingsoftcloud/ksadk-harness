@@ -75,6 +75,7 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
     if (hookState) { hookState.stop = null; delete hookState.precompact; }
     const context: ObjectValue = { ...snapshot.context, preparedCursor: null };
     delete context.reasoningRepairGoalRevision;
+    delete context.reasoningRepairReviewedGoalRevision;
     return transition(snapshot, reason === 'applied' ? {
       phase: 'preparing_context', pendingIntent: null, messages: [...snapshot.messages, bindOperatorInput(snapshot.messages, { role: 'user', kind: 'guidance',
         content: command.payload.text as string, inputId: command.commandId, inputGoalRevision: snapshot.goalRevision }, bindings.configuration.profile)],

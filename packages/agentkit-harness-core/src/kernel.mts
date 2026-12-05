@@ -3,7 +3,7 @@ import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
 import { emptyUsage, terminal } from './contracts.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Lease, Message, ModelRequest, ModelResult, ModelStreamEvent, ModelStreamRecord, NativePorts, ObjectValue, PortContext,
-  RunCommand, RunConfiguration, RunDrivingState, RunIdentity, RunScope, RunSnapshot, RunStore, ToolCall, ToolResult, VerificationReport, WorkspaceObservation,
+  RunCommand, RunConfiguration, RunDrivingState, RunIdentity, RunScope, RunSnapshot, RunStore, ToolCall, ToolDefinition, ToolResult, VerificationReport, WorkspaceObservation,
   HookInvocation, HookInvocationResult, ContextPlanningResult } from './contracts.mjs';
 import { initialSnapshot } from './configuration.mjs';
 import { discoveryAfterCleanup } from './tool-discovery.mjs';
@@ -21,7 +21,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { canRequestReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -1029,6 +1029,10 @@ export class NativeKernel {
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
             { elapsedMs: this.elapsed(snapshot, settledAt) });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
+          if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)
+            && ['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
+            changes.context = { ...(changes.context ?? snapshot.context), reasoningRepairReviewedGoalRevision: snapshot.goalRevision };
+          }
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
@@ -1573,6 +1577,11 @@ export class NativeKernel {
     return true;
   }
 
+  private isReasoningRepairReview(snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent, tools: ToolDefinition[]): boolean {
+    return intent.payload.purpose === undefined && !intent.payload.finalizationOnly
+      && shouldReviewReasoningRepair(snapshot, configuration, tools);
+  }
+
   private taskModelRequest(context: PortContext, snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent): ModelRequest {
     const review = intent.payload.purpose === 'delivery_review';
     const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
@@ -1593,7 +1602,8 @@ export class NativeKernel {
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
       && (beforeCall.reasoningStallRetry && beforeCall.continuations === 1
         || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
-      && canRequestReasoningRepair(beforeCall, configuration, tools);
+      && canRequestReasoningRepair(beforeCall, configuration, tools)
+      && !this.isReasoningRepairReview(beforeCall, configuration, intent, tools);
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
       ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),

@@ -400,6 +400,7 @@ test('the first fixed-model retry can use the complete named source before any c
 for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
   ['openai-chat', true, 1], ['anthropic-messages', true, 1], ['openai-chat', false, 1], ['openai-chat', true, 2],
   ['openai-chat', true, 2, true],
+  ['openai-chat', true, 4],
 ])
 test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
@@ -407,9 +408,9 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   const { config, snapshot } = fixture({
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null, ...(requiredEdits === 2 ? { workspaceScopePath: 'module.js' } : {}) },
+      evidenceTools: ['run_command'], contextSourceId: null, ...(requiredEdits > 1 ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
-    profile: { ...fixture().config.profile, providerFamily },
+    profile: { ...fixture().config.profile, providerFamily, reasoningEffort: 'low' },
     tools: ['read_workspace_file', 'edit_workspace_file', 'run_command', ...(offScopeWrite ? ['write_workspace_file'] : [])]
       .map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
@@ -418,6 +419,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
     limits: { maxModelCalls: 8, verificationIdleToolCalls: 1 },
   });
   const receipts = [], requests = [];
+  const exerciseReview = requiredEdits === 4;
   let revision = 0;
   const store = new MemoryRunStore();
   const kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports: {
@@ -444,15 +446,26 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
         textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
         usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
-      if (requests.length <= 2 + requiredEdits + Number(!!offScopeWrite)) {
+      if (requests.length <= 2 + requiredEdits + Number(!!offScopeWrite) + Number(exerciseReview)) {
         if (requests.length > 3) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.reasoningStallRetry, false);
           assert.equal(state.verification.status, 'failed');
-          assert.equal(request.reasoningActionRecovery, true);
+          const focusedReview = exerciseReview && [5, 6].includes(requests.length);
+          assert.equal(request.reasoningActionRecovery, focusedReview ? undefined : true);
+          assert.equal(request.profile.reasoningEffort, 'low');
           assert.deepEqual(request.tools.map(tool => tool.name),
             ['edit_workspace_file', ...(offScopeWrite ? ['write_workspace_file'] : []), 'read_workspace_file']);
           assert.deepEqual(request.tools[0].parameters.properties.path.enum, ['module.js']);
+          if (focusedReview) {
+            assert.match(request.messages.filter(message => message.kind === 'verification_observation').at(-1).content,
+              /reconsider the implementation/);
+            assert.equal(state.context.reasoningRepairReviewedGoalRevision, undefined);
+            if (requests.length === 5) return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 1 };
+          }
+          if (exerciseReview && requests.length === 7) {
+            assert.equal(state.context.reasoningRepairReviewedGoalRevision, state.goalRevision);
+          }
         }
         if (offScopeWrite && requests.length === 4) return { ...call('write_workspace_file'),
           toolCalls: [{ callId: 'scratch-outside-task', name: 'write_workspace_file', arguments: { path: 'diagnostic.cjs' } }] };
@@ -468,6 +481,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       const status = receipts.includes(revision) ? revision === requiredEdits ? 'passed' : 'failed'
         : revision || checkOriginal ? 'not_run' : 'blocked';
       return verificationReport(request, { status: status === 'not_run' || status === 'blocked' ? 'unverified' : status, workspaceDependency: 'required',
+        ...(exerciseReview && status === 'failed' ? { failureFingerprint: 'same-required-check' } : {}),
         checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
           repairable: status === 'not_run' || status === 'failed', safeSummary: 'Current command status',
           evidenceRefs: status === 'blocked' ? [] : ['receipt'] }] });
@@ -476,7 +490,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   kernel.start(snapshot, config);
   const result = await kernel.runUntilIdle(scope, 'run');
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
-  assert.deepEqual(receipts, requiredEdits === 2 ? [0, 1, 2] : checkOriginal ? [0, 1] : [1]);
+  assert.deepEqual(receipts, Array.from({ length: requiredEdits + Number(checkOriginal) }, (_, i) => i + Number(!checkOriginal)));
+  assert.equal(result.context.reasoningRepairReviewedGoalRevision, exerciseReview ? result.goalRevision : undefined);
   if (providerFamily === 'anthropic-messages') {
     const { buildAnthropicRequest } = await import('@kingsoftcloud/agentkit-harness-node/native/model-anthropic');
     const thinking = { type: 'enabled', budget_tokens: 1024 };
@@ -490,7 +505,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
     assert.equal(requests[2].toolChoice, 'required');
   }
   assert.deepEqual(requests.map(request => request.reasoningActionRecovery),
-    [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : []), ...(offScopeWrite ? [true] : [])]);
+    exerciseReview ? [undefined, undefined, true, true, undefined, undefined, true]
+      : [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : []), ...(offScopeWrite ? [true] : [])]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

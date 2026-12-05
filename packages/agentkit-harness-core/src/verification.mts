@@ -116,6 +116,16 @@ export function canRequestReasoningRepair(snapshot: RunSnapshot, config: RunConf
     && tools.some(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
 }
 
+export function shouldReviewReasoningRepair(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  const evidence = snapshot.executionRoutingEvidence;
+  const failure = evidence?.failure;
+  return snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
+    && snapshot.context.reasoningRepairReviewedGoalRevision !== snapshot.goalRevision
+    && evidence?.goalRevision === snapshot.goalRevision && !!failure
+    && failure.workspaceRevision === snapshot.workspaceRevision && failure.failedEdits >= 2
+    && canRequestReasoningRepair(snapshot, config, tools);
+}
+
 export function currentWorkspaceCheckNeedsRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const report = snapshot.verification;
   return !!workspaceAcceptanceCommand(snapshot, config)
@@ -226,6 +236,10 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
   const context = { ...snapshot.context };
   if (verified) delete context.reasoningRepairGoalRevision;
+  const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
+  const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
+    ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
+    : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
     ...(verified && snapshot.context.reasoningRepairGoalRevision !== undefined ? { context } : {}),
     ...(snapshot.providerRetryNotBefore === undefined ? {} : { retryNotBefore: Math.max(snapshot.retryNotBefore, snapshot.providerRetryNotBefore) }),
@@ -234,8 +248,8 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
       instruction: verified
         ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
-        : config && workspaceReceiptRepairPending({ ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision }, config)
-          ? 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.'
+        : config && workspaceReceiptRepairPending(checkpoint, config)
+          ? repairInstruction
           : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
       ...(verified ? { passed: required.map(item => item.id) } : {}),
       contractRevision: snapshot.verification.contractRevision,

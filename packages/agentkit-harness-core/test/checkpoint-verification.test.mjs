@@ -397,7 +397,8 @@ test('the first fixed-model retry can use the complete named source before any c
   assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
 });
 
-test('reasoning-only cutoff obtains the missing receipt before repair with ample model time', async () => {
+for (const providerFamily of ['openai-chat', 'anthropic-messages'])
+test(`reasoning-only cutoff obtains the missing receipt before repair with ample model time (${providerFamily})`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -405,6 +406,7 @@ test('reasoning-only cutoff obtains the missing receipt before repair with ample
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    profile: { ...fixture().config.profile, providerFamily },
     tools: ['read_workspace_file', 'edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
     limits: { maxModelCalls: 8, verificationIdleToolCalls: 1 },
   });
@@ -445,7 +447,18 @@ test('reasoning-only cutoff obtains the missing receipt before repair with ample
   const result = await kernel.runUntilIdle(scope, 'run');
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
   assert.deepEqual(receipts, [0, 1]);
-  assert.equal(requests[2].toolChoice, 'required');
+  if (providerFamily === 'anthropic-messages') {
+    const { buildAnthropicRequest } = await import('@kingsoftcloud/agentkit-harness-node/native/model-anthropic');
+    const thinking = { type: 'enabled', budget_tokens: 1024 };
+    const { body } = buildAnthropicRequest({ protocol: providerFamily, baseUrl: 'https://model.invalid/v1',
+      apiKey: 'fixture', model: 'pinned', parameters: { thinking } }, requests[2]);
+    const payload = JSON.parse(body);
+    assert.deepEqual(payload.tool_choice, { type: 'auto' });
+    assert.deepEqual(payload.thinking, thinking);
+    assert.deepEqual(payload.tools.map(tool => tool.name), ['edit_workspace_file']);
+  } else {
+    assert.equal(requests[2].toolChoice, 'required');
+  }
   assert.deepEqual(requests.map(request => request.reasoningActionRecovery), [undefined, undefined, true]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });

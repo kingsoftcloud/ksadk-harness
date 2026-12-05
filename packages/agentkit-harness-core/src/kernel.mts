@@ -1586,7 +1586,8 @@ export class NativeKernel {
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
           : deliveryTaskMessages(beforeCall, configuration, browserTaskMessages(beforeCall, configuration, modelContextMessages(snapshot, this.digest)));
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
-    const actionRequired = !review && !intent.payload.finalizationOnly
+    // Messages can reject forced selection with thinking enabled. Keep the focused catalog in that case.
+    const actionRequired = !review && !intent.payload.finalizationOnly && profile.providerFamily !== 'anthropic-messages'
       && (firstScopedEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly

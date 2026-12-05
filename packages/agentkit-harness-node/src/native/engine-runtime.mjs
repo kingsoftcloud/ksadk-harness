@@ -386,9 +386,11 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const executionTime = maxWallMs === null ? Infinity
       : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
     if (!run.childRunIds.length && executionTime > 0) {
-      // Studio supplies this single bound role only for a selected leadership run.
-      // Allow one planning turn, then dispatch through the ordinary tool journal.
-      if (run.phase === 'preparing_context' && run.usage.modelCalls > 0 && customRoles.length === 1
+      // Give the lead one chance to use its first committed observation in a
+      // delegation brief. Fall back to host scheduling if planning stalls.
+      const canUseObservation = run.usage.modelCalls === 1 && executionTime >= 25_000
+        && run.messages.some(message => !message.history && message.role === 'tool' && message.toolOutcome === 'ok');
+      if (!canUseObservation && run.phase === 'preparing_context' && run.usage.modelCalls > 0 && customRoles.length === 1
         && customRoles[0].name === 'routemind-executor'
         && !run.messages.some(message => !message.history && message.toolCalls?.some(call => call.name === 'native_delegate'))) {
         return { kind: 'delegate_executor', role: customRoles[0].name,

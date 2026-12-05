@@ -1398,7 +1398,7 @@ for (const modelName of ['auto', 'glm-5.4']) test(
   assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });
 
-for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
+for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
   skip: !['darwin', 'linux'].includes(process.platform),
 }, async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-lead-repair-'));
@@ -1410,35 +1410,45 @@ for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor fai
   writeFileSync(join(workspace, 'smoke.test.cjs'),
     "require('node:test')('uses repaired result', () => require('node:assert/strict').equal(require('./solution.cjs'), 42));");
   writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 41;');
+  const plansAfterRead = remaining === 120_000;
+  const fallbackAfterFailedRead = remaining === 22_000;
+  const role = plansAfterRead || fallbackAfterFailedRead ? 'routemind-executor' : 'executor';
+  const delegationBrief = 'Replace the exported 41 with 42, using the approved test to verify.';
   let models = 0, childCalls = 0, checks = 0;
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
       apiKey: async () => 'fixture-key' }, authorize: async () => assert.fail('Normal durable approvals must stay in the ledger'),
     defaultChildRoles: true,
-    subAgents: [{ name: remaining === 120_000 ? 'routemind-executor' : 'executor', instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
+    subAgents: [{ name: role, instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
       modelProfileId: 'routemind-role:executor|glm-5.3-flash', maxTurns: 4 }],
     async fetchImpl(url, options) {
       if (url.includes('%3Aexecutor/')) {
         childCalls++;
+        if (plansAfterRead) assert.ok(JSON.parse(options.body).messages.some(message => String(message.content).includes(delegationBrief)));
         return Response.json({ error: { message: 'Fixture provider HTTP 400' } }, { status: 400 });
       }
       const request = JSON.parse(options.body);
       const step = ++models;
-      const [name, args] = step === 1 && remaining === 120_000 ? ['read_workspace_file', { path: 'solution.cjs' }]
-        : step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
-        : step === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
-          : step === 3 && remaining === 120_000 ? ['run_command', { command: 'node diagnostic.cjs' }]
-        : step === (remaining === 120_000 ? 4 : 3) ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
-          : ['run_command', { command }];
-      assert.ok(step <= (remaining === 120_000 ? 5 : 4));
-      if (step === 4 && remaining === 120_000) {
+      const action = step - Number(plansAfterRead);
+      const [name, args] = fallbackAfterFailedRead && step === 1 ? ['read_workspace_file', { path: 'missing.cjs' }]
+        : action === 0 ? ['read_workspace_file', { path: 'solution.cjs' }]
+        : action === 1 ? ['native_delegate', { role, task: delegationBrief }]
+        : action === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
+        : action === 3 && plansAfterRead ? ['run_command', { command: 'node diagnostic.cjs' }]
+        : action === (plansAfterRead ? 4 : 3) ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
+        : ['run_command', { command }];
+      assert.ok(action <= (plansAfterRead ? 5 : 4));
+      if (plansAfterRead && action === 1) {
+        assert.ok(request.messages.some(message => message.role === 'tool' && String(message.content).includes('module.exports = 41;')));
+      }
+      if (plansAfterRead && action === 4) {
         const last = request.messages.findLast(message => message.role === 'tool');
         const failure = JSON.parse(last.content);
         assert.equal(failure.code, 'routemind_lead_repair_scope');
         assert.equal(failure.acceptanceCommand, command);
         assert.equal(failure.executed, false);
       }
-      if (step > 1) {
+      if (action > 1) {
         assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
         const shell = request.tools.find(tool => tool.function.name === 'run_command');
         assert.deepEqual(shell.function.parameters.properties.command.enum, [command]);
@@ -1487,7 +1497,7 @@ for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor fai
   }
   assert.equal(childCalls, 1);
   const events = store.events(scope, 'lead');
-  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length, Number(remaining === 120_000));
+  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length, Number(fallbackAfterFailedRead));
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
   assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command' && event.payload.status === 'ok').length, Number(remaining >= 25_000));
 });

@@ -16,7 +16,7 @@ import { executeTimedTool } from './tool-execution.mjs';
 import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
-import { addUsage, firstScopedEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, toolRoom,
+import { addUsage, scopedInitialEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, scopedActionRetry, toolRoom,
   reduceTools, scopedDraftEditPath, settle, validateModelResult, verifiedCutoffRepairToolChoice } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
@@ -1780,7 +1780,7 @@ export class NativeKernel {
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
     // Messages can reject forced selection with thinking enabled. Keep the focused catalog in that case.
     const actionRequired = !review && !intent.payload.finalizationOnly && profile.providerFamily !== 'anthropic-messages'
-      && (firstScopedEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration)
+      && (scopedInitialEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration)
         || scopedDraftEditPath(beforeCall, configuration))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
@@ -1794,6 +1794,7 @@ export class NativeKernel {
     const automaticRepair = !review && !intent.payload.finalizationOnly
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
+      ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
       ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
@@ -2018,6 +2019,8 @@ export class NativeKernel {
               const profile = purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
               const count = await counter.countRequest({ ...context, profile: { ...copy(profile), maxOutputTokens },
                 messages: purpose === 'task' ? initialPlanMessages(snapshot, configuration, projected) : projected, tools, purpose, maxOutputTokens,
+                ...(purpose === 'task' && scopedActionRetry(snapshot, configuration, tools)
+                  ? { scopedActionRetry: true as const, toolChoice: 'required' as const } : {}),
                 ...(takeover?.active && !repairBudgetReturn && (purpose !== 'compaction' || !summarizeOnDefault)
                   ? { routingModel: takeover.active } : {}),
                 ...(purpose === 'compaction' && snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking

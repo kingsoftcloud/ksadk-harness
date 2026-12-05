@@ -129,8 +129,14 @@ export function applyProviderChatCompatibility(payload, request, binding) {
     result.tool_stream ??= true;
   }
   const model = binding.model, name = normalized(model);
-  const requested = options.reasoningEffort ?? result.reasoning_effort ?? null;
-  const mode = options.thinkingMode ?? result.thinking?.type;
+  const configuredMode = options.thinkingMode ?? result.thinking?.type;
+  const tryDirectAction = request.scopedActionRetry && compat.rule === 'kspmas-gateway' && compat.supportsThinking
+    && compat.disabledEfforts === null && configuredMode === undefined && !request.finalizationOnly
+    && (request.purpose === undefined || request.purpose === 'task') && result.tool_choice !== 'none'
+    && result.tools?.length === 1 && result.tools[0].function?.name === 'edit_workspace_file';
+  const requested = tryDirectAction ? null : options.reasoningEffort ?? result.reasoning_effort ?? null;
+  const mode = tryDirectAction ? 'disabled' : configuredMode;
+  if (tryDirectAction) delete result.reasoning_effort;
   let effort = requested;
   if (requested === null && mode === undefined && compat.firstToolLowEffort && request.beforeFirstTool
     && !request.finalizationOnly && result.tool_choice !== 'none'

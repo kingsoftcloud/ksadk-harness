@@ -902,7 +902,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const editPath = fields && typeof fields === 'object' && !Array.isArray(fields) ? fields.path : null;
   const members = editPath && typeof editPath === 'object' && !Array.isArray(editPath) ? editPath.enum : null;
   const focusedTarget = Array.isArray(members) && members.length === 1 && typeof members[0] === 'string' ? members[0] : undefined;
-  const scopedFirstRecovery = policy.enabled && snapshot.reasoningStallRetry === true && snapshot.continuations === 1
+  const scopedFirstRecovery = policy.enabled && snapshot.reasoningStallRetry === true
+    && (snapshot.continuations === 1 || snapshot.continuations === 2 && focusedTarget !== undefined)
     && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision
     ? focusedTarget ?? (repairPath && canRequestReasoningRepair(snapshot, config, tools) ? repairPath : undefined) : undefined;
   const savedRefs = snapshot.context.reasoningRecoverySourceRefs;

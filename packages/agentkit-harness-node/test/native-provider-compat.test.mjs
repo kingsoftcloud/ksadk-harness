@@ -48,6 +48,31 @@ test('provider compatibility admission: final submission is forced and Kimi proj
   }
 });
 
+test('a scoped action retry uses the StarFlow switch only in a supported chat dialect', () => {
+  const edit = { name: 'edit_workspace_file', parameters: { type: 'object' } };
+  const build = (binding, overrides = {}) => {
+    const { profile, ...request } = overrides;
+    return JSON.parse(buildNativeModelRequest({ protocol: 'openai-chat', apiKey: 'fake', ...binding }, {
+      scopedActionRetry: true, tools: [edit], toolChoice: 'required', messages: [{ role: 'user', content: 'task' }], ...request,
+      profile: { maxOutputTokens: 8192, reasoningEffort: 'low', providerCompatibilityPolicy:
+        admitProviderCompatibilityPolicy(undefined, { protocol: 'openai-chat', ...binding }), ...profile },
+    }).body);
+  };
+  const gateway = { model: 'new-executor', baseUrl: 'https://kspmas.ksyun.com/v1' };
+  const recovery = build(gateway);
+  assert.deepEqual(recovery.thinking, { type: 'disabled' });
+  assert.equal(recovery.reasoning_effort, undefined);
+  assert.equal(recovery.max_tokens, 8192);
+  for (const reply of [build({ ...gateway, model: 'glm-5.3-flash' }), build({ ...gateway, baseUrl: 'https://another.invalid/v1' }),
+    build(gateway, { scopedActionRetry: undefined }), build(gateway, { tools: [edit, { name: 'read_workspace_file' }] })]) {
+    assert.equal(reply.reasoning_effort, 'low');
+    assert.equal(reply.thinking, undefined);
+  }
+  const explicit = build(gateway, { profile: { thinkingMode: 'enabled' } });
+  assert.deepEqual(explicit.thinking, { type: 'enabled' });
+  assert.equal(explicit.reasoning_effort, 'low');
+});
+
 test('StarFlow Chat keeps mandatory GLM thinking on for new tasks, finalization and summaries', () => {
   for (const model of ['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx']) {
     const binding = { protocol: 'openai-chat', model, baseUrl: 'https://kspmas.ksyun.com/v1', apiKey: 'fake' };

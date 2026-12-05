@@ -139,10 +139,13 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
   }))];
 }
 
-/** One focused attempt can use the complete source read in this Run.
+/** A focused attempt can use the complete source read in this Run.
  * It never confers new write access or changes routing. */
-export function firstScopedEditAfterCutoff(snapshot: RunSnapshot, config: RunConfiguration): string | null {
-  if (config.outputRecoveryPolicy !== 'response-boundary/v9' || !snapshot.reasoningStallRetry || snapshot.continuations !== 1
+export function scopedInitialEditAfterCutoff(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  const retry = snapshot.context.scopedActionRetry;
+  const repeated = snapshot.continuations === 2 && retry && typeof retry === 'object' && !Array.isArray(retry)
+    && retry.goalRevision === snapshot.goalRevision && retry.workspaceRevision === snapshot.workspaceRevision;
+  if (config.outputRecoveryPolicy !== 'response-boundary/v9' || !snapshot.reasoningStallRetry || snapshot.continuations !== 1 && !repeated
     || snapshot.goalRevision !== 0 || snapshot.planMode?.active || snapshot.queuedGuidance.length
     || snapshot.workspaceModifiedPaths.length || responseContinuationPending(snapshot, config)
     || (config.contract.allowedToolNames && !config.contract.allowedToolNames.includes('edit_workspace_file'))
@@ -156,10 +159,17 @@ export function firstScopedEditAfterCutoff(snapshot: RunSnapshot, config: RunCon
     [target] = targets;
   } else if (owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground') return null;
   if (!target || target.startsWith('/') || target.includes('\\')
-    || target.split('/').some(part => !part || part === '.' || part === '..')) return null;
+    || target.split('/').some(part => !part || part === '.' || part === '..') || repeated && retry.path !== target) return null;
   const read = snapshot.messages.some(message => completeWorkspaceSource(message, target))
     || hasCompletePagedWorkspaceSource(snapshot.messages, target);
   return read ? target : null;
+}
+
+export function scopedActionRetry(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  const retry = snapshot.context.scopedActionRetry;
+  return !!retry && typeof retry === 'object' && !Array.isArray(retry) && retry.wireRejected !== true
+    && config.profile.providerFamily === 'openai-chat' && snapshot.continuations === 2
+    && tools.length === 1 && tools[0]?.name === 'edit_workspace_file' && !!scopedInitialEditAfterCutoff(snapshot, config);
 }
 
 export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
@@ -267,7 +277,7 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
       ? config.tools.flatMap(tool => { const reader = scopedDeliveryReader(tool, snapshot); return reader ? [reader]
         : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools).filter(tool => config.contract.allowedToolNames === null
       || config.contract.allowedToolNames.includes(tool.name));
-  const executorTarget = firstScopedEditAfterCutoff(snapshot, config);
+  const executorTarget = scopedInitialEditAfterCutoff(snapshot, config);
   const executorEdit = executorTarget && tools.find(tool => tool.name === 'edit_workspace_file');
   if (executorTarget && executorEdit)
     return [{ ...executorEdit, parameters: workspacePathParameters(executorEdit, [executorTarget]) }];
@@ -346,7 +356,7 @@ export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration
     });
     return discoveryModelTools(snapshot, config, tools);
   }
-  if (firstScopedEditAfterCutoff(snapshot, config) || currentScopedRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
+  if (scopedInitialEditAfterCutoff(snapshot, config) || currentScopedRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
@@ -758,7 +768,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const scopedToolRecovery = truncatedToolArguments && snapshot.continuations < 2
     && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
     ? currentScopedRepairPath(snapshot, config) ?? (snapshot.continuations === 0
-      ? firstScopedEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config) : null)
+      ? scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config) : null)
     : undefined;
   const toolFragmentOnly = truncatedToolArguments && (!result.text.trim() || !!scopedToolRecovery);
   // Keep the stall marker through transport errors and context preparation.
@@ -811,7 +821,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
-      const executorTarget = firstScopedEditAfterCutoff(beforeCall, config);
+      const executorTarget = scopedInitialEditAfterCutoff(beforeCall, config);
       const scopedRepairPath = currentScopedRepairPath(beforeCall, config) ?? firstReceiptRepairPath(beforeCall, config);
       const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
         : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
@@ -994,11 +1004,16 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const suffix = responseContinuationPending(snapshot, config);
         const repeat = snapshot.reasoningStallRetry && fullBudgetRecovery;
         const focusedAction = repeat && config.outputRecoveryPolicy === 'response-boundary/v9' && !suffix;
-        const repeatRepairPath = focusedAction ? currentScopedRepairPath(snapshot, config) : undefined;
-        const executorTarget = !repeat && firstScopedEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
+        const repeatInitialPath = focusedAction && config.profile.providerFamily === 'openai-chat'
+          && snapshot.continuations === 1 && reasoningOnlyCutoff(result, true)
+          ? scopedInitialEditAfterCutoff(snapshot, config) : null;
+        const repeatRepairPath = focusedAction ? repeatInitialPath ?? currentScopedRepairPath(snapshot, config) : undefined;
+        const executorTarget = !repeat && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
         const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
           kind: 'output_limit_reasoning_observation',
-          content: repeatRepairPath
+          content: repeatInitialPath ? 'Use the complete source already read from ' + JSON.stringify(repeatInitialPath)
+            + '. Make one concrete edit and complete its arguments. Reuse the recorded checks and leave other files unchanged.'
+            : repeatRepairPath
             ? 'Use the latest required check result and make one small in-place edit in ' + JSON.stringify(repeatRepairPath)
               + '. Finish its arguments in this response. If the exact source is missing, read only the required range. The host will check the new revision.'
             : 'Two responses have used the output budget without producing an action. Work on just one part of the original request in this response. Use the latest committed observations. If you already read the target and a repair is due, emit a small localized edit within the requested scope now. If essential evidence is missing, request only that evidence. For an answer-only task give the first concrete answer now.' }] : repeat ? snapshot.messages
@@ -1028,7 +1043,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls }
           : undefined;
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
-          ...(verifiedCutoffRepair ? { context: { ...(base.context ?? snapshot.context), verifiedCutoffRepair } } : {}) };
+          ...(verifiedCutoffRepair ? { context: { ...(base.context ?? snapshot.context), verifiedCutoffRepair } } : {}),
+          ...(repeatInitialPath ? { context: { ...(base.context ?? snapshot.context), scopedActionRetry: {
+            goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: repeatInitialPath,
+          } } } : {}) };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first
@@ -1098,12 +1116,15 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (result.failureDiagnostic?.phase === 'http-error' && result.failureDiagnostic.httpStatus === 400
         && !result.text.trim() && !result.toolCalls.length && snapshot.modelErrors < config.profile.maxRetries) {
         const tools = modelToolCatalog(beforeCall, config, policies);
+        const retry = snapshot.context.scopedActionRetry;
+        const scoped = scopedActionRetry(beforeCall, config, tools) && retry && typeof retry === 'object' && !Array.isArray(retry);
         if (!scopedDraftEditPath(snapshot, config) && !balancedRepairToolChoice(beforeCall, config, tools)
-          && !verifiedCutoffRepairToolChoice(beforeCall, config, tools))
+          && !verifiedCutoffRepairToolChoice(beforeCall, config, tools) && !scoped)
           return { ...base, phase: 'finalizing', outcome: 'failed', reason: 'provider_terminal_error' };
         // No tool ran on this rejected request. Keep the authorized scope and let the model choose the next tool.
         return { ...base, phase: 'preparing_context', modelErrors: snapshot.modelErrors + 1,
-          context: { ...(base.context ?? snapshot.context), automaticRepairToolChoiceAt: snapshot.usage.modelCalls },
+          context: { ...(base.context ?? snapshot.context), automaticRepairToolChoiceAt: snapshot.usage.modelCalls,
+            ...(scoped ? { scopedActionRetry: { ...retry, wireRejected: true } } : {}) },
           messages: [...snapshot.messages, { role: 'user', kind: 'model_feedback',
             content: 'The gateway rejected the focused tool request before executing anything. Continue with the available repair tools.' }] };
       }

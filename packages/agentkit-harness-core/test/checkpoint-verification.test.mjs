@@ -1174,8 +1174,18 @@ test('after a stalled repair reads the named source, only its next inference foc
       content: JSON.stringify({ type: 'execution_continuity_state', goalRevision: unchanged.goalRevision }) };
     const returned = { ...source.snapshot, phase: 'preparing_context', pendingTools: [],
       messages: [...source.snapshot.messages, sourceResult, continuity] };
-    assert.deepEqual(modelToolCatalog(returned, scoped).map(tool => tool.name),
-      incomplete ? ['edit_workspace_file', 'write_workspace_file', 'read_workspace_file'] : ['edit_workspace_file']);
+    const firstRequestTools = modelToolCatalog(returned, scoped);
+    assert.deepEqual(firstRequestTools.map(tool => tool.name), incomplete
+      ? ['edit_workspace_file', 'write_workspace_file', 'read_workspace_file'] : ['edit_workspace_file', 'read_workspace_file']);
+    assert.deepEqual(firstRequestTools[0].parameters.properties.path.enum, ['module.js']);
+    const requesting = { ...returned, usage: { ...returned.usage, modelCalls: returned.usage.modelCalls + 1 } };
+    const supportRead = reduceModel(requesting, read('tests.js'), scoped, 0, 0, digest);
+    assert.equal(supportRead.pendingTools[0]?.arguments.path, 'tests.js');
+    assert.deepEqual(reduceModel(requesting, proposed('tests.js'), scoped, 0, 0, digest).pendingTools, []);
+    if (!incomplete) {
+      const { takeoverSupportRead: _newCatalog, ...legacyContext } = returned.context;
+      assert.deepEqual(modelToolCatalog({ ...returned, context: legacyContext }, scoped).map(tool => tool.name), ['edit_workspace_file']);
+    }
     assert.ok(!prepare(returned).events.some(event => event.kind === 'routing.takeover_source_scheduled'));
   }
 

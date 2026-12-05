@@ -221,6 +221,7 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
     'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24), path, active.limits?.maxInputTokens);
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     context: { ...snapshot.context, takeoverSourceRead: active.compactionDigest,
+      takeoverSupportRead: active.compactionDigest,
       recoveryRepairRead: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
         modelCalls: snapshot.usage.modelCalls, callIds: [call.callId], completeSource: true } },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
@@ -274,9 +275,18 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     const edit = edits.find(tool => tool.name === 'edit_workspace_file');
     if (edit && scopedDraftEditPath(snapshot, config))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
-    if (edit && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
-      && recoveryEditPaths(snapshot).includes(scopedRepairPath))
-      return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+    const active = snapshot.executionRoutingTakeover?.active;
+    if (edit && active?.budgetRunId === snapshot.runId && recoveryEditPaths(snapshot).includes(scopedRepairPath)) {
+      const scopedEdit = { ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) };
+      // An automatic target read supplies edit preconditions. Only the model
+      // knows whether the failing test requires reading a supporting file.
+      // Pin this catalog choice when planning the source read. An upgraded
+      // worker must preserve the tool digest of an already prepared request.
+      const automaticRead = active.startedModelCalls === snapshot.usage.modelCalls && !!active.compactionDigest
+        && snapshot.context.takeoverSupportRead === active.compactionDigest;
+      return automaticRead ? [scopedEdit, ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')]
+        : [scopedEdit];
+    }
     if (edit && snapshot.reasoningStallRetry && snapshot.continuations > 0 && snapshot.continuations <= 2)
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];

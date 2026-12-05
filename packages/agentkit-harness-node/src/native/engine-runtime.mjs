@@ -525,15 +525,18 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     return { ...request, profile: { ...request.profile, providerCompatibilityPolicy }, messages };
   }
   function projectLeadership(request) {
-    if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly
-      || !request.tools.some(tool => tool.name === 'native_delegate')) return request;
+    if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly) return request;
+    const delegation = request.tools.find(tool => tool.name === 'native_delegate');
+    if (!delegation) return request;
     const run = store.authority(request.scope, request.runId).snapshot;
     if (leadsRepair(run)) return request;
     const turn = run.messages.filter(message => !message.history);
     if (turn.some(message => message.toolCalls?.some(call => call.name === 'native_delegate'))) return request;
     if (turn.some(message => message.role === 'tool' || message.kind === 'output_limit_reasoning_observation'
       || message.kind === 'output_limit_restart_observation')) {
-      return { ...request, toolChoice: { type: 'function', function: { name: 'native_delegate' } } };
+      // Some gateways accept a named choice but select a different advertised
+      // tool. Expose just delegation once the lead has its observation.
+      return { ...request, tools: [delegation], toolChoice: 'required' };
     }
     return { ...request, toolChoice: 'required' };
   }

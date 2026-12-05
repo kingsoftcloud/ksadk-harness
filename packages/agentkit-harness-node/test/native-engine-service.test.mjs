@@ -1440,6 +1440,8 @@ for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind exec
       assert.ok(action <= (plansAfterRead ? 5 : 4));
       if (plansAfterRead && action === 1) {
         assert.ok(request.messages.some(message => message.role === 'tool' && String(message.content).includes('module.exports = 41;')));
+        assert.deepEqual(request.tools.map(tool => tool.function.name), ['native_delegate']);
+        assert.equal(request.tool_choice, 'required');
       }
       if (plansAfterRead && action === 4) {
         const last = request.messages.findLast(message => message.role === 'tool');

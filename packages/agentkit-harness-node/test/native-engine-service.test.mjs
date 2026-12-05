@@ -1531,11 +1531,12 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
   [false, false, true, false], [true, false, false, true],
+  [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1551,16 +1552,40 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   let review, trimmedNarrative;
   const write = n => ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = ' + n + ';', overwrite: true }];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
-    model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1', apiKey: async () => 'fixture' },
+    model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
+      ...(cutoffSource ? { maxOutputTokens: 8192 } : {}), apiKey: async () => 'fixture' },
     authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
-    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.', tools: ['read_workspace_file', 'write_workspace_file', 'run_command'],
-      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd ? 6 : 4,
+    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.',
+      tools: ['read_workspace_file', 'write_workspace_file', 'run_command', ...(cutoffSource ? ['edit_workspace_file'] : [])],
+      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd || cutoffSource ? 6 : 4,
       ...(longResult ? { outputSchema: { type: 'object' } } : {}) }],
     async fetchImpl(url, options) {
       const child = url.includes('%3Aexecutor/');
       let action;
       if (child) {
-        if (++childCalls === 1) action = ['read_workspace_file', { path: 'solution.cjs' }];
+        if (++childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs' }];
+        else if (cutoffSource && childCalls === 2) {
+          const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
+            usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
+          return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+        } else if (cutoffSource && childCalls === 3) {
+          const request = JSON.parse(options.body);
+          assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
+          if (cutoffSource === 'solution.cjs') {
+            assert.equal(request.tool_choice, 'required');
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.deepEqual(request.tools[0].function.parameters.properties.path.enum, ['solution.cjs']);
+          } else {
+            assert.equal(request.tool_choice, 'auto');
+            assert.ok(request.tools.some(tool => tool.function.name === 'read_workspace_file'));
+          }
+          action = cutoffSource === 'solution.cjs'
+            ? ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }]
+            : ['read_workspace_file', { path: 'solution.cjs' }];
+        } else if (cutoffSource === 'smoke.test.cjs' && childCalls === 4)
+          action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }];
+        else if (cutoffSource && childCalls === (cutoffSource === 'smoke.test.cjs' ? 5 : 4))
+          action = ['run_command', { command }];
         else if (childCalls === 2) action = write(passes ? 42 : 2);
         else if (childCalls === 3) action = ['run_command', { command, ...(wrongCwd ? { cwd: 'nested' } : {}) }];
         else if (wrongCwd && childCalls === 4) action = ['run_command', { command }];
@@ -1625,7 +1650,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, longResult || wrongCwd ? 4 : 3);
+    assert.equal(childCalls, cutoffSource === 'smoke.test.cjs' ? 5 : longResult || wrongCwd || cutoffSource ? 4 : 3);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1636,7 +1661,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, ['write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
+  assert.deepEqual(approvals, [cutoffSource ? 'edit_workspace_file' : 'write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
   assert.equal(parentCalls, passes ? 2 : 4);

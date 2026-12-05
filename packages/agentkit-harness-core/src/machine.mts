@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -124,6 +124,35 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
   }))];
 }
 
+/** One focused attempt can use the complete source read in this Run.
+ * It never confers new write access or changes routing. */
+export function firstScopedEditAfterCutoff(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  if (config.outputRecoveryPolicy !== 'response-boundary/v9' || !snapshot.reasoningStallRetry || snapshot.continuations !== 1
+    || snapshot.goalRevision !== 0 || snapshot.planMode?.active || snapshot.queuedGuidance.length
+    || snapshot.workspaceModifiedPaths.length || responseContinuationPending(snapshot, config)
+    || (config.contract.allowedToolNames && !config.contract.allowedToolNames.includes('edit_workspace_file'))
+    || !config.tools.some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)) return null;
+  const owner = config.childOwnerBinding;
+  let target = config.hostVerification?.executorTarget;
+  if (!owner) {
+    if (!boundWorkspaceReceiptDelivery(snapshot, config)) return null;
+    const targets = explicitRepairTargets(snapshot.goal);
+    if (targets.length !== 1) return null;
+    [target] = targets;
+  } else if (owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground') return null;
+  if (!target || target.startsWith('/') || target.includes('\\')
+    || target.split('/').some(part => !part || part === '.' || part === '..')) return null;
+  const read = snapshot.messages.some(message => {
+    if (message.history || message.role !== 'tool' || message.name !== 'read_workspace_file' || message.toolOutcome !== 'ok') return false;
+    try {
+      const source = JSON.parse(message.content);
+      return source?.ok === true && source.path === target && source.partial === false && source.truncated === false
+        && typeof source.content === 'string' && !!source.content.trim();
+    } catch { return false; }
+  });
+  return read ? target : null;
+}
+
 export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
   return workspaceRepairInDeliveryWindow(snapshot, config) || config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
@@ -141,6 +170,10 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
       ? config.tools.flatMap(tool => { const reader = scopedDeliveryReader(tool, snapshot); return reader ? [reader]
         : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools).filter(tool => config.contract.allowedToolNames === null
       || config.contract.allowedToolNames.includes(tool.name));
+  const executorTarget = firstScopedEditAfterCutoff(snapshot, config);
+  const executorEdit = executorTarget && tools.find(tool => tool.name === 'edit_workspace_file');
+  if (executorTarget && executorEdit)
+    return [{ ...executorEdit, parameters: workspacePathParameters(executorEdit, [executorTarget]) }];
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
@@ -189,7 +222,7 @@ export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration
     });
     return discoveryModelTools(snapshot, config, tools);
   }
-  if (focusedReceiptRepair(snapshot, config)) {
+  if (firstScopedEditAfterCutoff(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
@@ -633,8 +666,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
-      const paths = config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
-        ? recoveryEditPaths(beforeCall) : [];
+      const executorTarget = firstScopedEditAfterCutoff(beforeCall, config);
+      const paths = executorTarget ? [executorTarget]
+        : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
+          ? recoveryEditPaths(beforeCall) : [];
       if (paths.length && result.toolCalls.some(call => call.name === 'edit_workspace_file' && !paths.includes(String(call.arguments.path)))) {
         const errors = snapshot.modelErrors + 1;
         return { ...base, pendingTools: [], modelErrors: errors, phase: errors > config.profile.maxRetries ? 'paused' : 'preparing_context',
@@ -773,12 +808,15 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const suffix = responseContinuationPending(snapshot, config);
         const repeat = snapshot.reasoningStallRetry && fullBudgetRecovery;
         const focusedAction = repeat && config.outputRecoveryPolicy === 'response-boundary/v9' && !suffix;
+        const executorTarget = !repeat && firstScopedEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
         const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
           kind: 'output_limit_reasoning_observation',
           content: 'Two responses have used the output budget without producing an action. Work on just one part of the original request in this response. Use the latest committed observations. If you already read the target and a repair is due, emit a small localized edit within the requested scope now. If essential evidence is missing, request only that evidence. For an answer-only task give the first concrete answer now.' }] : repeat ? snapshot.messages
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'
+              : executorTarget ? 'Use the complete source already read from ' + JSON.stringify(executorTarget)
+                + '. Make one concrete, scoped edit now. The required check can run after the edit is committed.'
               : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
                 ? 'Use the failure already recorded for this workspace. Apply one small correction to the requested implementation now, using the exact source you read. Preserve the user’s edit scope. Do not create diagnostic scripts or change the acceptance checks. The host will verify the resulting revision.'
                 : timedEmptyCutoff

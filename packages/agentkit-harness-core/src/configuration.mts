@@ -323,6 +323,10 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && verifier.executorCommand.trim() === verifier.executorCommand
       && (!config.childOwnerBinding || config.childOwnerBinding.role === 'routemind-executor'
         && config.childOwnerBinding.deliveryMode === 'foreground'), 'invalid_executor_verification_binding');
+    const target = verifier.executorTarget;
+    invariant(target === undefined || !!verifier.executorCommand && typeof target === 'string'
+      && target.length <= 1024 && !target.includes('\\') && !/[\u0000-\u001f]/.test(target)
+      && target.split('/').every(part => part && part !== '.' && part !== '..'), 'invalid_executor_target');
   }
   invariant(config.initialPlanPolicy === undefined || config.initialPlanPolicy === 'plan-act-observe/v1',
     'invalid_initial_plan_policy');

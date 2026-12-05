@@ -193,7 +193,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
   const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
-  function executorVerificationBinding(parentConfig, isolated) {
+  function executorVerificationBinding(parentConfig, isolated, bindTarget = true) {
     const goal = parentConfig.contract.objective;
     if (!isolated || !boundWorkspaceReceiptDelivery({ goal }, parentConfig)) return undefined;
     const targets = explicitRepairTargets(goal);
@@ -201,7 +201,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     if (targets.length !== 1 || !namedRepairTarget({ goal, workspaceModifiedPaths: [] }, targets[0])
       || !executorCommand || executorCommand.trim() !== executorCommand || executorCommand.length > 1024) return undefined;
     return { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'], contextSourceId: null,
-      bindingDigest: 'sha256:' + hash([parentConfig.hostVerification, executorCommand, targets[0], isolated.binding]), executorCommand };
+      bindingDigest: 'sha256:' + hash([parentConfig.hostVerification, executorCommand, targets[0], isolated.binding]), executorCommand,
+      ...(bindTarget ? { executorTarget: targets[0] } : {}) };
   }
   function executorVerifier(parentConfig, workspace, isolated, binding) {
     const target = explicitRepairTargets(parentConfig.contract.objective)[0];
@@ -393,7 +394,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       invariant(!bound?.isolatedWrite || configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
       const executorBinding = configuration.hostVerification?.executorCommand
-        ? executorVerificationBinding(parent.configuration, isolated) : undefined;
+        ? executorVerificationBinding(parent.configuration, isolated, configuration.hostVerification.executorTarget !== undefined) : undefined;
       invariant(!configuration.hostVerification?.executorCommand
         || canonical(executorBinding ?? null) === canonical(configuration.hostVerification),
         'studio_native_executor_verification_binding_changed');

@@ -15,7 +15,7 @@ import { executeTimedTool } from './tool-execution.mjs';
 import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
-import { addUsage, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel,
+import { addUsage, firstScopedEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel,
   reduceTools, settle, validateModelResult } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
@@ -1586,7 +1586,8 @@ export class NativeKernel {
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
           : deliveryTaskMessages(beforeCall, configuration, browserTaskMessages(beforeCall, configuration, modelContextMessages(snapshot, this.digest)));
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
-    const actionRequired = !review && !intent.payload.finalizationOnly && focusedReceiptRepair(beforeCall, configuration)
+    const actionRequired = !review && !intent.payload.finalizationOnly
+      && (firstScopedEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
       && configuration.outputRecoveryPolicy === 'response-boundary/v9'

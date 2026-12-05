@@ -363,6 +363,40 @@ for (const patchPasses of [false, true]) test(`output recovery hands the current
   assert.equal((await reopened.runUntilIdle(scope, 'run')).phase, result.phase);
 });
 
+test('the first fixed-model retry can use the complete named source before any check has run', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    contract: {
+      objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: ' + String.fromCharCode(96) + 'npm test' + String.fromCharCode(96),
+      acceptance: [acceptance({ verifierRef })],
+    },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+  });
+  const source = { role: 'tool', name: 'read_workspace_file', toolOutcome: 'ok', callId: 'source',
+    content: JSON.stringify({ ok: true, path: 'module.js', partial: false, truncated: false, content: 'module.exports = 1;' }) };
+  const state = { ...snapshot, messages: [...snapshot.messages, source], continuations: 1, reasoningStallRetry: true };
+  const catalog = modelToolCatalog(state, config);
+  assert.deepEqual(catalog.map(tool => tool.name), ['edit_workspace_file']);
+  assert.deepEqual(catalog[0].parameters.properties.path.enum, ['module.js']);
+
+  for (const changes of [{ history: true }, { content: source.content.replace('module.js', 'other.js') },
+    { content: source.content.replace('"partial":false', '"partial":true') }]) {
+    const last = { ...source, ...changes };
+    assert.ok(modelToolCatalog({ ...state, messages: [...snapshot.messages, last] }, config)
+      .some(tool => tool.name === 'read_workspace_file'));
+  }
+  const wrongTarget = { kind: 'tool_calls', text: '', usage: emptyUsage(),
+    toolCalls: [{ name: 'edit_workspace_file', callId: 'outside', arguments: { path: 'other.js' } }] };
+  const result = reduceModel({ ...state, phase: 'requesting_model', usage: { ...state.usage, modelCalls: 1 } },
+    wrongTarget, config, 1, 0, digest);
+  assert.deepEqual(result.pendingTools, []);
+  assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
+});
+
 test('reasoning-only cutoff obtains the missing receipt before repair with ample model time', async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });

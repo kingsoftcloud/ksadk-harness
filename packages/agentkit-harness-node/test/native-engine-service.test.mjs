@@ -1531,12 +1531,13 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd, cutoffSource] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
   [false, false, true, false], [true, false, false, true],
   [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
+  [true, false, false, false, 'solution.cjs', true],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1580,11 +1581,16 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             assert.ok(request.tools.some(tool => tool.function.name === 'read_workspace_file'));
           }
           action = cutoffSource === 'solution.cjs'
-            ? ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }]
+            ? ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;',
+                new_text: cutoffRepair ? 'module.exports = 2;' : 'module.exports = 42;' }]
             : ['read_workspace_file', { path: 'solution.cjs' }];
+        } else if (cutoffRepair && childCalls === 4) {
+          const request = JSON.parse(options.body);
+          assert.ok(request.messages.some(message => message.content?.includes?.('2 !== 42')));
+          action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 2;', new_text: 'module.exports = 42;' }];
         } else if (cutoffSource === 'smoke.test.cjs' && childCalls === 4)
           action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }];
-        else if (cutoffSource && childCalls === (cutoffSource === 'smoke.test.cjs' ? 5 : 4))
+        else if (cutoffSource === 'smoke.test.cjs' && childCalls === 5)
           action = ['run_command', { command }];
         else if (childCalls === 2) action = write(passes ? 42 : 2);
         else if (childCalls === 3) action = ['run_command', { command, ...(wrongCwd ? { cwd: 'nested' } : {}) }];
@@ -1650,7 +1656,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, cutoffSource === 'smoke.test.cjs' ? 5 : longResult || wrongCwd || cutoffSource ? 4 : 3);
+    assert.equal(childCalls, cutoffSource === 'smoke.test.cjs' ? 5 : longResult || wrongCwd || cutoffRepair ? 4 : 3);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1662,6 +1668,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
   assert.deepEqual(approvals, [cutoffSource ? 'edit_workspace_file' : 'write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
+    ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
   assert.equal(parentCalls, passes ? 2 : 4);

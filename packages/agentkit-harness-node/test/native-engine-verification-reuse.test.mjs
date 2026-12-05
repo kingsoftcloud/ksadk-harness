@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ENGINE_COMMAND_VERIFIER, ENGINE_VERIFICATION, engineVerificationPort } from '../src/native/engine-verification.mjs';
+import { ENGINE_COMMAND_VERIFIER, ENGINE_VERIFICATION, engineVerificationPort, executorVerificationPort } from '../src/native/engine-verification.mjs';
 
 test('a current command checkpoint verifies the final draft without another host request', async () => {
   const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', contextSourceId: null, evidenceTools: [] };
@@ -98,6 +98,35 @@ test('an unconfirmed acceptance command remains blocked after the host reports m
   const safe = await port.verify(request);
   assert.equal(safe.checks[0].status, 'not_run');
   assert.equal(safe.checks[0].repairable, true);
+});
+
+test('an executor only schedules a missing check for its current scoped patch', () => {
+  const binding = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'],
+    executorCommand: 'npm test', executorTarget: 'solution.js' };
+  const snapshot = { workspaceRevision: 'patched', workspaceModifiedPaths: [binding.executorTarget] };
+  const record = { configuration: { contextSources: [] }, snapshot, events: [], intents: [], receipts: [] };
+  const verify = executorVerificationPort({ store: { load: () => record }, workspace: { capture: () => ({ revision: 'patched' }) },
+    isolated: { root: '/workspace' }, verifyScope: path => path === binding.executorTarget, binding }).verify;
+  const request = { signal: new AbortController().signal, candidate: { workspaceRevision: 'patched' }, snapshot,
+    contract: { acceptance: [{ id: 'check' }] } };
+  const check = () => verify(request).checks[0];
+  assert.equal(check().status, 'not_run');
+  assert.deepEqual(check().evidenceRefs, ['workspace-revision:patched']);
+  assert.equal(verify({ ...request, candidate: { workspaceRevision: 'stale' } }).checks[0].status, 'blocked');
+  const call = { name: 'run_command', arguments: { command: 'npm test' } };
+  const settled = { status: 'ok', content: { exit_code: 0, evidence_incomplete: false, status: 'completed' },
+    workspaceChangeObservation: { status: 'captured', revision: 'older-revision' } };
+  record.intents.push({ operationKey: 'check', kind: 'tool', payload: { calls: [call] } });
+  record.events.push({ eventId: 'checked', kind: 'effect.settled', payload: { operationKey: 'check', kind: 'tool', status: 'committed' } });
+  const receipt = { operationKey: 'check', status: 'committed', result: { results: [settled] } };
+  record.receipts.push(receipt);
+  assert.equal(check().status, 'not_run');
+  settled.workspaceChangeObservation.revision = 'patched';
+  assert.equal(check().status, 'passed');
+  receipt.result.results = [{ status: 'ok', content: { evidence_incomplete: true, status: 'unknown' } }];
+  assert.equal(check().status, 'blocked');
+  receipt.result.results = [{ status: 'error', content: { executed: false, retryable: false } }];
+  assert.equal(check().status, 'blocked');
 });
 
 test('returning to a previous workspace revision reuses its exact receipt', async () => {

@@ -157,23 +157,27 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
   return { calls: ordered, context, unknownDeclaredCommand };
 }
 
-export function observedExecutorCommand(record, command, workspaceRoot) {
-  if (!command || hasUnsafeChildReceipt(record)) return null;
+function executorCommandEvidence(record, command, workspaceRoot) {
   const revision = record.snapshot.workspaceRevision;
+  if (!command || !revision || hasUnsafeChildReceipt(record)) return { receipt: null, safeToSchedule: false };
   const { calls, unknownDeclaredCommand } = verificationEvidence(record, {
     verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null, executorCommand: command,
   }, '', revision);
-  if (unknownDeclaredCommand || !revision) return null;
-  const latest = calls.find(entry => {
+  if (unknownDeclaredCommand) return { receipt: null, safeToSchedule: false };
+  const matching = calls.filter(entry => {
     const args = entry.call.arguments;
     return args.command === command && !args.background && !args.hasEnvironmentOverride
-      && resolve(workspaceRoot, args.cwd ?? '.') === workspaceRoot
-      && capturedCommandRevision(entry) === revision;
+      && resolve(workspaceRoot, args.cwd ?? '.') === workspaceRoot;
   });
-  if (!latest) return null;
+  const latest = matching.find(entry => capturedCommandRevision(entry) === revision);
+  if (!latest) return { receipt: null, safeToSchedule: matching.every(entry => capturedCommandRevision(entry) !== null) };
   const { exit_code, failedChecks, numericMismatches } = latest.content;
-  return { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
-    ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) };
+  return { safeToSchedule: false, receipt: { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
+    ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) } };
+}
+
+export function observedExecutorCommand(record, command, workspaceRoot) {
+  return executorCommandEvidence(record, command, workspaceRoot).receipt;
 }
 
 /** The delegated check approves the isolated revision only. Parent publication
@@ -188,23 +192,25 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       signal.throwIfAborted();
       const record = store.load(scope, runId);
       const workspaceRevision = workspace.capture(request).revision;
-      const receipt = workspaceRevision && workspaceRevision === candidate.workspaceRevision
-        ? observedExecutorCommand(record, command, isolated.root) : null;
+      const currentRevision = workspaceRevision && workspaceRevision === candidate.workspaceRevision;
+      const { receipt, safeToSchedule } = currentRevision
+        ? executorCommandEvidence(record, command, isolated.root) : { receipt: null, safeToSchedule: false };
       const [path] = snapshot.workspaceModifiedPaths;
-      const passed = receipt?.exit_code === 0 && snapshot.workspaceModifiedPaths.length === 1
-        && verifyScope(path, workspaceRevision);
+      const scopedPatch = snapshot.workspaceModifiedPaths.length === 1 && currentRevision && verifyScope(path, workspaceRevision);
+      const passed = receipt?.exit_code === 0 && scopedPatch;
       const failed = receipt != null && receipt.exit_code !== 0;
+      const needsCheck = safeToSchedule && binding.executorTarget === path && scopedPatch;
       signal.throwIfAborted();
-      const status = passed ? 'passed' : failed ? 'failed' : 'blocked';
+      const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
       const reason = 'executor_workspace_check_' + status;
       const summary = failed
         ? [reason, ...receipt.failed_checks, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
       return { candidateId: candidate.candidateId, contractRevision: contract.revision, binding: candidate.binding,
         workspaceRevision: candidate.workspaceRevision, workspaceDependency: 'required',
-        status: status === 'blocked' ? 'unverified' : status, reason,
+        status: passed ? 'passed' : failed ? 'failed' : 'unverified', reason,
         checks: [{ id: item.id, status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
-          verificationMethod: item.verificationMethod, safeSummary: summary, repairable: failed,
-          evidenceRefs: passed || failed ? [receipt.event_id] : [] }] };
+          verificationMethod: item.verificationMethod, safeSummary: summary, repairable: failed || needsCheck,
+          evidenceRefs: passed || failed ? [receipt.event_id] : needsCheck ? [`workspace-revision:${workspaceRevision}`] : [] }] };
     },
   };
 }

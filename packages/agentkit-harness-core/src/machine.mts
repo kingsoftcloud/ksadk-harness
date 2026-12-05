@@ -397,7 +397,8 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       // invalidate the most recent committed workspace repair.
       const justRepaired = repair && typeof repair === 'object' && !Array.isArray(repair)
         && repair.goalRevision === snapshot.goalRevision && (repair.modelCall === undefined
-          ? repair.toolCall === snapshot.usage.toolCalls : repair.modelCall === snapshot.usage.modelCalls);
+          ? repair.toolCall === snapshot.usage.toolCalls : repair.modelCall === snapshot.usage.modelCalls)
+        && (repair.beforeWorkspaceRevision === undefined || repair.beforeWorkspaceRevision !== snapshot.workspaceRevision);
       const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9'
         && (snapshot.reasoningStallRetry || !!justRepaired || capabilities.workspaceAcceptance === 'merged_patch')
         && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
@@ -705,6 +706,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         base.context = { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
           callIds: result.toolCalls.map(call => call.callId) } };
+      }
+      if (executorTarget && executorTarget === config.hostVerification?.executorTarget
+        && result.toolCalls.every(call => call.name === 'edit_workspace_file')) {
+        base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
+          modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }
       return { ...base, phase: 'executing_tools', pendingTools: result.toolCalls,
         messages: [...snapshot.messages, { ...message, toolCalls: result.toolCalls }],

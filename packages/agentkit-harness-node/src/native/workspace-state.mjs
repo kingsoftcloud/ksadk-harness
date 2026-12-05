@@ -28,6 +28,7 @@ const READ_STATE_VERSION = 'native-workspace-read-state/v1';
 const PENDING_VERSION = 'native-workspace-pending-approvals/v1';
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const HEX = /^[0-9a-f]{64}$/;
+const MAX_OBSERVED_RANGES = 128;
 
 /** A recorded observed revision of a workspace file. mtimeNs is a BigInt. */
 export function makeReadState(fields) {
@@ -41,6 +42,7 @@ export function makeReadState(fields) {
     partial: Boolean(fields.partial),
     canonicalPath: fields.canonicalPath,
     contentSha256: fields.contentSha256,
+    ...(fields.observedRanges === undefined ? {} : { observedRanges: fields.observedRanges }),
   };
 }
 
@@ -56,6 +58,7 @@ export function serializeReadState(state) {
     partial: state.partial,
     canonicalPath: state.canonicalPath,
     contentSha256: state.contentSha256,
+    ...(state.observedRanges === undefined ? {} : { observedRanges: state.observedRanges }),
   };
 }
 
@@ -72,7 +75,31 @@ export function deserializeReadState(raw) {
     || raw.endLine > raw.totalLines
     || (raw.totalLines > 0 && (raw.startLine > raw.endLine || raw.endLine === 0))
     || (!raw.partial && (raw.startLine !== 1 || raw.endLine !== raw.totalLines))) return null;
+  if (raw.observedRanges !== undefined && (!Array.isArray(raw.observedRanges) || raw.observedRanges.length > MAX_OBSERVED_RANGES
+    || raw.observedRanges.some(range => !Array.isArray(range) || range.length !== 2 || !range.every(Number.isSafeInteger)
+      || range[0] < 1 || range[0] > range[1] || range[1] > raw.totalLines))) return null;
   return makeReadState(raw);
+}
+
+/** Only newly recorded complete lines may extend partial read authority. Old
+ * partial records did not distinguish a complete line from a preview. */
+function combineReadCoverage(previous, state) {
+  if (!previous || !state.partial || previous.canonicalPath !== state.canonicalPath
+    || previous.contentSha256 !== state.contentSha256 || previous.mtimeNs !== state.mtimeNs
+    || previous.sizeBytes !== state.sizeBytes || previous.totalLines !== state.totalLines) return state;
+  if (!previous.partial) return previous;
+  const ranges = [...(previous.observedRanges ?? []), ...(state.observedRanges ?? [])].sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const [start, end] of ranges) {
+    const last = merged.at(-1);
+    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  if (merged.length === 1 && merged[0][0] === 1 && merged[0][1] === state.totalLines) {
+    const { observedRanges: _ranges, ...complete } = state;
+    return { ...complete, startLine: 1, endLine: state.totalLines, partial: false };
+  }
+  return merged.length > MAX_OBSERVED_RANGES ? state : { ...state, observedRanges: merged };
 }
 
 export class WorkspaceStateStore {
@@ -171,7 +198,7 @@ export class WorkspaceStateStore {
 
   recordReadState(state) {
     this._ensureLoaded();
-    this._readState.set(state.path, state);
+    this._readState.set(state.path, combineReadCoverage(this._readState.get(state.path), state));
     this._persistReadState();
   }
 

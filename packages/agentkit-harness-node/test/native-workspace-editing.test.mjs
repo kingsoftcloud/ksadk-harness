@@ -10,7 +10,8 @@ function setup() {
   const workspaceRoot = join(base, 'workspace');
   const stateDir = join(base, 'state');
   mkdirSync(workspaceRoot, { recursive: true });
-  const tools = createNativeWorkspaceTools({ workspaceRoot, stateDir, sessionId: 's1', authorize: async () => 'allow' });
+  const open = () => createNativeWorkspaceTools({ workspaceRoot, stateDir, sessionId: 's1', authorize: async () => 'allow' });
+  let tools = open();
   let seq = 0;
   const call = (name, args) => tools.execute({
     call: { callId: `c-${name}-${++seq}`, name, arguments: args },
@@ -19,7 +20,7 @@ function setup() {
     signal: new AbortController().signal,
     sessionId: 's1',
   });
-  return { base, workspaceRoot, call, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return { base, workspaceRoot, call, reopen: () => { tools = open(); }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
 test('edit_workspace_file replaces exact text after a read and records the new revision', async () => {
@@ -242,6 +243,48 @@ test('write_workspace_file rejects overwriting a partially read file', async () 
     const ok = await call('write_workspace_file', { path: 'a.txt', content: 'replaced\n' });
     assert.equal(ok.status, 'ok');
   } finally { cleanup(); }
+});
+
+test('complete same-revision pages authorize overwrite after reopening, and a gap still blocks it', async t => {
+  const { call, workspaceRoot, reopen, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'source.txt';
+  const file = join(workspaceRoot, path);
+  const original = 'line one\nline two\nline three\nline four\nline five\n';
+  const write = { path, content: 'replacement\n', overwrite: true };
+  writeFileSync(file, original);
+  await call('read_workspace_file', { path, start_line: 4 });
+  await call('read_workspace_file', { path, end_line: 2 });
+  reopen();
+  const gap = await call('write_workspace_file', write);
+  assert.equal(gap.content.error_type, 'file_not_fully_read');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  const last = await call('read_workspace_file', { path, start_line: 3, end_line: 3 });
+  assert.equal(last.content.partial, true);
+  reopen();
+  const written = await call('write_workspace_file', write);
+  assert.equal(written.status, 'ok');
+  assert.equal(readFileSync(file, 'utf8'), write.content);
+});
+
+test('a clipped first line and pages of two revisions never authorize a complete read', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'source.txt';
+  const file = join(workspaceRoot, path);
+  const original = 'x'.repeat(2200) + '\nlast line\n';
+  const write = { path, content: 'replacement\n', overwrite: true };
+  writeFileSync(file, original);
+  const preview = await call('read_workspace_file', { path, max_chars: 1000 });
+  assert.equal(preview.content.line_count, 0);
+  await call('read_workspace_file', { path, start_line: 2 });
+  assert.equal((await call('write_workspace_file', write)).content.error_type, 'file_not_fully_read');
+  await call('read_workspace_file', { path, end_line: 1 });
+  const externallyChanged = original.replace('last line', 'some line');
+  writeFileSync(file, externallyChanged);
+  await call('read_workspace_file', { path, start_line: 2 });
+  assert.equal((await call('write_workspace_file', write)).content.error_type, 'file_not_fully_read');
+  assert.equal(readFileSync(file, 'utf8'), externallyChanged);
 });
 
 test('a successful write satisfies the edit precondition without a re-read', async () => {

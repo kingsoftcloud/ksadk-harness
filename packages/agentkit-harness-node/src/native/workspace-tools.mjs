@@ -97,6 +97,8 @@ export function createNativeWorkspaceTools({
   }
   function rememberRead(state) {
     store.recordReadState(state);
+    // A read receipt must describe the lines actually returned by this tool.
+    // Persisted coverage across pages is owned by the current workspace branch.
     if (!state.partial) activeReads?.set(state.path, serializeReadState(state));
   }
   function assertCheckpointPath(target) {
@@ -363,8 +365,9 @@ export function createNativeWorkspaceTools({
         mtime_ns: stat.mtimeNs, start_line: start, end_line: end, line_count: selected.length,
         read_range: { start, end }, total_lines: totalLines, partial: start !== 1 || end !== totalLines, suggested_action: '' },
       content, args.max_chars, sourceBudget);
-      if (result.ok && !result.artifact_only) rememberRead(makeReadState({ path: rel, mtimeNs: stat.mtimeNs,
+      if (result.ok && !result.artifact_only && (result.line_count > 0 || totalLines === 0)) rememberRead(makeReadState({ path: rel, mtimeNs: stat.mtimeNs,
         sizeBytes: Number(stat.size), startLine: start, endLine: result.end_line ?? start, totalLines, partial: result.partial,
+        ...(result.partial && result.line_count > 0 ? { observedRanges: [[start, result.end_line]] } : {}),
         canonicalPath: target, contentSha256: sha256(Buffer.from(text, 'utf-8')) }));
       return result;
     }
@@ -402,14 +405,15 @@ export function createNativeWorkspaceTools({
       if (!returnedCount) window.partial_line = start;
     }
     const rel = relativeOf(target);
-    rememberRead(makeReadState({
+    if (returnedCount > 0 || totalLines === 0) rememberRead(makeReadState({
       path: rel,
       mtimeNs: stat.mtimeNs,
       sizeBytes: Number(stat.size),
       startLine: start,
-      endLine: returnedEnd !== null ? returnedEnd : start,
+      endLine: returnedEnd,
       totalLines,
       partial,
+      ...(partial && returnedCount > 0 ? { observedRanges: [[start, returnedEnd]] } : {}),
       canonicalPath: target,
       contentSha256: sha256(Buffer.from(text, 'utf-8')),
     }));

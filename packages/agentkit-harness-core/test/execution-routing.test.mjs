@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
+import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
@@ -50,17 +51,40 @@ test('a failed workspace receipt keeps the cutoff incident until verified progre
   const failed = { status: 'failed', workspaceRevision: 'different-bytes', failureFingerprint: 'same-failure',
     checks: [{ id: 'test', verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
       status: 'failed', evidenceRefs: ['receipt-fail'], repairable: true, safeSummary: 'Still failing.' }] };
-  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, failed, changes, 'failed-check');
+  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, failed, changes, 'failed-check', digest);
   assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 1);
   assert.equal(snapshot.executionRoutingEvidence.cutoffIncident, 'cutoff');
   snapshot.executionRoutingEvidence = modelRoutingEvidence(snapshot, cutoff, 'next-cutoff', config);
   assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 2);
 
   const passed = { ...failed, status: 'passed', checks: [{ ...failed.checks[0], status: 'passed', evidenceRefs: ['receipt-pass'] }] };
-  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, passed, changes, 'passed-check');
+  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, passed, changes, 'passed-check', digest);
   assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 0);
   assert.equal(snapshot.executionRoutingEvidence.boundary, 'progress');
   assert.equal(modelRoutingEvidence(snapshot, cutoff, 'new-cutoff', config).cutoffIncident, 'new-cutoff');
+});
+
+test('scoped advice waits for the same diagnostic on distinct revisions or repeated reasoning cutoffs', () => {
+  const { snapshot, config } = fixture({ contract: { objective: 'Repair the declared workspace.', acceptance: [acceptance()] } });
+  const changes = { verificationToolCalls: snapshot.usage.toolCalls };
+  function observe(workspaceRevision, safeSummary) {
+    const report = { status: 'failed', workspaceRevision, failureFingerprint: 'same-check',
+      checks: [{ id: 'test', status: 'failed', verificationMethod: 'deterministic', repairable: true,
+        evidenceRefs: ['receipt'], safeSummary }] };
+    snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, report, changes, workspaceRevision, digest)
+      ?? snapshot.executionRoutingEvidence;
+    return digest(routingAdvisorChecks(report));
+  }
+  assert.equal(routingAdvisorHasStalled(snapshot, observe('preflight', '4 !== 14')), false);
+  assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
+  assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
+  const repeated = observe('stalled', '8 !== 14');
+  assert.equal(routingAdvisorHasStalled(snapshot, repeated), true);
+  assert.equal(routingAdvisorHasStalled(snapshot, observe('progress', '12 !== 14')), false);
+  assert.equal(routingAdvisorHasStalled(snapshot, repeated), false);
+  snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress = 2;
+  assert.equal(routingAdvisorHasStalled(snapshot, 'current-check'), true);
+  assert.equal(routingAdvisorHasStalled({ ...snapshot, goalRevision: snapshot.goalRevision + 1 }, repeated), false);
 });
 
 test('takeover recognizes a resolved preflight without permitting an unresolved or changed operation', async () => {

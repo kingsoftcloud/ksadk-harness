@@ -21,10 +21,10 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
@@ -84,6 +84,7 @@ export interface KernelOptions {
 type PendingRoutingConsultation = {
   id: string;
   evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
+  revalidationDigest?: string;
   controller: AbortController;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
@@ -1318,7 +1319,7 @@ export class NativeKernel {
               checks, continuing: changes.phase === 'preparing_context' && changes.candidate === null,
             } });
           }
-          const evidence = verificationRoutingEvidence(snapshot, configuration, report, changes, intent.operationKey);
+          const evidence = verificationRoutingEvidence(snapshot, configuration, report, changes, intent.operationKey, this.digest);
           if (evidence) changes.executionRoutingEvidence = evidence;
           break;
         }
@@ -1540,15 +1541,25 @@ export class NativeKernel {
     if (outstanding?.status !== 'dispatched') return false;
     const pending = advisory.pending?.id === outstanding.id ? advisory.pending : undefined;
     const halted = snapshot.phase === 'paused' || snapshot.phase === 'awaiting_reconciliation';
-    const sameSubject = pending && pending.evidence.goalRevision === snapshot.goalRevision
-      && pending.evidence.workspaceRevision === snapshot.workspaceRevision;
-    const current = sameSubject
-      && pending.evidence.fingerprint === snapshot.verification?.failureFingerprint
+    const report = snapshot.verification;
+    const sameGoal = pending && pending.evidence.goalRevision === snapshot.goalRevision;
+    const sameSubject = sameGoal && pending.evidence.workspaceRevision === snapshot.workspaceRevision;
+    const revalidated = sameGoal && pending.revalidationDigest && report?.status === 'failed'
+      && report.workspaceRevision === snapshot.workspaceRevision
+      && this.digest(routingAdvisorChecks(report)) === pending.revalidationDigest;
+    const current = pending && (pending.revalidationDigest ? revalidated : sameSubject)
+      && pending.evidence.fingerprint === report?.failureFingerprint
       && !snapshot.workspaceDirtySinceCheckpoint;
     // Keep observing an already-billable consultation through its bounded
     // host window. A changed workspace may discard advice but not its usage.
     if (pending && !halted && pending.result === undefined) return false;
     const result = pending?.result;
+    const awaitingVerification = snapshot.workspaceDirtySinceCheckpoint || snapshot.phase === 'verifying' && !report
+      || report && (report.workspaceRevision !== snapshot.workspaceRevision
+        || report.status === 'unverified' && report.workspaceDependency === 'required'
+          && report.checks.some(check => check.status === 'not_run' && check.verificationMethod === 'deterministic'));
+    if (result?.diagnosis && pending?.revalidationDigest && sameGoal && !halted
+      && awaitingVerification) return false;
     const advice = current && !halted && typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
     if (advice && (snapshot.phase !== 'preparing_context' || snapshot.pendingIntent)) return false;
     // Settle under the driver's lease. An orphaned reservation may already
@@ -1588,7 +1599,13 @@ export class NativeKernel {
       || modelRoom(snapshot, config) < 2 || ledger.consultations.length >= 8) return false;
     const evidence = routingConsultationEvidence(snapshot);
     if (!evidence) return false;
-    const cursor = snapshot.executionRoutingEvidence!.operationKey;
+    const routing = snapshot.executionRoutingEvidence!;
+    const scoped = !!config.hostVerification?.workspaceScopePath && boundWorkspaceReceiptDelivery(snapshot, config);
+    const diagnostic = this.digest(evidence.checks);
+    // A failing preflight alone does not justify paying for a consultation
+    // while the executor is improving the check on its own.
+    if (scoped && !routingAdvisorHasStalled(snapshot, diagnostic)) return false;
+    const cursor = routing.operationKey;
     if (ledger.evaluated === cursor) return false;
     const consultationId = this.digest({ goalRevision: evidence.goalRevision, fingerprint: evidence.fingerprint });
     if (ledger.consultations.some(row => row.id === consultationId)) return false;
@@ -1614,7 +1631,8 @@ export class NativeKernel {
     if (!entry) return true;
     const { goalRevision, workspaceRevision, fingerprint } = evidence;
     const pending: PendingRoutingConsultation = { id: consultationId,
-      evidence: { goalRevision, workspaceRevision, fingerprint }, controller: new AbortController() };
+      evidence: { goalRevision, workspaceRevision, fingerprint }, controller: new AbortController(),
+      ...(scoped ? { revalidationDigest: diagnostic } : {}) };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
     // Start after the reservation commits. Read-only advice can arrive at a

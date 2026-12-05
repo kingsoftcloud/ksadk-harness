@@ -526,6 +526,75 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
+for (const unchangedDiagnostic of [true, false]) {
+  test(`async scoped advice uses a freshly verified diagnostic (unchanged=${unchangedDiagnostic})`, async () => {
+    const verifierRef = 'engine.workspace-command-receipt';
+    const { config, snapshot } = fixture({
+      outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+      contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+        acceptance: [acceptance({ verifierRef })] },
+      hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+        evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+      tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+        ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+      limits: { maxModelCalls: 10, verificationIdleToolCalls: 1 },
+    });
+    const store = new MemoryRunStore(), tested = [];
+    let revision = 0, requests = 0, consultations = 0;
+    let respond;
+    const kernel = new NativeKernel({ store, owner: 'scoped-advisor', digest, ports: {
+      workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+      model: { async generate(request) {
+        requests++;
+        if (requests === 1) return call('read_workspace_file');
+        if (requests === 2) return { ...finish(), kind: 'output_limit', text: '',
+          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
+          usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        assert.equal(consultations, revision < 2 ? 0 : 1);
+        assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'),
+          unchangedDiagnostic && revision === 3);
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'edit-' + revision, name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      } },
+      tools: { async execute({ call: action }) {
+        if (action.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
+        if (action.name === 'edit_workspace_file') {
+          revision++;
+          if (revision === 3) respond({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } });
+          return { status: 'ok', workspaceChangedPaths: ['module.js'], content: 'Edited' };
+        }
+        assert.equal(action.arguments.command, 'npm test');
+        assert.ok(!tested.includes(revision));
+        tested.push(revision);
+        return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision === 4 ? 0 : 1 } };
+      } },
+      verification: { async verify(request) {
+        const ran = tested.includes(revision);
+        const status = ran ? revision === 4 ? 'passed' : 'failed' : 'not_run';
+        const summary = revision === 0 ? '4 !== 14' : revision === 3 && !unchangedDiagnostic ? '12 !== 14' : '8 !== 14';
+        return verificationReport(request, { status: ran ? status : 'unverified', failureFingerprint: 'required-command',
+          workspaceDependency: 'required', checks: [{ id: 'test', status, verifierId: verifierRef, verifierVersion: '1',
+            verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: summary, evidenceRefs: ['receipt'] }] });
+      } },
+    }, routingAdvisor: {
+      async select(_runId, evidence) {
+        assert.equal(evidence.workspaceRevision, 'v2');
+        assert.equal(evidence.checks[0].summary, '8 !== 14');
+        return { modelId: 'advisor' };
+      },
+      consult() { consultations++; return new Promise(resolve => { respond = resolve; }); },
+    } });
+    kernel.start(snapshot, config);
+    const result = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(result.outcome, 'verified', JSON.stringify({ requests, tested, consultations, reason: result.reason,
+      events: store.events(scope, 'run').filter(event => event.kind.startsWith('routing.advisor')).map(event => event.payload) }));
+    assert.equal(consultations, 1);
+    assert.deepEqual(tested, [0, 1, 2, 3, 4]);
+    assert.equal(result.executionRoutingAdvisor.consultations[0].status, unchangedDiagnostic ? 'completed' : 'unconfirmed');
+    assert.equal(result.usage.inputTokens, 16);
+  });
+}
+
 for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cutoff'], ['routed', 'hard-deadline'],
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {

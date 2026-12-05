@@ -1,5 +1,6 @@
 import type { Message, RunSnapshot } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
+import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
 
 export function contextSourceDigest(snapshot: RunSnapshot, digest: (value: unknown) => string): string {
   return digest({ messages: snapshot.messages, goalRevision: snapshot.goalRevision,
@@ -41,9 +42,9 @@ export function validateContextMessages(input: unknown): Message[] {
 }
 
 export function modelContextMessages(snapshot: RunSnapshot, digest: (value: unknown) => string): Message[] {
-  if (!snapshot.preparedContext) return copy(snapshot.messages);
-  invariant(snapshot.preparedContext.sourceDigest === contextSourceDigest(snapshot, digest), 'context_binding_mismatch');
-  return copy(snapshot.preparedContext.messages);
+  const prepared = snapshot.preparedContext;
+  invariant(!prepared || prepared.sourceDigest === contextSourceDigest(snapshot, digest), 'context_binding_mismatch');
+  return copy((prepared?.messages ?? snapshot.messages).filter(message => currentRoutingAdvisorObservation(snapshot, message, digest)));
 }
 
 /** Store guard: projections and summaries can never rewrite authoritative observations. */

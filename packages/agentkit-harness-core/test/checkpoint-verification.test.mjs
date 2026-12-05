@@ -654,8 +654,8 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
         const expectedConsultations = revision < 2 ? 0 : repeatChangedDiagnostic && revision >= 4 ? 2 : 1;
         assert.equal(consultations, expectedConsultations);
-        assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'),
-          (immediate && revision >= 2) || (unchangedDiagnostic && revision === 3) || (repeatChangedDiagnostic && revision >= 4));
+        const adviceIsCurrent = immediate ? revision === 2 : unchangedDiagnostic && revision === 3 || repeatChangedDiagnostic && revision === 4;
+        assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'), adviceIsCurrent);
         if (immediate && revision === 2) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.context.pendingRepairAdvice.workspaceRevision, 'v2');
@@ -714,6 +714,12 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
     assert.deepEqual(result.executionRoutingAdvisor.consultations.map(entry => entry.status),
       repeatChangedDiagnostic ? ['unconfirmed', 'completed'] : [unchangedDiagnostic ? 'completed' : 'unconfirmed']);
     assert.equal(result.usage.inputTokens, consultations * 16);
+    const advice = result.messages.find(message => message.kind === 'routing_advisor_observation');
+    if (scenario !== 'changed') {
+      assert.deepEqual(JSON.parse(advice.content).subject, { goalRevision: result.goalRevision,
+        workspaceRevision: `v${immediate ? 2 : repeatChangedDiagnostic ? 4 : 3}`, failureFingerprint: 'required-command',
+        diagnosticDigest: digest([{ id: 'test', summary: repeatChangedDiagnostic ? '12 !== 14' : '8 !== 14' }]) });
+    }
   });
 }
 

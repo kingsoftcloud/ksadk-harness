@@ -32,6 +32,40 @@ function setup(t, { sqlite = false, contextPolicy = {}, ...overrides } = {}) {
 }
 const toolResponse = () => ({ ...final(''), kind: 'tool_calls', toolCalls: [{ callId: 'read-source', name: 'read', arguments: {} }] });
 
+test('only advice for the current failed check enters the model request and it stays out of the durable summary', async t => {
+  const { snapshot, config } = setup(t);
+  const advice = (workspaceRevision, diagnosis, summary = 'Expected 2, got 1') => ({ role: 'user', kind: 'routing_advisor_observation', content: canonical({
+    type: 'routing_advisor_observation', trust: 'untrusted', diagnosis,
+    subject: { goalRevision: snapshot.goalRevision, workspaceRevision, failureFingerprint: 'failed-check',
+      diagnosticDigest: digest([{ id: 'check', summary }]) },
+  }) });
+  const stale = advice('v1', 'A suggestion for the old file.'), current = advice('v2', 'A suggestion for the current file.');
+  const changedCheck = advice('v2', 'A suggestion for a superseded check.', 'Expected 4, got 1');
+  snapshot.workspaceRevision = 'v2';
+  snapshot.verification = { status: 'failed', workspaceRevision: 'v2', failureFingerprint: 'failed-check', checks: [
+    { id: 'check', status: 'failed', verificationMethod: 'deterministic', repairable: true, evidenceRefs: ['receipt'], safeSummary: 'Expected 2, got 1' },
+  ] };
+  snapshot.messages.push({ role: 'assistant', content: 'Earlier observation. '.repeat(70) }, stale, changedCheck, current,
+    { role: 'assistant', content: 'Recent observation. '.repeat(25) });
+  const previous = structuredClone(snapshot.messages);
+  const counters = { countRequest: async (messages, tools) => count(messages, tools), countText: async text => Math.ceil(text.length / 4) };
+  const task = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(task.action, 'ready');
+  assert.deepEqual(task.messages.filter(message => message.kind === 'routing_advisor_observation'), [current]);
+  const plan = await planNativeContext(snapshot, config, config.tools, counters, digest, true, true);
+  assert.equal(plan.action, 'compact');
+  const compact = plan.state.compaction;
+  assert.ok(compact.retainedRefs.includes(contextMessageRef(current, snapshot.messages.indexOf(current), digest)));
+  assert.doesNotMatch(compact.sourceText, /suggestion for/);
+  assert.deepEqual(snapshot.messages, previous);
+
+  const unbound = { ...current, content: canonical({ type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: 'Legacy pending repair.' }) };
+  const restored = { ...snapshot, messages: [...snapshot.messages, unbound], context: { ...snapshot.context,
+    pendingRepairAdvice: { goalRevision: snapshot.goalRevision, workspaceRevision: 'v2', fingerprint: 'failed-check', messageDigest: digest(unbound.content) } } };
+  const restoredTask = await planNativeContext(restored, config, config.tools, counters, digest, false, true);
+  assert.deepEqual(restoredTask.messages.filter(message => message.kind === 'routing_advisor_observation'), [current, unbound]);
+});
+
 for (const sqlite of [false, true]) test(`${sqlite ? 'sqlite' : 'memory'}: independent Host objective retains attachment-only input under context pressure`, async t => {
   const media = [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AQ==' } }];
   const run = setup(t, { sqlite, contract: { objective: 'Host image objective' },

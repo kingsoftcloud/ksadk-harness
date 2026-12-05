@@ -25,7 +25,7 @@ import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectA
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import { routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
@@ -1639,9 +1639,9 @@ export class NativeKernel {
     const revalidated = sameGoal && pending.revalidationDigest && report?.status === 'failed'
       && report.workspaceRevision === snapshot.workspaceRevision
       && this.digest(routingAdvisorChecks(report)) === pending.revalidationDigest;
-    const current = pending && (pending.revalidationDigest ? revalidated : sameSubject)
-      && pending.evidence.fingerprint === report?.failureFingerprint
-      && !snapshot.workspaceDirtySinceCheckpoint;
+    const subject = routingAdvisorSubject(snapshot, this.digest);
+    const current = subject && pending && (pending.revalidationDigest ? revalidated : sameSubject)
+      && pending.evidence.fingerprint === subject.failureFingerprint;
     // Keep observing an already-billable consultation through its bounded
     // host window. A changed workspace may discard advice but not its usage.
     if (pending && !halted && pending.result === undefined) return false;
@@ -1663,6 +1663,7 @@ export class NativeKernel {
       { ...outstanding, status, ...(staleDiagnostic ? { staleDiagnostic } : {}) }];
     const message: Message | null = advice ? { role: 'user', kind: 'routing_advisor_observation', content: canonical({
       type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
+      subject,
     }) } : null;
     const batch = transition(snapshot, {
       executionRoutingAdvisor: { ...ledger, consultations },

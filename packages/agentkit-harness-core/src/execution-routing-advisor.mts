@@ -1,4 +1,4 @@
-import type { RunSnapshot, Usage, VerificationReport } from './contracts.mjs';
+import type { Message, RunSnapshot, Usage, VerificationReport } from './contracts.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 
 export interface RoutingAdvisorEvidence {
@@ -23,6 +23,32 @@ export type RoutingConsultation = {
   status: 'dispatched' | 'completed' | 'unconfirmed';
   staleDiagnostic?: string;
 };
+
+export function routingAdvisorSubject(snapshot: RunSnapshot, digest: (value: unknown) => string) {
+  const report = snapshot.verification;
+  if (snapshot.workspaceDirtySinceCheckpoint || !snapshot.workspaceRevision || report?.status !== 'failed'
+    || report.workspaceRevision !== snapshot.workspaceRevision || !report.failureFingerprint) return null;
+  return { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
+    failureFingerprint: report.failureFingerprint, diagnosticDigest: digest(routingAdvisorChecks(report)) };
+}
+
+export function currentRoutingAdvisorObservation(snapshot: RunSnapshot, message: Message, digest: (value: unknown) => string): boolean {
+  if (message.kind !== 'routing_advisor_observation') return true;
+  if (message.role !== 'user' || message.history) return false;
+  const current = routingAdvisorSubject(snapshot, digest);
+  if (!current) return false;
+  try {
+    const record = JSON.parse(message.content);
+    const subject = record?.subject;
+    if (subject !== undefined) return subject?.goalRevision === current.goalRevision && subject.workspaceRevision === current.workspaceRevision
+      && subject.failureFingerprint === current.failureFingerprint && subject.diagnosticDigest === current.diagnosticDigest;
+  } catch { return false; }
+  // Earlier runtimes only bound pending scoped repair advice to its subject.
+  const pending = snapshot.context.pendingRepairAdvice;
+  return !!pending && typeof pending === 'object' && !Array.isArray(pending) && pending.goalRevision === current.goalRevision
+    && pending.workspaceRevision === current.workspaceRevision && pending.fingerprint === current.failureFingerprint
+    && pending.messageDigest === digest(message.content);
+}
 
 export function routingAdvisorChecks(report: VerificationReport): RoutingAdvisorEvidence['checks'] {
   return report.checks.filter(check => check.status === 'failed' && check.verificationMethod === 'deterministic'

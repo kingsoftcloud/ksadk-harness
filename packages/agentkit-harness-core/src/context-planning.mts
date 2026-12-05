@@ -20,6 +20,7 @@ import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand } from './verification.mjs';
+import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -290,13 +291,14 @@ function composeContext(messages: Message[], summary: string, continuity: Object
 }
 function activeIndexes(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration, digest: (value: unknown) => string): number[] {
   const history = state.history, messages = snapshot.messages;
-  if (!history) return messages.map((_, index) => index);
+  const current = (message: Message) => currentRoutingAdvisorObservation(snapshot, message, digest);
+  if (!history) return messages.flatMap((message, index) => current(message) ? [index] : []);
   invariant(history.tokenizerDigest === config.contextPolicy!.tokenizerDigest && history.contractDigest === digest(config.contract)
     && history.prefixCount <= messages.length && history.prefixDigest === digest(messages.slice(0, history.prefixCount))
     && history.summary.trim(), 'context_history_binding_mismatch');
   const refs = refsOf(messages, digest), retained = new Set(history.retainedRefs);
   invariant(retained.size === history.retainedRefs.length && history.retainedRefs.every(ref => refs.slice(0, history.prefixCount).includes(ref)), 'context_history_refs_invalid');
-  return messages.flatMap((_, index) => index >= history.prefixCount || retained.has(refs[index]!) ? [index] : []);
+  return messages.flatMap((message, index) => current(message) && (index >= history.prefixCount || retained.has(refs[index]!)) ? [index] : []);
 }
 function groupsOf(messages: Message[], indexes: number[]): number[][] {
   validateContextMessages(indexes.map(index => messages[index]!));
@@ -369,6 +371,7 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
     return message.role === 'system' && (!journal || message.kind !== 'host_request_guidance')
       || message === continuityState || index === latestFrame || latestFrame > 0 && group.includes(latestFrame - 1)
       || message.kind === 'session_injection' && !message.history
+      || message.kind === 'routing_advisor_observation'
       || message.persistent || pendingFeedback.has(canonical(message))
       || message.kind === 'guidance' && !message.history && message.inputId !== undefined && pendingGuidance.has(message.inputId)
       || message.role === 'user' && !message.kind;
@@ -696,6 +699,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const compactTodoReceipts = config.modelSurface?.verificationProjection === 'readable-evidence/v1' && Boolean(snapshot.todos);
   const fixed = latestContinuityState(snapshot.messages) ? executionContinuityView(snapshot, config, policies).fixed : undefined;
   const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) => {
+    messages = messages.filter(message => currentRoutingAdvisorObservation(snapshot, message, digest));
     if (policy.continuityProjection === 'decision-input/v2') {
       // Each continuity frame is a complete Host snapshot. Keep its original
       // position, and leave older frames in the journal for audit and replay.

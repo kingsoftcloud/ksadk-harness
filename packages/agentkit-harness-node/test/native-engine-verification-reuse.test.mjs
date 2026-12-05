@@ -152,7 +152,16 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
     "  code: 'ERR_ASSERTION',", "  actual: " + actual + ",",
     "  expected: " + expected + ",", "  operator: 'strictEqual',",
   ].join('\r\n');
-  const stdout = ['✖ smoke.test.cjs (19.2ms)', specFailure(3, 8), specFailure("'private-output'", "'private-expected'")].join('\n');
+  const stdout = [
+    '✖ smoke.test.cjs (19.2ms)',
+    'AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '    at Object.<anonymous> (file:///workspace/tests/smoke.test.cjs:2:129)',
+    '    at Object.main (/workspace/tests/helper.cjs:9:5)',
+    specFailure(3, 8),
+    'AssertionError [ERR_ASSERTION]: An unrelated failure',
+    '    at external (/workspace-private/outside.cjs:4:2)',
+    specFailure("'private-output'", "'private-expected'"),
+  ].join('\n');
   add('initial-workspace-failed', 'original', 1, '.', stdout);
   add('repaired-workspace-passed', 'edited', 0);
   const port = engineVerificationPort({ load: () => record }, async input => {
@@ -162,7 +171,7 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
       status: !exact ? 'blocked' : match.content.exit_code === 0 ? 'passed' : 'failed',
       reason: !exact ? 'acceptance_command_not_observed' : match.content.exit_code === 0 ? 'acceptance_command_passed' : 'acceptance_command_failed',
       safeSummary: 'Check the current file state', evidenceRefs: exact ? [match.eventId] : [] };
-  }, JSON.stringify, () => 'original');
+  }, JSON.stringify, () => 'original', undefined, '/workspace');
   const request = { scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
     snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
     candidate: { candidateId: 'final', workspaceRevision: 'original', binding: { environmentDigest: 'environment' } } };
@@ -171,7 +180,8 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
   assert.equal(restored.checks[0].status, 'failed');
   assert.deepEqual(restored.checks[0].evidenceRefs, ['initial-workspace-failed']);
   assert.match(restored.checks[0].safeSummary, /smoke\.test\.cjs.*3 !== 8/);
-  assert.doesNotMatch(restored.checks[0].safeSummary, /private-output|private-expected|0 !== 5/);
+  assert.match(restored.checks[0].safeSummary, /tests\/smoke\.test\.cjs:2:129/);
+  assert.doesNotMatch(restored.checks[0].safeSummary, /private-output|private-expected|0 !== 5|helper\.cjs|outside\.cjs|file:\/\/|\/workspace/);
   add('unknown-after-restore', null, null);
   const unknown = await port.verify(request);
   assert.equal(unknown.reason, 'acceptance_command_outcome_unconfirmed');

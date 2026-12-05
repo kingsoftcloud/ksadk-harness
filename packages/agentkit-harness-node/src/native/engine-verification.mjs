@@ -1,6 +1,7 @@
 import { CONTEXT_CONTRIBUTION_CONTRACT, canonical, invariant } from '@kingsoftcloud/agentkit-harness-core';
 import { redactDiagnosticText } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { hasUnsafeChildReceipt } from './owned-child.mjs';
 
 export const ENGINE_VERIFICATION = 'agentkit.engine-verification/v1';
@@ -51,6 +52,40 @@ function numericTestMismatches(output) {
   return [...mismatches];
 }
 
+function localAssertionLocations(output, workspaceRoot) {
+  if (typeof output !== 'string' || !workspaceRoot) return [];
+  const locations = new Set();
+  let linesRemaining = 0;
+  for (const line of output.slice(0, 16384).split(/\r?\n/)) {
+    if (/^\s*(?:#\s*)?AssertionError \[ERR_ASSERTION\]:/.test(line)) {
+      linesRemaining = 12;
+      continue;
+    }
+    if (!linesRemaining) continue;
+    linesRemaining--;
+    const stack = /^\s*(?:#\s*)?at\s+(.+)$/.exec(line)?.[1];
+    if (!stack) continue;
+    const frame = /(?:^| \()((?:file:\/\/|\/|[a-zA-Z]:[\\/]).+):(\d{1,7}):(\d{1,7})\)?\s*$/.exec(stack);
+    if (!frame) continue;
+    let path;
+    try { path = frame[1].startsWith('file://') ? fileURLToPath(frame[1]) : frame[1]; }
+    catch { continue; }
+    if (!isAbsolute(path)) continue;
+    const local = relative(workspaceRoot, path);
+    if (!local || local === '..' || local.startsWith('..' + sep) || isAbsolute(local) || local.length > 160) continue;
+    const label = redactDiagnosticText(local.split(sep).join('/'), 160);
+    locations.add(label + ':' + frame[2] + ':' + frame[3]);
+    linesRemaining = 0;
+    if (locations.size === 4) break;
+  }
+  return [...locations];
+}
+
+function commandFailureLocations(content, workspaceRoot) {
+  return [...new Set([...localAssertionLocations(content?.stdout, workspaceRoot),
+    ...localAssertionLocations(content?.stderr, workspaceRoot)])].slice(0, 4);
+}
+
 function confirmedCommandOutcome(result) {
   const content = result?.content;
   return result?.status === 'ok' && content?.evidence_incomplete === false
@@ -63,7 +98,7 @@ function capturedCommandRevision(entry) {
   return confirmedCommandOutcome(entry) && observation?.status === 'captured' ? observation.revision ?? null : null;
 }
 
-function verificationEvidence(record, definition, goal, workspaceRevision) {
+function verificationEvidence(record, definition, goal, workspaceRevision, workspaceRoot) {
   const { configuration, events, intents, receipts } = record;
   const commandVerifier = definition.verifierRef === ENGINE_COMMAND_VERIFIER;
   const tools = new Set(definition.evidenceTools);
@@ -126,7 +161,8 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
         content: boundCommand ? { exit_code: result.content?.exit_code ?? null,
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
           ...(result.content?.exit_code > 0 ? { failedChecks: failedTestNames(result.content?.stdout),
-            numericMismatches: numericTestMismatches(result.content?.stdout) } : {}),
+            numericMismatches: numericTestMismatches(result.content?.stdout),
+            failedLocations: commandFailureLocations(result.content, workspaceRoot) } : {}),
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
@@ -162,7 +198,7 @@ function executorCommandEvidence(record, command, workspaceRoot) {
   if (!command || !revision || hasUnsafeChildReceipt(record)) return { receipt: null, safeToSchedule: false };
   const { calls, unknownDeclaredCommand } = verificationEvidence(record, {
     verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null, executorCommand: command,
-  }, '', revision);
+  }, '', revision, workspaceRoot);
   if (unknownDeclaredCommand) return { receipt: null, safeToSchedule: false };
   const matching = calls.filter(entry => {
     const args = entry.call.arguments;
@@ -171,10 +207,11 @@ function executorCommandEvidence(record, command, workspaceRoot) {
   });
   const latest = matching.find(entry => capturedCommandRevision(entry) === revision);
   if (!latest) return { receipt: null, safeToSchedule: matching.every(entry => capturedCommandRevision(entry) !== null) };
-  const { exit_code, status, failedChecks, numericMismatches } = latest.content;
+  const { exit_code, status, failedChecks, numericMismatches, failedLocations } = latest.content;
   return { safeToSchedule: false, receipt: { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
     ...(status === 'timed_out' ? { timed_out: true } : {}),
-    ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [] } : {}) } };
+    ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [],
+      failed_locations: failedLocations ?? [] } : {}) } };
 }
 
 export function observedExecutorCommand(record, command, workspaceRoot) {
@@ -205,7 +242,7 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
       const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out' : 'executor_workspace_check_' + status;
       const summary = failed
-        ? [reason, ...receipt.failed_checks, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
+        ? [reason, ...receipt.failed_checks, ...receipt.failed_locations, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
       return { candidateId: candidate.candidateId, contractRevision: contract.revision, binding: candidate.binding,
         workspaceRevision: candidate.workspaceRevision, workspaceDependency: 'required',
         status: passed ? 'passed' : failed ? 'failed' : 'unverified', reason,
@@ -240,7 +277,7 @@ function passedCommandCheckpoint(request, definition, workspaceRevision) {
   return report;
 }
 
-export function engineVerificationPort(store, callHostVerification, digest, captureWorkspaceRevision, scopeChanges) {
+export function engineVerificationPort(store, callHostVerification, digest, captureWorkspaceRevision, scopeChanges, workspaceRoot) {
   return {
     available: configuration => !!configuration.hostVerification,
     async verify(request) {
@@ -284,7 +321,7 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         return requireWorkspaceScope({ ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding });
       }
       const { unknownDeclaredCommand, ...evidence } = verificationEvidence(authority ? store.load(scope, runId) : record,
-        definition, request.snapshot.goal, workspaceRevision);
+        definition, request.snapshot.goal, workspaceRevision, workspaceRoot);
       const input = { contract: ENGINE_VERIFICATION, runId: request.runId,
         operationKey: request.operationKey, definition, candidateId: candidate.candidateId,
         contractRevision: request.contract.revision, candidateBinding: candidate.binding,
@@ -325,9 +362,11 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       const failedReceipts = commandVerifier && workspaceRevision && result.status === 'failed' ? input.evidence.calls.filter(call =>
         result.evidenceRefs.includes(call.eventId) && capturedCommandRevision(call) === workspaceRevision && call.content.exit_code !== 0) : [];
       const failedChecks = [...new Set(failedReceipts.flatMap(call => call.content.failedChecks ?? []))].sort();
+      const locations = [...new Set(failedReceipts.flatMap(call => call.content.failedLocations ?? []))].slice(0, 4);
       const mismatches = [...new Set(failedReceipts.flatMap(call => call.content.numericMismatches ?? []))].slice(0, 4);
       const safeSummary = (result.safeSummary
         + (failedChecks.length ? ' 失败测试：' + failedChecks.join('、') : '')
+        + (locations.length ? ' 断言位置：' + locations.join('、') : '')
         + (mismatches.length ? ' 数值断言（实际值 ≠ 期望值）：' + mismatches.join('、') : '')).slice(0, 2048);
       return requireWorkspaceScope({ ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
         reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason, failedChecks]),

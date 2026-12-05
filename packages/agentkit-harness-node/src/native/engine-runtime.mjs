@@ -694,7 +694,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const ports = { model: runModelPort, tools, workspace,
     context: engineContextPort(contextPort, callHostContext),
     verification: { ...engineVerificationPort(store, callHostVerification, digest,
-      request => workspace.capture(request).revision, deliveries.scopeChanges), ...(leadership ? { workspaceAcceptance } : {}) },
+      request => workspace.capture(request).revision, deliveries.scopeChanges, root), ...(leadership ? { workspaceAcceptance } : {}) },
     hooks: engineHookPort(callHostHook, request => {
       const { snapshot } = store.authority(request.scope, request.runId);
       const indexes = new Set(request.input.compaction.messageRefs.map(ref => Number(ref.split(':', 3)[1])));

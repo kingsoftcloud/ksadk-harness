@@ -502,6 +502,8 @@ export interface PreparedContext {
   sourceDigest: string;
   admission?: ContextAdmission;
   toolResultPruning?: ToolResultPruning;
+  /** A narrow repair view with a rechecked source and current failed acceptance. */
+  balancedRepair?: true;
   /** Uncached contributors must be read again when another lease admits a model. */
   sourceFence?: number;
 }

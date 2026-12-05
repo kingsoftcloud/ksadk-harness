@@ -1,4 +1,4 @@
-import type { ModelResult, RunConfiguration, RunSnapshot } from './contracts.mjs';
+import type { ModelRequest, ModelResult, RunConfiguration, RunSnapshot, ToolDefinition } from './contracts.mjs';
 import { workspaceReceiptRepairPending } from './verification.mjs';
 import { responseContinuationPending } from './response-continuation.mjs';
 import { unsettledChildren } from './child-runtime.mjs';
@@ -24,7 +24,8 @@ export function beginBalancedInputRecovery(snapshot: RunSnapshot, config: RunCon
     || balancedInputRecovery(snapshot, config) || !recoveryPath(snapshot, config)) return undefined;
   const revision = snapshot.workspaceRevision!;
   const sourceCallId = 'balanced-recovery-source-' + digest([snapshot.runId, snapshot.goalRevision, revision]).slice(0, 24);
-  return { ...snapshot.context, balancedInputRecovery: { goalRevision: snapshot.goalRevision, revision, sourceCallId } };
+  return { ...snapshot.context, balancedInputRecovery: { goalRevision: snapshot.goalRevision, revision, sourceCallId,
+    modelCallsBeforeRepair: snapshot.usage.modelCalls } };
 }
 
 export function balancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration) {
@@ -33,5 +34,16 @@ export function balancedInputRecovery(snapshot: RunSnapshot, config: RunConfigur
   if (!path || !current || typeof current !== 'object' || Array.isArray(current)
     || current.goalRevision !== snapshot.goalRevision || current.revision !== snapshot.workspaceRevision
     || typeof current.sourceCallId !== 'string') return undefined;
-  return { path, sourceCallId: current.sourceCallId };
+  return { path, sourceCallId: current.sourceCallId, modelCallsBeforeRepair: current.modelCallsBeforeRepair };
+}
+
+/** Spend at most one model call on a specific edit using the confirmed source and check.
+ * Keep the ordinary tool catalog so a provider rejection can fall back to auto. */
+export function balancedRepairToolChoice(snapshot: RunSnapshot, config: RunConfiguration,
+  tools: ToolDefinition[]): ModelRequest['toolChoice'] {
+  if (!snapshot.preparedContext?.balancedRepair || config.profile.providerFamily !== 'openai-chat') return undefined;
+  const repair = balancedInputRecovery(snapshot, config);
+  if (!repair || repair.modelCallsBeforeRepair !== snapshot.usage.modelCalls) return undefined;
+  return tools.some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
+    ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined;
 }

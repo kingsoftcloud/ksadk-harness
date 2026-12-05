@@ -1,4 +1,4 @@
-import { balancedInputRecovery, beginBalancedInputRecovery } from './balanced-input-recovery.mjs';
+import { balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery } from './balanced-input-recovery.mjs';
 import { emptyUsage } from './contracts.mjs';
 import { advanceDirectoryProgress } from './directory-progress.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, Usage } from './contracts.mjs';
@@ -1058,8 +1058,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     case 'policy_abort': return { ...base, phase: 'finalizing', outcome: 'blocked', reason: 'model_policy_abort' };
     case 'user_abort': return { ...base, phase: 'finalizing', outcome: 'unverified', reason: 'model_user_abort' };
     case 'provider_terminal_error': {
+      const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
+      const balancedEditRejected = result.failureDiagnostic?.phase === 'http-error' && snapshot.preparedContext?.balancedRepair
+        && balancedRepairToolChoice(beforeCall, config, modelToolCatalog(beforeCall, config, policies));
       if (result.failureDiagnostic?.httpStatus === 400 && !result.text.trim() && !result.toolCalls.length
-        && snapshot.modelErrors < config.profile.maxRetries && scopedDraftEditPath(snapshot, config)) {
+        && snapshot.modelErrors < config.profile.maxRetries && (scopedDraftEditPath(snapshot, config) || balancedEditRejected)) {
         // Some balanced upstreams accept the request only with automatic tool selection.
         // Leave the journaled action boundary and retry the original authorized scope.
         return { ...base, phase: 'preparing_context', modelErrors: snapshot.modelErrors + 1,

@@ -721,6 +721,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
+  ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
@@ -728,6 +729,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
+  const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
+  const oneExtraRequest = rejectedSelection || retryFocusedSelection;
   const incompleteRead = scenario.endsWith('partial-read');
   const changedSource = scenario.endsWith('changed-source');
   const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff || inputLimited;
@@ -807,11 +810,21 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
         } };
       }
-      if (rejectedSelection && requests === repairRequest + 3) {
+      if (inputLimited && requests === repairRequest + 2) {
+        assert.deepEqual(request.toolChoice, balanced && !incompleteRead && !changedSource
+          ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined);
+        if (rejectedSelection) return { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
+          contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
+        } };
+        if (retryFocusedSelection) return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit',
+          retryAfterMs: 1, failureDiagnostic: { contract: 'model-failure-diagnostic/v4', protocol: 'openai-chat', phase: 'http-error',
+            code: 'http_rate_limit', httpStatus: 429, gateway: { type: 'IPM Ratelimit' } } };
+      }
+      if (oneExtraRequest && requests === repairRequest + 3) {
         assert.equal(request.toolChoice, undefined);
         assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
       }
-      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff || inputLimited) + Number(rejectedSelection)) {
+      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff || inputLimited) + Number(oneExtraRequest)) {
         const state = store.load(scope, 'run').snapshot;
         assert.equal(state.reasoningStallRetry, false);
         assert.equal(state.verification.status, 'failed');
@@ -902,7 +915,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff || inputLimited) + Number(rejectedSelection));
+  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff || inputLimited) + Number(oneExtraRequest));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

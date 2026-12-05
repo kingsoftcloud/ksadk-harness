@@ -1,4 +1,4 @@
-import { balancedInputRecovery } from './balanced-input-recovery.mjs';
+import { balancedInputRecovery, balancedRepairToolChoice } from './balanced-input-recovery.mjs';
 import { recoveryViewPending } from './response-continuation.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
@@ -1321,6 +1321,8 @@ export class NativeKernel {
                 && result.admission.countedInputTokens + result.admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
               changes.preparedContext = { messages: validateContextMessages(result.messages), sourceDigest: result.admission.sourceDigest,
                 admission: result.admission,
+                ...(result.reason === 'balanced_rate_limit_repair_context' && this.ports.workspace?.confirmReadViews
+                  ? { balancedRepair: true as const } : {}),
                 ...(result.toolResultPruning ? { toolResultPruning: result.toolResultPruning } : {}),
                 ...(configuration.contextSources.length ? { sourceFence: executionFence } : {}) };
               if (result.toolResultPruning?.trigger === 'reasoning_recovery'
@@ -1783,8 +1785,11 @@ export class NativeKernel {
         || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
       && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || this.hasCurrentRepairAdvice(beforeCall, messages));
+    const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
+      ? balancedRepairToolChoice(beforeCall, configuration, tools) : undefined;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
-      ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
+      ...(toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
+      ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,
       tools: copy(tools), finalizationOnly: intent.payload.finalizationOnly === true,

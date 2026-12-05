@@ -33,7 +33,7 @@ async function observeWhileLive(operation, signal) {
  * Host bindings; they provide already admitted models/tools/workspaces, never
  * an environment/profile fallback. This service does not advertise model tools.
  */
-export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve,
+export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve, reviewChild,
   childAllocationPolicy, admitRequirements, detachSignal, owner = `native-children-${randomUUID()}` }) {
   const parentScope = copy(scope), entries = new Map();
   scopeKey(parentScope);
@@ -189,9 +189,13 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
   const terminalReceipt = (record, reservation, includeResponses = true) => {
     check(terminal(record.snapshot.phase) && record.snapshot.phase !== 'interrupted' && !unsafeReceipt(record), 'child_receipt_unavailable');
     const parent = store.load(record.configuration.childOwnerBinding.parent.scope, record.configuration.childOwnerBinding.parent.runId);
-    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error', content: {
+    const review = reviewChild?.(parent, record);
+    const content = {
       child_run_id: record.snapshot.runId, status: record.snapshot.phase, outcome: record.snapshot.outcome,
-      reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' },
+      reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' };
+    const reviewed = review ? { ...content, workspace_review: review } : null;
+    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error',
+    content: reviewed && canonical(reviewed).length <= 8192 ? reviewed : content,
     resourceUsage: addUsage(record.snapshot.usage, record.snapshot.descendantUsage),
     ...(includeResponses && parent.configuration.childTaskPolicy === CHILD_TASK_POLICY
       ? { coordinatorResponses: responses(record, parent.snapshot.childResponseCursors) } : {}),

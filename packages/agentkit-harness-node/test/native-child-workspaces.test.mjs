@@ -30,6 +30,21 @@ function observe(ws, workspace) {
   return ws.observer(workspace).observe();
 }
 
+test('a review shows only the requested text edit at the sealed child revision', t => {
+  const h = setup(t);
+  h.writeSource('source.js', 'original\n');
+  h.writeSource('tests.js', 'check\n');
+  const workspace = h.ws.prepare(HEX());
+  writeFileSync(join(workspace.root, 'source.js'), 'repair\n');
+  const sealed = observe(h.ws, workspace).revision;
+  assert.match(h.ws.reviewTextChange(workspace, 'source.js', sealed), /-original\n\+repair/);
+  assert.equal(h.ws.reviewTextChange(workspace, 'tests.js', sealed), null);
+  assert.equal(readFileSync(join(h.source, 'source.js'), 'utf8'), 'original\n');
+  writeFileSync(join(workspace.root, 'tests.js'), 'changed check\n');
+  assert.equal(h.ws.reviewTextChange(workspace, 'source.js', sealed), null);
+  assert.equal(h.ws.reviewTextChange(workspace, 'source.js', observe(h.ws, workspace).revision), null);
+});
+
 test('a forged workspace base cannot replace its original manifest binding', t => {
   const h = setup(t); h.writeSource('proof.txt', 'original');
   const workspace = h.ws.prepare(HEX());

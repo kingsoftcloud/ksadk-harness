@@ -1,5 +1,6 @@
 import { CONTEXT_CONTRIBUTION_CONTRACT, canonical, invariant } from '@kingsoftcloud/agentkit-harness-core';
 import { redactDiagnosticText } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
+import { resolve } from 'node:path';
 
 export const ENGINE_VERIFICATION = 'agentkit.engine-verification/v1';
 export const ENGINE_COMMAND_VERIFIER = 'engine.workspace-command-receipt';
@@ -152,6 +153,21 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
     append(ordered, item);
   }
   return { calls: ordered, context, unknownDeclaredCommand };
+}
+
+export function passingExecutorCommand(record, goal, command, workspaceRoot) {
+  const revision = record.snapshot.workspaceRevision;
+  const { calls, unknownDeclaredCommand } = verificationEvidence(record, {
+    verifierRef: ENGINE_COMMAND_VERIFIER, evidenceTools: ['run_command'], contextSourceId: null,
+  }, goal, revision);
+  if (unknownDeclaredCommand || !revision) return null;
+  const latest = calls.find(entry => {
+    const args = entry.call.arguments;
+    return args.command === command && !args.background && !args.hasEnvironmentOverride
+      && resolve(workspaceRoot, args.cwd ?? '.') === workspaceRoot
+      && capturedCommandRevision(entry) === revision;
+  });
+  return latest?.content.exit_code === 0 ? { command, workspace_revision: revision, event_id: latest.eventId } : null;
 }
 
 function passedCommandCheckpoint(request, definition, workspaceRevision) {

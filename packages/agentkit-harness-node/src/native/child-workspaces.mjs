@@ -37,6 +37,7 @@ import {
   renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { buildDiff } from './workspace-editing.mjs';
 
 import { publishWorkspaceBytes, sha256, isInside, realpathExisting } from './workspace-paths.mjs';
 import { acquireWorkspaceMutationLock } from './workspace-mutation-lock.mjs';
@@ -219,11 +220,11 @@ function hashFile(abs, size) {
 /** Read a file payload bounded by MAX_PAYLOAD_BYTES, verifying its content
  *  digest matches the expected entry. Rejects symlinks, specials, and a changed
  *  digest (the file was modified after the inventory capture). */
-function readPayload(root, rel, expected) {
+function readPayload(root, rel, expected, maxBytes = MAX_PAYLOAD_BYTES) {
   const target = join(root, rel);
   let info;
   try { info = lstatSync(target, { bigint: true }); } catch { throw new ChildWorkspaceError('child_workspace_file_changed'); }
-  if (info.isSymbolicLink() || !info.isFile()) throw new ChildWorkspaceError('child_workspace_file_changed');
+  if (info.isSymbolicLink() || !info.isFile() || info.size > BigInt(maxBytes)) throw new ChildWorkspaceError('child_workspace_file_changed');
   const fd = openSync(target, 'r');
   let value;
   try {
@@ -235,7 +236,7 @@ function readPayload(root, rel, expected) {
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       total += n;
-      if (total > MAX_PAYLOAD_BYTES) throw new ChildWorkspaceError('child_workspace_file_changed');
+      if (total > maxBytes) throw new ChildWorkspaceError('child_workspace_file_changed');
       chunks.push(Buffer.from(buf.subarray(0, n)));
     }
     value = Buffer.concat(chunks);
@@ -414,6 +415,24 @@ export class DirectoryChildWorkspaces {
         }
       },
     };
+  }
+
+  /** Read-only review for a small text edit. Merge still revalidates both workspaces. */
+  reviewTextChange(workspace, path, revision) {
+    this._validateWorkspace(workspace);
+    const before = captureInventory(workspace.baseline), after = captureInventory(workspace.root);
+    if (before.revision !== workspace.baseRevision || after.revision !== revision) return null;
+    const changed = [...new Set([...Object.keys(before.entries), ...Object.keys(after.entries)])].filter(file =>
+      !before.entries[file]?.equals(after.entries[file]));
+    if (changed.length !== 1 || changed[0] !== path) return null;
+    const oldEntry = before.entries[path], newEntry = after.entries[path];
+    if (oldEntry?.kind !== 'file' || newEntry?.kind !== 'file' || oldEntry.mode !== newEntry.mode) return null;
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    const oldText = utf8.decode(readPayload(workspace.baseline, path, oldEntry, 16_384));
+    const newText = utf8.decode(readPayload(workspace.root, path, newEntry, 16_384));
+    if (oldText.includes('\0') || newText.includes('\0')) return null;
+    const diff = buildDiff(path, oldText, newText);
+    return diff && Buffer.byteLength(diff) <= 8_192 ? diff : null;
   }
 
   // ---- publication inventory -------------------------------------------------

@@ -81,7 +81,7 @@ export function initialPlanMessages(snapshot: RunSnapshot, config: RunConfigurat
 }
 // A file mentioned only as evidence (e.g. in the acceptance command) is
 // not an edit target. Ambiguous prose keeps the normal tool admission.
-function namedRepairTarget(snapshot: RunSnapshot, path: unknown): path is string {
+export function namedRepairTarget(snapshot: RunSnapshot, path: unknown): path is string {
   if (typeof path !== 'string' || !path || path.startsWith('/') || path.includes('\\')
     || path.split('/').some(part => !part || part === '.' || part === '..')) return false;
   const targets = [];

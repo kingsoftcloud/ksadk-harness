@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canonical, configure, invariant, submissionOutputFormat, artifactToolDefinitions, isArtifactTool, toolDiscoveryDefinitions,
   TOOL_SEARCH, DEFERRED_TOOL_CALL, TODO_READ, TODO_WRITE, RESPOND_TO_COORDINATOR, CHILD_TASK_POLICY,
   COORDINATOR_RESPONSE_POLICY, todoToolDefinitions, coordinatorResponseDefinition,
-  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY } from '@kingsoftcloud/agentkit-harness-core';
+  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, boundWorkspaceReceiptDelivery, namedRepairTarget, routedLeadCommand } from '@kingsoftcloud/agentkit-harness-core';
 import { createNativeChildOwner, CHILD_ALLOCATION_POLICY, roleAllocationDefaults } from '@kingsoftcloud/agentkit-harness-node/native/child-owner';
 import { createNativeChildResultTools } from '@kingsoftcloud/agentkit-harness-node/native/child-readers';
 import { nativeChildModelSurface } from './child-model-surface.mjs';
@@ -17,6 +17,7 @@ import { CHILD_CAPABILITY_POLICY, admitChildCapabilities } from './child-capabil
 import { createNativeWorkspaceInstructions, nativeWorkspaceInstructionTimeoutRecovery } from './workspace-instructions.mjs';
 import { nativeWorkspaceContextBinding, validateNativeWorkspaceContext } from './workspace-context.mjs';
 import { nativeInstructionTouches } from './instruction-context.mjs';
+import { passingExecutorCommand } from './engine-verification.mjs';
 
 export const STUDIO_NATIVE_CHILD_CONTRACT = 'agentkit.studio-native-children/v2';
 export const STUDIO_NATIVE_CHILD_SKILLS_CONTRACT = 'agentkit.studio-child-borrowed-skills/v1';
@@ -192,7 +193,33 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
   const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
+  function reviewChild(parent, child) {
+    const { snapshot, configuration } = child;
+    const { role, deliveryMode } = configuration.childOwnerBinding;
+    const run = parent.snapshot, parentConfig = parent.configuration;
+    const allowed = (run.taskContract ?? parentConfig.contract).allowedToolNames;
+    if (role !== 'routemind-executor' || deliveryMode !== 'foreground' || snapshot.phase !== 'completed'
+      || !boundWorkspaceReceiptDelivery(run, parentConfig)
+      || !parentConfig.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly
+        && tool.approvalPolicy === undefined && !tool.hostApprovalRequired)
+      || allowed !== null && !allowed.includes('read_workspace_file')
+      || store.sessionHead(snapshot.scope, snapshot.sessionId)?.runId !== snapshot.runId
+      || snapshot.workspaceModifiedPaths.length !== 1 || run.workspaceModifiedPaths.length) return null;
+    const path = snapshot.workspaceModifiedPaths[0];
+    if (!namedRepairTarget(run, path)) return null;
+    const expectedBinding = configuration.hostRecoveryBinding?.childWorkspace;
+    if (!expectedBinding) return null;
+    try {
+      const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
+      const receipt = passingExecutorCommand(child, run.goal, routedLeadCommand(run.goal), bound.root);
+      const diff = receipt && fileWorkspaces.files.reviewTextChange(bound.workspace, path, snapshot.workspaceRevision);
+      return diff ? { path, diff, child_check: receipt, instruction:
+        'This is the actual isolated patch and its child check receipt. Review the patch here; reading the parent file cannot show the proposed changes. '
+        + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' } : null;
+    } catch { return null; }
+  }
   const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store, parentDeliveryReserve,
+    ...(parentDeliveryReserve ? { reviewChild } : {}),
     ...(childCapabilityPolicy ? { admitRequirements: args => admitChildCapabilities(
       [...bindings].map(([role, bound]) => ({ role, tools: bound.tools.map(tool => tool.name).sort() })), args.role, args.required_tools) } : {}),
     ...(childAllocationPolicy ? { childAllocationPolicy } : {}),

@@ -1540,19 +1540,31 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
   writeFileSync(join(workspace, 'smoke.test.cjs'), "require('node:assert/strict').equal(require('./solution.cjs'),42);");
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   let childRunId, parentCalls = 0, childCalls = 0;
+  let review;
   const write = n => ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = ' + n + ';', overwrite: true }];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1', apiKey: async () => 'fixture' },
     authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
-    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.', tools: ['read_workspace_file', 'write_workspace_file'],
+    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.', tools: ['read_workspace_file', 'write_workspace_file', 'run_command'],
       modelProfileId: 'routemind-role:executor|executor-model', maxTurns: 4 }],
-    async fetchImpl(url) {
+    async fetchImpl(url, options) {
       const child = url.includes('%3Aexecutor/');
       let action;
       if (child) {
         if (++childCalls === 1) action = ['read_workspace_file', { path: 'solution.cjs' }];
         else if (childCalls === 2) action = write(passes ? 42 : 2);
+        else if (childCalls === 3) action = ['run_command', { command }];
       } else {
+        if (parentCalls === 1) {
+          assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 1;');
+          const result = JSON.parse(options.body).messages.find(message => message.role === 'user'
+            && typeof message.content === 'string' && message.content.includes('"source":"child_result"'));
+          const observation = JSON.parse(result.content);
+          const delegate = JSON.parse(observation.result);
+          assert.equal(observation.childRunId, childRunId);
+          assert.equal(observation.parentAcceptance, 'not_evaluated');
+          review = delegate.workspace_review;
+        }
         action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
           ['native_child_merge', { child_run_id: childRunId }],
           ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42)] : [])][parentCalls++];
@@ -1574,7 +1586,7 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
         status, reason: receipt ? 'acceptance_command_' + status : 'acceptance_command_not_observed', safeSummary: status, evidenceRefs: receipt ? [receipt.eventId] : [] };
     } });
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
-  runtime.start({ runId: 'parent', objective: 'Fix the exported answer.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+  runtime.start({ runId: 'parent', objective: 'Fix solution.cjs.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
     durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
       verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null } });
   let result = await runtime.run('parent');
@@ -1588,7 +1600,17 @@ for (const passes of [false, true]) test(`a settled executor patch is checked be
     result = await runtime.run('parent');
   }
   assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls }));
-  assert.deepEqual(approvals, ['write_workspace_file', 'native_child_merge', 'run_command', ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
+  if (passes) {
+    assert.ok(review);
+    assert.equal(review.path, 'solution.cjs');
+    assert.match(review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 42;/);
+    assert.equal(review.child_check.command, command);
+    assert.ok(review.child_check.workspace_revision);
+  } else {
+    assert.equal(review, undefined);
+  }
+  assert.deepEqual(approvals, ['write_workspace_file', 'run_command', 'native_child_merge', 'run_command',
+    ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
   assert.equal(parentCalls, passes ? 2 : 4);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
   const events = runtime.events('parent', 0);

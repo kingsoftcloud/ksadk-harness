@@ -525,6 +525,31 @@ test('the first fixed-model retry can use the complete named source before any c
     assert.notEqual(noSource.reasoningStallRetry, true);
     assert.ok(modelToolCatalog({ ...beforeCutoff, ...noSource }, config).some(tool => tool.name === 'read_workspace_file'));
   }
+  const page = (id, start, lines, sha) => [{ role: 'assistant', content: '', toolCalls: [
+    { callId: id, name: 'read_workspace_file', arguments: { path: 'module.js', start_line: start } },
+  ] }, { ...source, callId: id, content: JSON.stringify({ ok: true, path: 'module.js', partial: true, truncated: start === 1,
+    mtime_ns: 1796500000000000000, size_bytes: 128, ...(sha ? { source_sha256: sha } : {}), total_lines: 4,
+    read_range: { start, end: start + lines.length - 1 }, content: lines.map((line, index) => `${start + index} | ${line}`).join('\n'),
+  }) }];
+  const hash = 'a'.repeat(64);
+  for (const [pages, complete] of [
+    [[...page('first', 1, ['one', 'two', 'three']), ...page('last', 3, ['three', 'four'])], true],
+    [[...page('first', 1, ['one', 'two'], hash), ...page('last', 3, ['three', 'four'], hash)], true],
+    [[...page('first', 1, ['one', 'two'], hash), ...page('last', 3, ['three', 'four'], 'b'.repeat(64))], false],
+    [[...page('first', 1, ['one', 'two'], hash), ...page('last', 4, ['four'], hash)], false],
+    [[...page('first', 1, ['one', 'two', 'three']), ...page('last', 3, ['different', 'four'])], false],
+    [[...page('first', 1, ['one', 'two']), ...page('last', 3, ['three', 'four'])], false],
+  ]) {
+    const receipt = { kind: 'output_limit', text: '', toolCalls: [], textCommitVersion: 'provider-finished-text/v1',
+      outputBoundary: 'no-visible-output/v1', usageReported: true,
+      usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+    const paged = { ...beforeCutoff, messages: [...snapshot.messages, ...pages] };
+    const retry = reduceModel(paged, receipt, config, 1, 0, digest);
+    assert.equal(retry.phase, 'preparing_context');
+    assert.deepEqual(retry.pendingTools ?? [], []);
+    assert.deepEqual(modelToolCatalog({ ...paged, ...retry }, config).map(tool => tool.name),
+      complete ? ['edit_workspace_file'] : ['read_workspace_file', 'edit_workspace_file', 'run_command']);
+  }
   const wrongTarget = { kind: 'tool_calls', text: '', usage: emptyUsage(),
     toolCalls: [{ name: 'edit_workspace_file', callId: 'outside', arguments: { path: 'other.js' } }] };
   const result = reduceModel({ ...state, phase: 'requesting_model', usage: { ...state.usage, modelCalls: 1 } },

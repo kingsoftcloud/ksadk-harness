@@ -32,8 +32,42 @@ function sourcePage(message: Message, call: ToolCall | undefined, path: string) 
       if (!line.startsWith(prefix)) return null;
       lines[index] = line.slice(prefix.length);
     }
-    return { start, end, total, lines, complete: receipt.partial === false && receipt.truncated === false && start === 1 && end === total };
+    const hash = typeof receipt.source_sha256 === 'string' && /^[a-f0-9]{64}$/.test(receipt.source_sha256)
+      ? receipt.source_sha256 : null;
+    const mtime = receipt.mtime_ns;
+    const stamp = (typeof mtime === 'bigint' || typeof mtime === 'number' && Number.isInteger(mtime))
+      && typeof receipt.size_bytes === 'number' && Number.isSafeInteger(receipt.size_bytes) ? `${receipt.mtime_ns}:${receipt.size_bytes}` : null;
+    return { start, end, total, lines, hash, stamp, complete: receipt.partial === false && receipt.truncated === false && start === 1 && end === total };
   } catch { return null; }
+}
+
+/** A planning hint from committed pages. The workspace port still verifies
+ * the current file hash and edit authority before executing any mutation. */
+export function hasCompletePagedWorkspaceSource(messages: Message[], path: string): boolean {
+  const calls = new Map<string, ToolCall>();
+  const pages = messages.flatMap(message => {
+    if (message.role === 'assistant' && !message.history)
+      for (const call of message.toolCalls ?? []) if (call.name === 'read_workspace_file') calls.set(call.callId, call);
+    if (!message.callId) return [];
+    const page = sourcePage(message, calls.get(message.callId), path);
+    return page ? [page] : [];
+  });
+  const latest = pages.at(-1);
+  if (!latest || !latest.hash && !latest.stamp) return false;
+  const same = pages.filter(page => page.total === latest.total && (latest.hash ? page.hash === latest.hash
+    : !page.hash && page.stamp === latest.stamp)).sort((left, right) => left.start - right.start || right.end - left.end);
+  const lines: string[] = [];
+  for (const page of same) {
+    // Older receipts had only a file stat. Require overlapping source text to
+    // join those pages instead of treating adjacent ranges as the same file.
+    if (page.start > lines.length + (lines.length && !latest.hash ? 0 : 1)) break;
+    for (const [index, line] of page.lines.entries()) {
+      const offset = page.start - 1 + index;
+      if (offset < lines.length && lines[offset] !== line) return false;
+      if (offset === lines.length) lines.push(line);
+    }
+  }
+  return lines.length === latest.total;
 }
 
 function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>,

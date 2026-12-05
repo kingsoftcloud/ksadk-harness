@@ -342,6 +342,7 @@ export function createNativeWorkspaceTools({
     if (Number(stat.size) > TWO_MB) return { ok: false, error_message: 'file is larger than 2MB' };
     const { text, error } = readWorkspaceText(target);
     if (error) return { ...error, path };
+    const contentSha256 = sha256(Buffer.from(text, 'utf-8'));
     const lines = splitlines(text);
     const totalLines = lines.length;
     const start = Math.max(1, Number(args.start_line ?? 1));
@@ -363,12 +364,13 @@ export function createNativeWorkspaceTools({
       const rel = relativeOf(target);
       const result = budgetWorkspaceSourcePage({ ok: true, path: rel, size: Number(stat.size), size_bytes: Number(stat.size),
         mtime_ns: stat.mtimeNs, start_line: start, end_line: end, line_count: selected.length,
-        read_range: { start, end }, total_lines: totalLines, partial: start !== 1 || end !== totalLines, suggested_action: '' },
+        read_range: { start, end }, total_lines: totalLines, source_sha256: contentSha256,
+        partial: start !== 1 || end !== totalLines, suggested_action: '' },
       content, args.max_chars, sourceBudget);
       if (result.ok && !result.artifact_only && (result.line_count > 0 || totalLines === 0)) rememberRead(makeReadState({ path: rel, mtimeNs: stat.mtimeNs,
         sizeBytes: Number(stat.size), startLine: start, endLine: result.end_line ?? start, totalLines, partial: result.partial,
         ...(result.partial && result.line_count > 0 ? { observedRanges: [[start, result.end_line]] } : {}),
-        canonicalPath: target, contentSha256: sha256(Buffer.from(text, 'utf-8')) }));
+        canonicalPath: target, contentSha256 }));
       return result;
     }
     const limit = Math.max(1000, Math.min(Number(args.max_chars ?? 20000), 100000));
@@ -415,7 +417,7 @@ export function createNativeWorkspaceTools({
       partial,
       ...(partial && returnedCount > 0 ? { observedRanges: [[start, returnedEnd]] } : {}),
       canonicalPath: target,
-      contentSha256: sha256(Buffer.from(text, 'utf-8')),
+      contentSha256,
     }));
     return {
       ok: true,
@@ -428,6 +430,7 @@ export function createNativeWorkspaceTools({
       line_count: returnedCount,
       read_range: returnedEnd !== null ? { start, end: returnedEnd } : null,
       total_lines: totalLines,
+      source_sha256: contentSha256,
       suggested_action: '',
       partial,
       content: visible,

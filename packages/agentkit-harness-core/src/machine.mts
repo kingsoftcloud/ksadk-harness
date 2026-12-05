@@ -24,6 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
+import { hasCompletePagedWorkspaceSource } from './context-source-reuse.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { reduceCoordinatorResponses } from './coordinator-response.mjs';
@@ -156,7 +157,8 @@ export function firstScopedEditAfterCutoff(snapshot: RunSnapshot, config: RunCon
   } else if (owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground') return null;
   if (!target || target.startsWith('/') || target.includes('\\')
     || target.split('/').some(part => !part || part === '.' || part === '..')) return null;
-  const read = snapshot.messages.some(message => completeWorkspaceSource(message, target));
+  const read = snapshot.messages.some(message => completeWorkspaceSource(message, target))
+    || hasCompletePagedWorkspaceSource(snapshot.messages, target);
   return read ? target : null;
 }
 

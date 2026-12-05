@@ -21,7 +21,7 @@ import { fullBudgetOutputRecovery, recoveryViewPending, responseBoundaryRecovery
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
-import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly } from './deadline-delivery.mjs';
+import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { executionContinuityView, nextContinuityState } from './context-planning.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -122,7 +122,7 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
 
 export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
-  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+  return workspaceRepairInDeliveryWindow(snapshot, config) || config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
     && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
       || recoveryEditPaths(snapshot).length > 0) && workspaceReceiptRepairPending(snapshot, config);
 }
@@ -130,12 +130,14 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
   if (policies.forRun(config).review.reviewPending(snapshot)) return policies.forRun(config).review.deliveryReviewTools(snapshot, config);
   const submission = finalSubmissionTool(config);
+  const deadlineRepair = workspaceRepairInDeliveryWindow(snapshot, config);
   const tools = finalizationOnly(snapshot, config) || toolRoom(snapshot, config) <= 0 ? []
-    : browserTaskTools(snapshot, config, wallDeliveryOnly(snapshot, config) && !webObservationDue(snapshot, config) && !webVerificationOnly(snapshot, config)
+    : browserTaskTools(snapshot, config, wallDeliveryOnly(snapshot, config) && !deadlineRepair
+      && !webObservationDue(snapshot, config) && !webVerificationOnly(snapshot, config)
       ? config.tools.flatMap(tool => { const reader = scopedDeliveryReader(tool, snapshot); return reader ? [reader]
         : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools).filter(tool => config.contract.allowedToolNames === null
       || config.contract.allowedToolNames.includes(tool.name));
-  const receiptRepair = (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
+  const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
   const activeRoute = snapshot.executionRoutingTakeover?.active;
@@ -149,7 +151,8 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     }
     const hasSource = snapshot.messages.some(message => !message.history && message.role === 'tool'
       && message.name === 'read_workspace_file' && message.toolOutcome === 'ok');
-    if (recoveryViewPending(snapshot, config) || reservedRepair && (!hasSource || modelRoom(snapshot, config) > 1)) {
+    if (recoveryViewPending(snapshot, config) || deadlineRepair && !hasSource
+      || reservedRepair && (!hasSource || modelRoom(snapshot, config) > 1)) {
       const actionable = admitted.filter(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file'
         || tool.readOnly && tool.contextRole === 'workspace_read');
       if (actionable.length) return actionable;
@@ -158,7 +161,7 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     // Prefer the smallest in-place repair after a source read. A subsequent
     // continuation still admits replacement/creation when a local edit did not work.
     const local = edits.find(tool => tool.name === 'edit_workspace_file');
-    if (local && snapshot.continuations === 1 && hasSource) return [local];
+    if (local && hasSource && (snapshot.continuations === 1 || deadlineRepair)) return [local];
     if (edits.length) return edits;
   }
   return [...admitted, ...(submission ? [submission] : [])];
@@ -379,6 +382,10 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     }
     if (deadlineAcceptance && snapshot.phase === 'preparing_context') {
       const { deadlineAcceptance: _handoff, ...context } = snapshot.context;
+      if (workspaceRepairInDeliveryWindow(snapshot, config) && modelRoom(snapshot, config) > 0 && toolRoom(snapshot, config) > 0) {
+        return transition(snapshot, { context, preparedContext: null },
+          [{ kind: 'verification.deadline_repair_admitted', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
+      }
       return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context',
         reason: deadlineAcceptance, outcome: null, context },
         [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
@@ -652,7 +659,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const routeRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
         && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;
-      if ((recoveryViewPending(snapshot, config) || routeRepair) && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
+      if ((recoveryViewPending(snapshot, config) || routeRepair || workspaceRepairInDeliveryWindow(snapshot, config))
+        && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
         && result.toolCalls.length && result.toolCalls.every(call => call.name === 'read_workspace_file')
         && result.toolCalls.some(call => namedRepairTarget(snapshot, call.arguments.path))) {
         base.context = { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,

@@ -59,7 +59,7 @@ import type { ChildLifecycleResult, ChildTaskControlState } from './child-contra
 import { childControlDelivery } from './child-control.mjs';
 import type { BackgroundCommandObservation, BackgroundCommandRequest } from './background-contract.mjs';
 import { toolResourceUsageFacts, unknownToolResourceUsageFacts } from './tool-resource-usage.mjs';
-import { deliverySummaryAllowed, deliveryTaskMessages, reasoningRecoveryReserve, wallBudgetStop } from './deadline-delivery.mjs';
+import { deliverySummaryAllowed, deliveryTaskMessages, reasoningRecoveryReserve, wallBudgetStop, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 
 export interface RunTiming {
   runId: string;
@@ -900,7 +900,7 @@ export class NativeKernel {
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
-    const normalReserve = handoff || taskRecovery ? reserve : 0;
+    const normalReserve = (handoff || taskRecovery) && !workspaceRepairInDeliveryWindow(snapshot, configuration) ? reserve : 0;
     const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve));
     const boundaryCode = () => routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
       : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'

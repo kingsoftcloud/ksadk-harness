@@ -758,6 +758,28 @@ test('after a stalled repair reads the named source, only its next inference foc
   assert.equal(scopedEdit.phase, 'executing_tools');
   assert.equal(scopedEdit.context.repairAcceptancePending.goalRevision, unchanged.goalRevision);
 
+  const takeoverStart = { ...unchanged, phase: 'preparing_context',
+    executionRoutingTakeover: { active: { budgetRunId: unchanged.runId, compactionDigest: 'sealed-summary',
+      startedModelCalls: unchanged.usage.modelCalls } } };
+  const prepare = state => plan(state, scoped, { context: false, workspace: false, verification: false }, digest);
+  const source = prepare(takeoverStart);
+  assert.equal(source.events[0].kind, 'routing.takeover_source_scheduled');
+  const [sourceRead] = source.snapshot.pendingTools;
+  assert.equal(sourceRead.name, 'read_workspace_file');
+  assert.deepEqual(sourceRead.arguments, { path: 'module.js' });
+  assert.equal(source.snapshot.usage.modelCalls, takeoverStart.usage.modelCalls);
+  assert.ok(!prepare({ ...takeoverStart, executionRoutingTakeover: null }).events
+    .some(event => event.kind === 'routing.takeover_source_scheduled'));
+  for (const incomplete of [false, true]) {
+    const sourceResult = { ...receipt, callId: sourceRead.callId,
+      content: JSON.stringify({ ok: true, path: 'module.js', partial: incomplete, truncated: incomplete, content: 'export default 1;' }) };
+    const returned = { ...source.snapshot, phase: 'preparing_context', pendingTools: [],
+      messages: [...source.snapshot.messages, sourceResult] };
+    assert.deepEqual(modelToolCatalog(returned, scoped).map(tool => tool.name),
+      incomplete ? ['edit_workspace_file', 'write_workspace_file', 'read_workspace_file'] : ['edit_workspace_file']);
+    assert.ok(!prepare(returned).events.some(event => event.kind === 'routing.takeover_source_scheduled'));
+  }
+
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const reminder = { role: 'user', kind: 'todo_reminder', content: 'TodoWrite has not been used recently.' };
   for (const catalog of [advertisedTools, modelToolCatalog]) {

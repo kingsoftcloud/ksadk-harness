@@ -95,6 +95,16 @@ export function namedRepairTarget(snapshot: Pick<RunSnapshot, 'goal' | 'workspac
   const targets = explicitRepairTargets(snapshot.goal);
   return targets.length ? targets.includes(path) : snapshot.workspaceModifiedPaths.includes(path);
 }
+
+function completeWorkspaceSource(message: Message, path: string): boolean {
+  if (message.history || message.role !== 'tool' || message.name !== 'read_workspace_file' || message.toolOutcome !== 'ok') return false;
+  try {
+    const source = JSON.parse(message.content);
+    return source?.ok === true && source.path === path && source.partial === false && source.truncated === false
+      && typeof source.content === 'string' && !!source.content.trim();
+  } catch { return false; }
+}
+
 /** One repair inference after the recovery view fetched a source named in the goal.
  * Bind it to the same failed checkpoint and the actual read receipts. */
 function recoveryEditPaths(snapshot: RunSnapshot): string[] {
@@ -118,9 +128,10 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
     return read.retryPaths.filter((path): path is string => typeof path === 'string');
   }
   if (!receipts.every(receipt => receipt.name === 'read_workspace_file' && receipt.toolOutcome === 'ok')) return [];
-  return [...new Set(turn.toolCalls.flatMap(call => {
+  return [...new Set(turn.toolCalls.flatMap((call, index) => {
     const path = call.arguments.path;
-    return namedRepairTarget(snapshot, path) ? [path] : [];
+    return namedRepairTarget(snapshot, path)
+      && (read.completeSource !== true || completeWorkspaceSource(receipts[index]!, path)) ? [path] : [];
   }))];
 }
 
@@ -142,14 +153,7 @@ export function firstScopedEditAfterCutoff(snapshot: RunSnapshot, config: RunCon
   } else if (owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground') return null;
   if (!target || target.startsWith('/') || target.includes('\\')
     || target.split('/').some(part => !part || part === '.' || part === '..')) return null;
-  const read = snapshot.messages.some(message => {
-    if (message.history || message.role !== 'tool' || message.name !== 'read_workspace_file' || message.toolOutcome !== 'ok') return false;
-    try {
-      const source = JSON.parse(message.content);
-      return source?.ok === true && source.path === target && source.partial === false && source.truncated === false
-        && typeof source.content === 'string' && !!source.content.trim();
-    } catch { return false; }
-  });
+  const read = snapshot.messages.some(message => completeWorkspaceSource(message, target));
   return read ? target : null;
 }
 
@@ -169,6 +173,26 @@ function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration
 
 function workspaceFileMutation(name: string): boolean {
   return name === 'edit_workspace_file' || name === 'write_workspace_file';
+}
+
+function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (snapshot.phase !== 'preparing_context' || active?.budgetRunId !== snapshot.runId
+    || active.startedModelCalls !== snapshot.usage.modelCalls || !active.compactionDigest
+    || snapshot.context.takeoverSourceRead === active.compactionDigest
+    || toolErrorStreakExhausted(snapshot) || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const path = currentScopedRepairPath(snapshot, config);
+  if (!path || !namedRepairTarget(snapshot, path) || !advertisedTools(snapshot, config, policies)
+    .some(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read')) return null;
+  const call = { callId: 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24),
+    name: 'read_workspace_file', arguments: { path } };
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    context: { ...snapshot.context, takeoverSourceRead: active.compactionDigest,
+      recoveryRepairRead: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
+        modelCalls: snapshot.usage.modelCalls, callIds: [call.callId], completeSource: true } },
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.takeover_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
@@ -450,6 +474,8 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         reason: deadlineAcceptance, outcome: null, context },
         [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
     }
+    const takeoverSource = planTakeoverSource(snapshot, config, policies, digest);
+    if (takeoverSource) return takeoverSource;
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {
       // Adopt the new view at a fresh context boundary. Prepared model effects
       // and in-progress compactions keep their admitted transcript and receipts.

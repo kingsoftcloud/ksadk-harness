@@ -189,6 +189,29 @@ export function nearbyCandidates(text, old, limit = 5) {
   return candidates.slice(0, limit);
 }
 
+// A line similarity score can miss a one-line quoting error in a multi-line
+// edit. Use exact, ordered source lines to locate an excerpt for the next call.
+function matchingSourceExcerpt(text, old) {
+  const requested = splitlines(old).map(line => line.trim());
+  if (requested.length < 3 || requested.length > 8) return null;
+  const positions = new Map();
+  for (const [index, line] of requested.entries()) {
+    if (line.length >= 8) positions.set(line, positions.has(line) ? null : index);
+  }
+  const source = splitKeepends(text), support = new Map();
+  for (const [index, line] of source.entries()) {
+    const position = positions.get(line.trim());
+    if (position == null) continue;
+    const start = index - position;
+    if (start >= 0 && start + requested.length <= source.length) support.set(start, (support.get(start) ?? 0) + 1);
+  }
+  const [[start, score] = [], [, next] = []] = [...support.entries()].sort((a, b) => b[1] - a[1]);
+  if (score === undefined || score < Math.max(2, Math.ceil(requested.length / 2)) || score === next) return null;
+  const end = start + requested.length;
+  const excerpt = stripLineEnd(source.slice(start, end).join(''));
+  return Buffer.byteLength(excerpt) <= 3072 ? { start_line: start + 1, end_line: end, text: excerpt } : null;
+}
+
 /** difflib.SequenceMatcher.ratio() approximation: 2*M/(len(a)+len(b)). */
 function similarityRatio(a, b) {
   if (!a && !b) return 1;
@@ -217,7 +240,7 @@ function lcsLength(a, b) {
  * prevailing line ending without converting unrelated bytes. Mirrors
  * _apply_single_edit, including expected_replacements/replace_all semantics.
  */
-export function applySingleEdit(text, oldText, newText, { expectedReplacements = 1, replaceAll = false, relative }) {
+export function applySingleEdit(text, oldText, newText, { expectedReplacements = 1, replaceAll = false, relative, includeExactExcerpt = false }) {
   const requestError = validateSingleEditRequest(oldText, relative);
   if (requestError) return requestError;
   const ending = text.includes('\r\n') ? '\r\n' : '\n';
@@ -228,15 +251,14 @@ export function applySingleEdit(text, oldText, newText, { expectedReplacements =
   const matches = actual ? matchPreviews(text, actual) : [];
   const occurrences = actual ? countOccurrences(text, actual) : 0;
   if (occurrences === 0) {
-    return {
-      ok: false,
-      path: relative,
-      error_type: 'snippet_not_found',
-      error_message: 'old_text was not found in the workspace file',
-      occurrences: 0,
+    const excerpt = includeExactExcerpt && matchingSourceExcerpt(text, old);
+    return { ok: false, path: relative, error_type: 'snippet_not_found',
+      error_message: 'old_text was not found in the workspace file', occurrences: 0,
       nearby_candidates: nearbyCandidates(text, old),
-      suggested_action: 'Use one nearby candidate as old_text, or call read_workspace_file with line numbers and retry.',
-    };
+      ...(excerpt ? { exact_source: excerpt, executed: false } : {}),
+      suggested_action: excerpt
+        ? 'Use the exact_source text for old_text, including its quotes and indentation. Change only the necessary lines. The unmatched edit did not change the file.'
+        : 'Use one nearby candidate as old_text, or call read_workspace_file with line numbers and retry.' };
   }
   if (actual === null) {
     return { ok: false, path: relative, error_type: 'snippet_not_found', error_message: 'old_text was not found in the workspace file' };

@@ -88,6 +88,35 @@ test('edit_workspace_file reports snippet_not_found and ambiguous_edit', async (
   } finally { cleanup(); }
 });
 
+test('a multi-line edit miss returns one exact source excerpt when its location is certain', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const lines = ['    escaped = encode(raw)', `    fragment = escaped + '"}'`, '    output.append(fragment)', '    return current_value'];
+  const exact = lines.join('\r\n');
+  const wrong = [lines[0], String.raw`    fragment = escaped + '\"}'`, ...lines.slice(2)].join('\n');
+  const prefix = 'def process(raw):\r\n';
+  const original = prefix + exact + '\r\n';
+  const path = 'parser.py';
+  const file = join(workspaceRoot, path);
+  writeFileSync(file, original);
+  await call('read_workspace_file', { path });
+  const failed = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(failed.content.error_type, 'snippet_not_found');
+  assert.equal(failed.content.executed, false);
+  assert.deepEqual(failed.content.exact_source, { start_line: 2, end_line: 5, text: exact });
+  assert.equal(readFileSync(file, 'utf8'), original);
+  const updated = exact.replace('return current_value', 'return updated_value');
+  const edit = await call('edit_workspace_file', { path, old_text: failed.content.exact_source.text, new_text: updated });
+  assert.equal(edit.status, 'ok');
+  assert.equal(readFileSync(file, 'utf8'), prefix + updated + '\r\n');
+
+  writeFileSync(file, original + original);
+  await call('read_workspace_file', { path });
+  const ambiguous = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(ambiguous.content.exact_source, undefined);
+  assert.equal(readFileSync(file, 'utf8'), original + original);
+});
+
 test('edit_workspace_file replace_all replaces every occurrence', async () => {
   const { call, workspaceRoot, cleanup } = setup();
   try {

@@ -549,7 +549,9 @@ export function createNativeWorkspaceTools({
     readError = validateReadState(target, rel, { state: pinned, content: text });
     if (readError) return readError;
     if (preparedEdit && text !== preparedEdit.text) return stalePreparedEdit(rel);
-    const editResult = preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, { expectedReplacements, replaceAll, relative: rel });
+    const editResult = preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, {
+      expectedReplacements, replaceAll, relative: rel, includeExactExcerpt: true,
+    });
     if (!editResult.ok) return editResult;
     const updated = String(editResult.updated);
     const diff = buildDiff(rel, text, updated);

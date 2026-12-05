@@ -168,24 +168,30 @@ function confirmedWholeFileWrite(request: Message, receipt: Message | undefined,
   return { request, call, receipt };
 }
 
-/** Keep recent source and every independent check in the request. Older full
- * writes to the scoped file retain their exact payloads in the journal. */
-function supersededWorkspaceWrites(snapshot: RunSnapshot, config: RunConfiguration): (messages: Message[]) => Message[] {
-  const keep = (messages: Message[]) => messages;
+function scopedVerifiedRepair(snapshot: RunSnapshot, config: RunConfiguration, name: string) {
   const path = config.hostVerification?.workspaceScopePath;
   if (!path || config.outputRecoveryPolicy !== 'response-boundary/v9' || config.profile.providerFamily !== 'openai-chat'
     || config.childOwnerBinding || snapshot.planMode?.active || snapshot.workspaceObservationStatus !== 'captured'
     || snapshot.workspaceRevision !== snapshot.checkpointWorkspaceRevision
     || snapshot.workspaceDirtySinceCheckpoint || snapshot.pendingGuidanceIds?.length || snapshot.queuedGuidance.length
     || !workspaceReceiptRepairPending(snapshot, config)
-    || !config.tools.some(tool => tool.name === 'write_workspace_file' && !tool.readOnly
-      && tool.hostApprovalRequired === true && tool.contextRetention !== 'persistent')) return keep;
+    || !config.tools.some(tool => tool.name === name && !tool.readOnly
+      && tool.hostApprovalRequired === true && tool.contextRetention !== 'persistent')) return null;
   let goal = snapshot.messages.length - 1;
   for (; goal >= 0; goal--) {
     const message = snapshot.messages[goal]!;
     if (message.role === 'user' && !message.history && message.content === snapshot.goal) break;
   }
-  if (goal < 0) return keep;
+  return goal < 0 ? null : { path, goal };
+}
+
+/** Keep recent source and every independent check in the request. Older full
+ * writes to the scoped file retain their exact payloads in the journal. */
+function supersededWorkspaceWrites(snapshot: RunSnapshot, config: RunConfiguration): (messages: Message[]) => Message[] {
+  const keep = (messages: Message[]) => messages;
+  const scope = scopedVerifiedRepair(snapshot, config, 'write_workspace_file');
+  if (!scope) return keep;
+  const { path, goal } = scope;
   const writes = snapshot.messages.flatMap((message, index) => {
     if (index <= goal) return [];
     const write = confirmedWholeFileWrite(message, snapshot.messages[index + 1], path);
@@ -221,6 +227,58 @@ function supersededWorkspaceWrites(snapshot: RunSnapshot, config: RunConfigurati
   };
 }
 
+/** Keep the exact edit arguments and recent receipts. Only shorten the diff
+ * displayed in older receipts when the selected context still has the check. */
+function historicalEditDiffs(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>):
+  (messages: Message[]) => Message[] {
+  const keep = (messages: Message[]) => messages;
+  const name = 'edit_workspace_file';
+  const scope = scopedVerifiedRepair(snapshot, config, name);
+  if (!scope) return keep;
+  const { path, goal } = scope;
+  const edits = snapshot.messages.slice(goal + 1).filter(message => {
+    const call = message.callId && calls.get(message.callId);
+    return message.role === 'tool' && !message.history && !message.persistent && !message.media?.length
+      && message.name === name && message.toolOutcome === 'ok' && call && call.name === name
+      && !call.wireArgumentsInvalid && call.arguments.path === path;
+  });
+  if (edits.length < 3) return keep;
+  const recent = edits.slice(-2);
+  const check = snapshot.messages.slice(snapshot.messages.indexOf(recent[1]!) + 1)
+    .reverse().find(message => message.role === 'user' && message.kind === 'verification_observation' && !message.history);
+  if (!check) return keep;
+  const previews = new Map<string, { original: string; preview: string }>();
+  for (const receipt of edits.slice(0, -2)) {
+    if (receipt.content.length < 4096 || receipt.content.length > 128_000) continue;
+    try {
+      const raw = parseNativeJson(receipt.content);
+      const wrapped = object(raw) && raw.status === 'ok';
+      const result = wrapped ? raw.content : raw;
+      if (!object(result) || result.ok !== true || result.path !== path || typeof result.diff !== 'string'
+        || result.diff.length < 4096 || typeof result.diff_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.diff_sha256)) continue;
+      const { diff, ...details } = result;
+      const head = diff.slice(0, 480).replace(/[\uD800-\uDBFF]$/u, '');
+      const tail = diff.slice(-480).replace(/^[\uDC00-\uDFFF]/u, '');
+      const view = { ...details, diff_preview: head + '\n…\n' + tail, diff_truncated: true,
+        notice: 'Historical edit preview. Use the current workspace and verification for further edits.' };
+      const preview = canonical(wrapped ? { ...raw, content: view } : view);
+      if (preview.length < receipt.content.length) previews.set(receipt.callId!, { original: receipt.content, preview });
+    } catch { continue; }
+  }
+  return messages => {
+    if (!previews.size || !recent.every(receipt => messages.some(message =>
+      message.role === 'tool' && message.callId === receipt.callId && message.content === receipt.content))
+      || !messages.some(message => message.role === 'user' && message.kind === check.kind
+        && message.content === check.content)) return messages;
+    return messages.map(message => {
+      const entry = message.callId ? previews.get(message.callId) : undefined;
+      if (!entry || message.content !== entry.original) return message;
+      const { presentation: _presentation, providerReplay: _replay, replayToolIds: _ids, ...view } = message;
+      return { ...view, content: entry.preview };
+    });
+  };
+}
+
 /** Index once per planning call. Each selected view chooses its own retained
  * anchor, so pruning or summary selection cannot leave a dangling text-only
  * reference. Immutable receipts and canonical history are never changed.
@@ -239,6 +297,7 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
   const calls = new Map(snapshot.messages.flatMap(message => message.toolCalls ?? []).map(call => [call.callId, call]));
   const replaceSupersededPages = supersededTakeoverPages(snapshot, config, calls, digest);
   const replaceSupersededWrites = supersededWorkspaceWrites(snapshot, config);
+  const previewEdits = historicalEditDiffs(snapshot, config, calls);
   const replaceSupersededOutputs = reuseCommandOutput ? supersededAcceptanceOutputs(snapshot, config, calls, digest)
     : (messages: Message[]) => messages;
   const originals = new Map(snapshot.messages.filter(message => message.role === 'tool' && message.callId).map(message => [message.callId!, message]));
@@ -304,6 +363,6 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
       const view = { ...copy(message), content }; delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
       return view;
     });
-    return replaceSupersededWrites(replaceSupersededPages(replaceSupersededOutputs(projected)));
+    return previewEdits(replaceSupersededWrites(replaceSupersededPages(replaceSupersededOutputs(projected))));
   };
 }

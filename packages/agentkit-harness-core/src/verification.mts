@@ -90,6 +90,10 @@ export function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config:
     && /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
 }
 
+export function boundWorkspaceReceiptDelivery(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return workspaceReceiptDeliveryRequested(snapshot, config) && workspaceAcceptanceCommand(snapshot, config) !== null;
+}
+
 /** Explicit receipt delivery can use the final available model call to repair
  * the workspace. A fresh independently verified receipt still gates delivery. */
 export function workspaceReceiptRepairPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {

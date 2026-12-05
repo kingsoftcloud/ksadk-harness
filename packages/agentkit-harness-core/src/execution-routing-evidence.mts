@@ -1,5 +1,6 @@
 import type { ModelResult, RunConfiguration, RunSnapshot, VerificationReport } from './contracts.mjs';
 import { reasoningOnlyCutoff } from './output-recovery.mjs';
+import { boundWorkspaceReceiptDelivery } from './verification.mjs';
 
 export interface ExecutionRoutingEvidence {
   goalRevision: number;
@@ -18,7 +19,12 @@ function current(snapshot: RunSnapshot) {
   return evidence?.goalRevision === snapshot.goalRevision ? evidence : undefined;
 }
 
-export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult, operationKey: string): ExecutionRoutingEvidence | undefined {
+function needsVerifiedProgress(snapshot: RunSnapshot, config: RunConfiguration | undefined): boolean {
+  return config?.outputRecoveryPolicy === 'response-boundary/v9' && boundWorkspaceReceiptDelivery(snapshot, config);
+}
+
+export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult, operationKey: string,
+  config?: RunConfiguration): ExecutionRoutingEvidence | undefined {
   const previous = current(snapshot);
   if (result.kind === 'provider_retryable_error' || result.kind === 'provider_terminal_error'
     || result.kind === 'user_abort' || result.kind === 'policy_abort') return undefined;
@@ -31,6 +37,10 @@ export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult,
       cutoffIncident: previous?.pureCutoffsWithoutProgress ? previous.cutoffIncident ?? previous.operationKey : operationKey,
       passedChecks: previous?.passedChecks ?? [], failure: previous?.failure ?? null };
   }
+  // A proposed edit or another read is not evidence that a failed check
+  // improved. Preserve the incident while the authorized verifier catches up.
+  if (previous?.pureCutoffsWithoutProgress && needsVerifiedProgress(snapshot, config))
+    return inputTokens === undefined || inputTokens === previous.inputTokens ? undefined : { ...previous, inputTokens };
   if (inputTokens === undefined && !previous?.pureCutoffsWithoutProgress) return undefined;
   if (inputTokens === previous?.inputTokens && !previous?.pureCutoffsWithoutProgress) return undefined;
   return { goalRevision: snapshot.goalRevision, operationKey, boundary: 'progress', pureCutoffsWithoutProgress: 0,
@@ -58,7 +68,10 @@ export function verificationRoutingEvidence(snapshot: RunSnapshot, config: RunCo
     return undefined;
   const priorFailure = previous?.failure?.fingerprint === fingerprint ? previous.failure : null;
   if (priorFailure?.workspaceRevision === workspaceRevision) return undefined;
+  const cutoffs = needsVerifiedProgress(snapshot, config) ? previous?.pureCutoffsWithoutProgress ?? 0 : 0;
   return { goalRevision: snapshot.goalRevision, operationKey, boundary: 'verification-failure',
-    pureCutoffsWithoutProgress: 0, ...(previous?.inputTokens === undefined ? {} : { inputTokens: previous.inputTokens }),
+    pureCutoffsWithoutProgress: cutoffs,
+    ...(cutoffs && previous?.cutoffIncident ? { cutoffIncident: previous.cutoffIncident } : {}),
+    ...(previous?.inputTokens === undefined ? {} : { inputTokens: previous.inputTokens }),
     passedChecks, failure: { fingerprint, workspaceRevision, failedEdits: priorFailure ? priorFailure.failedEdits + 1 : 0 } };
 }

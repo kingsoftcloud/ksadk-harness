@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { advertisedTools, emptyUsage, NativeKernel } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
-import { modelRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
+import { modelRoutingEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
@@ -19,6 +19,43 @@ test('only a sealed pure-thinking cutoff increments the streak and faults do not
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, kind: 'provider_retryable_error' }, '429'), undefined);
   assert.equal(modelRoutingEvidence(snapshot, cutoff, 'second').pureCutoffsWithoutProgress, 2);
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, outputBoundary: 'tool-call/v1' }, 'partial-tool').pureCutoffsWithoutProgress, 0);
+});
+
+test('a failed workspace receipt keeps the cutoff incident until verified progress', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { snapshot, config } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    tools: [tool({ name: 'run_command' })],
+    contract: { objective: 'Fix the parser.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+  });
+  const cutoff = { kind: 'output_limit', text: '', toolCalls: [], usageReported: true,
+    outputBoundary: 'no-visible-output/v1', textCommitVersion: 'provider-finished-text/v1',
+    usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192, inputTokens: 6000 } };
+  snapshot.executionRoutingEvidence = modelRoutingEvidence(snapshot, cutoff, 'cutoff', config);
+  const toolResult = { kind: 'tool_calls', text: '', toolCalls: [{ name: 'edit_workspace_file', arguments: {}, callId: 'edit' }],
+    usage: { ...emptyUsage(), inputTokens: 7000 } };
+  snapshot.executionRoutingEvidence = modelRoutingEvidence(snapshot, toolResult, 'proposal', config);
+  assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 1);
+  assert.equal(snapshot.executionRoutingEvidence.inputTokens, 7000);
+
+  const changes = { verificationToolCalls: snapshot.usage.toolCalls };
+  const failed = { status: 'failed', workspaceRevision: 'different-bytes', failureFingerprint: 'same-failure',
+    checks: [{ id: 'test', verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+      status: 'failed', evidenceRefs: ['receipt-fail'], repairable: true, safeSummary: 'Still failing.' }] };
+  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, failed, changes, 'failed-check');
+  assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 1);
+  assert.equal(snapshot.executionRoutingEvidence.cutoffIncident, 'cutoff');
+  snapshot.executionRoutingEvidence = modelRoutingEvidence(snapshot, cutoff, 'next-cutoff', config);
+  assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 2);
+
+  const passed = { ...failed, status: 'passed', checks: [{ ...failed.checks[0], status: 'passed', evidenceRefs: ['receipt-pass'] }] };
+  snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, passed, changes, 'passed-check');
+  assert.equal(snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress, 0);
+  assert.equal(snapshot.executionRoutingEvidence.boundary, 'progress');
+  assert.equal(modelRoutingEvidence(snapshot, cutoff, 'new-cutoff', config).cutoffIncident, 'new-cutoff');
 });
 
 test('takeover recognizes a resolved preflight without permitting an unresolved or changed operation', async () => {

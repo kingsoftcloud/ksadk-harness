@@ -1045,7 +1045,7 @@ export class NativeKernel {
             break;
           }
           if (intent.payload.purpose !== 'initial_plan') {
-            const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey);
+            const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey, configuration);
             if (evidence) changes.executionRoutingEvidence = evidence;
           }
           if (changes.outputRestarts === snapshot.outputRestarts + 1)

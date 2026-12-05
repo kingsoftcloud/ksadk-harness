@@ -173,6 +173,11 @@ function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration
     ? config.hostVerification?.workspaceScopePath : undefined;
 }
 
+function firstReceiptRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
+  return snapshot.reasoningStallRetry === true && snapshot.continuations === 1
+    && canRequestReasoningRepair(snapshot, config, config.tools) ? config.hostVerification?.workspaceScopePath : undefined;
+}
+
 function workspaceFileMutation(name: string): boolean {
   return name === 'edit_workspace_file' || name === 'write_workspace_file';
 }
@@ -242,11 +247,14 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
   if (focusedReceiptRepair(snapshot, config)) {
-    const paths = recoveryEditPaths(snapshot);
+    const retryPath = firstReceiptRepairPath(snapshot, config);
+    const paths = retryPath ? [retryPath] : recoveryEditPaths(snapshot);
     if (paths.length) {
       const edit = admitted.find(tool => tool.name === 'edit_workspace_file');
       if (edit) return [{ ...edit, parameters: workspacePathParameters(edit, paths) }];
-      return [...admitted, ...(submission ? [submission] : [])];
+      const available = [...admitted, ...(submission ? [submission] : [])];
+      return retryPath ? available.map(tool => workspaceFileMutation(tool.name)
+        ? { ...tool, parameters: workspacePathParameters(tool, paths) } : tool) : available;
     }
     const hasSource = snapshot.messages.some(message => !message.history && message.role === 'tool'
       && message.name === 'read_workspace_file' && message.toolOutcome === 'ok');
@@ -738,7 +746,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
       const executorTarget = firstScopedEditAfterCutoff(beforeCall, config);
-      const scopedRepairPath = currentScopedRepairPath(beforeCall, config);
+      const scopedRepairPath = currentScopedRepairPath(beforeCall, config) ?? firstReceiptRepairPath(beforeCall, config);
       const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
         : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
           ? recoveryEditPaths(beforeCall) : [];

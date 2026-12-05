@@ -790,6 +790,17 @@ test('after a stalled repair reads the named source, only its next inference foc
   assert.deepEqual(firstTakeoverTools.slice(0, 2).map(tool => tool.parameters.properties.path.enum), [['module.js'], ['module.js']]);
   for (const state of [{ ...unchanged, executionRoutingTakeover: null }, { ...unchanged, workspaceRevision: 'new-revision' }])
     assert.ok(modelToolCatalog(state, scoped).some(tool => tool.name === 'run_command'));
+  const firstRetry = { ...failed, continuations: 1, workspaceModifiedPaths: ['module.js'] };
+  const retryTools = modelToolCatalog(firstRetry, scoped);
+  assert.deepEqual(retryTools.map(tool => tool.name), ['edit_workspace_file']);
+  assert.deepEqual(retryTools[0].parameters.properties.path.enum, ['module.js']);
+  const replacementOnly = { ...scoped, tools: scoped.tools.filter(tool => tool.name !== 'edit_workspace_file') };
+  const replacement = modelToolCatalog(firstRetry, replacementOnly).find(tool => tool.name === 'write_workspace_file');
+  assert.deepEqual(replacement.parameters.properties.path.enum, ['module.js']);
+  const wrongFile = reduceModel({ ...firstRetry, usage: { ...firstRetry.usage, modelCalls: 3 } },
+    { ...call('edit_workspace_file'), toolCalls: [{ name: 'edit_workspace_file', callId: 'off-scope', arguments: { path: 'tests.js' } }] }, scoped, 0, 0, digest);
+  assert.deepEqual(wrongFile.pendingTools, []);
+  assert.equal(JSON.parse(wrongFile.messages.at(-1).content).reason, 'repair_edit_outside_target');
   const tookRead = reduceModel(unchanged, read('module.js'), scoped, 0, 0, digest);
   const nextTakeover = { ...unchanged, ...tookRead, pendingTools: [], messages: [...tookRead.messages, receipt] };
   assert.deepEqual(modelToolCatalog(nextTakeover, scoped).map(tool => tool.name), ['edit_workspace_file']);

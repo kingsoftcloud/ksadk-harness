@@ -722,20 +722,26 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
-  ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit']])
+  ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
+  ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
+  const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection;
   const incompleteRead = scenario.endsWith('partial-read');
   const changedSource = scenario.endsWith('changed-source');
-  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff || inputLimited;
+  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff || inputLimited || secondCutoff;
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
+  const cutoffRecoveryRequest = repairRequest + (prematureDraft || draftCutoff || inputLimited || secondCutoff ? 2 : 1);
+  const failedChoice = { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
+    contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
+  } };
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -782,6 +788,22 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           outputBoundary: 'no-visible-output/v1', usageReported: true,
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
       }
+      if (secondCutoff && requests === repairRequest + 1) {
+        assert.deepEqual(receipts, [0, 1]);
+        elapsed = 152_220;
+        const metered = !scenario.endsWith('-unmetered');
+        return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
+          outputBoundary: 'no-visible-output/v1', usageReported: metered,
+          ...(metered ? {} : { reasoningOutputObserved: 'provider-thinking/v1' }),
+          usage: metered ? { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } : emptyUsage() };
+      }
+      if (secondCutoff && requests === cutoffRecoveryRequest) {
+        assert.deepEqual(receipts, [0, 1]);
+        assert.deepEqual(request.toolChoice, scenario.endsWith('-unmetered') ? undefined
+          : { type: 'function', function: { name: 'edit_workspace_file' } });
+        assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);
+        if (rejectedSelection) return failedChoice;
+      }
       if (prematureDraft && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);
         const state = store.load(scope, 'run').snapshot;
@@ -806,16 +828,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       if (draftCutoff && requests === repairRequest + 2) {
         assert.equal(request.toolChoice, balanced ? 'required' : undefined);
         if (balanced) assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
-        if (rejectedSelection) return { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
-          contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
-        } };
+        if (rejectedSelection) return failedChoice;
       }
       if (inputLimited && requests === repairRequest + 2) {
         assert.deepEqual(request.toolChoice, balanced && !incompleteRead && !changedSource
           ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined);
-        if (rejectedSelection) return { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
-          contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
-        } };
+        if (rejectedSelection) return failedChoice;
         if (retryFocusedSelection) return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit',
           retryAfterMs: 1, failureDiagnostic: { contract: 'model-failure-diagnostic/v4', protocol: 'openai-chat', phase: 'http-error',
             code: 'http_rate_limit', httpStatus: 429, gateway: { type: 'IPM Ratelimit' } } };
@@ -824,9 +842,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.equal(request.toolChoice, undefined);
         assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
       }
-      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff || inputLimited) + Number(oneExtraRequest)) {
+      if (needsFollowup && requests === cutoffRecoveryRequest + Number(oneExtraRequest)) {
         const state = store.load(scope, 'run').snapshot;
-        assert.equal(state.reasoningStallRetry, false);
+        assert.equal(state.reasoningStallRetry, secondCutoff);
         assert.equal(state.verification.status, 'failed');
         assert.deepEqual(receipts, [0, 1]);
         if (inputLimited) {
@@ -867,7 +885,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       if (deadlineExpired) elapsed = 240_001;
       else if (scenario === 'retry-crosses-reserve') elapsed = 211_530;
       if (needsFollowup) {
-        if (!inputLimited) elapsed = 223_261;
+        if (!inputLimited && !secondCutoff) elapsed = 223_261;
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'first-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
@@ -915,7 +933,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff || inputLimited) + Number(oneExtraRequest));
+  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) : repairRequest);
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

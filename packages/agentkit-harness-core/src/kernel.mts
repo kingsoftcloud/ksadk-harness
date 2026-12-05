@@ -17,7 +17,7 @@ import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
 import { addUsage, firstScopedEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, toolRoom,
-  reduceTools, scopedDraftEditPath, settle, validateModelResult } from './machine.mjs';
+  reduceTools, scopedDraftEditPath, settle, validateModelResult, verifiedCutoffRepairToolChoice } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
@@ -1786,9 +1786,12 @@ export class NativeKernel {
       && canRequestReasoningRepair(beforeCall, configuration, tools)
       && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || this.hasCurrentRepairAdvice(beforeCall, messages));
     const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
-      ? balancedRepairToolChoice(beforeCall, configuration, tools) : undefined;
+      ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
+      : undefined;
+    const automaticRepair = !review && !intent.payload.finalizationOnly
+      && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
-      ...(toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
+      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,

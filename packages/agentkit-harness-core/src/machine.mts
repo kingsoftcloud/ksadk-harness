@@ -1,4 +1,4 @@
-import { balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery } from './balanced-input-recovery.mjs';
+import { balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery, scopedEditToolChoice } from './balanced-input-recovery.mjs';
 import { emptyUsage } from './contracts.mjs';
 import { advanceDirectoryProgress } from './directory-progress.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, Usage } from './contracts.mjs';
@@ -185,6 +185,16 @@ export function scopedDraftEditPath(snapshot: RunSnapshot, config: RunConfigurat
     || boundary.continuationResponseId !== fragment.continuationResponseId || boundary.continuationMode !== 'task_resume')
     return undefined;
   return currentScopedRepairPath(snapshot, config);
+}
+
+export function verifiedCutoffRepairToolChoice(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]) {
+  if (config.profile.providerFamily !== 'openai-chat' || !snapshot.preparedContext?.admission) return undefined;
+  const repair = snapshot.context.verifiedCutoffRepair;
+  if (!repair || typeof repair !== 'object' || Array.isArray(repair)
+    || repair.goalRevision !== snapshot.goalRevision || repair.workspaceRevision !== snapshot.workspaceRevision
+    || repair.modelCalls !== snapshot.usage.modelCalls || !snapshot.reasoningStallRetry || snapshot.continuations !== 1) return undefined;
+  const path = currentScopedRepairPath(snapshot, config);
+  return path ? scopedEditToolChoice(path, tools) : undefined;
 }
 
 function firstReceiptRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
@@ -992,7 +1002,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
                 : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
-        return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages };
+        const verifiedCutoffRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
+          && config.profile.providerFamily === 'openai-chat' && config.contextPolicy?.enabled
+          && !snapshot.continuations && reasoningStall(result)
+          && snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
+          && !config.childOwnerBinding && !snapshot.executionRoutingTakeover?.pending
+          && snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId
+          && snapshot.workspaceObservationStatus === 'captured' && !snapshot.workspaceDirtySinceCheckpoint
+          && canRequestReasoningRepair(snapshot, config, config.tools)
+          && snapshot.workspaceModifiedPaths.includes(config.hostVerification?.workspaceScopePath ?? '')
+          ? { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls }
+          : undefined;
+        return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
+          ...(verifiedCutoffRepair ? { context: { ...(base.context ?? snapshot.context), verifiedCutoffRepair } } : {}) };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first
@@ -1059,13 +1081,15 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     case 'user_abort': return { ...base, phase: 'finalizing', outcome: 'unverified', reason: 'model_user_abort' };
     case 'provider_terminal_error': {
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
-      const balancedEditRejected = result.failureDiagnostic?.phase === 'http-error' && snapshot.preparedContext?.balancedRepair
-        && balancedRepairToolChoice(beforeCall, config, modelToolCatalog(beforeCall, config, policies));
-      if (result.failureDiagnostic?.httpStatus === 400 && !result.text.trim() && !result.toolCalls.length
-        && snapshot.modelErrors < config.profile.maxRetries && (scopedDraftEditPath(snapshot, config) || balancedEditRejected)) {
-        // Some balanced upstreams accept the request only with automatic tool selection.
-        // Leave the journaled action boundary and retry the original authorized scope.
+      if (result.failureDiagnostic?.phase === 'http-error' && result.failureDiagnostic.httpStatus === 400
+        && !result.text.trim() && !result.toolCalls.length && snapshot.modelErrors < config.profile.maxRetries) {
+        const tools = modelToolCatalog(beforeCall, config, policies);
+        if (!scopedDraftEditPath(snapshot, config) && !balancedRepairToolChoice(beforeCall, config, tools)
+          && !verifiedCutoffRepairToolChoice(beforeCall, config, tools))
+          return { ...base, phase: 'finalizing', outcome: 'failed', reason: 'provider_terminal_error' };
+        // No tool ran on this rejected request. Keep the authorized scope and let the model choose the next tool.
         return { ...base, phase: 'preparing_context', modelErrors: snapshot.modelErrors + 1,
+          context: { ...(base.context ?? snapshot.context), automaticRepairToolChoiceAt: snapshot.usage.modelCalls },
           messages: [...snapshot.messages, { role: 'user', kind: 'model_feedback',
             content: 'The gateway rejected the focused tool request before executing anything. Continue with the available repair tools.' }] };
       }

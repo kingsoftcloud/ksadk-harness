@@ -23,7 +23,7 @@ const claimed = (s: RunSnapshot, kind: 'model' | 'tool') => s.usage[kind === 'mo
 export function reasoningRecoveryReserve(snapshot: RunSnapshot, config: RunConfiguration): number {
   const route = snapshot.executionRoutingTakeover?.active;
   const routingReserve = route?.budgetRunId === snapshot.runId ? route.limits?.deliveryReserveMs ?? 0 : 0;
-  return Math.max(workspaceRepairInDeliveryWindow(snapshot, config) ? 0 : config.limits.finalizationReserveWallMs, routingReserve);
+  return Math.max(workspaceRepairCanUseReserve(snapshot, config) ? 0 : config.limits.finalizationReserveWallMs, routingReserve);
 }
 export function wallDeliveryOnly(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const quote = snapshot.executionBudgetObservation, reserve = config.limits.finalizationReserveWallMs;
@@ -31,8 +31,16 @@ export function wallDeliveryOnly(snapshot: RunSnapshot, config: RunConfiguration
     && quote.goalRevision === snapshot.goalRevision && quote.wallMsRemaining !== null && quote.wallMsRemaining <= reserve;
 }
 export function workspaceRepairInDeliveryWindow(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const read = snapshot.context.recoveryRepairRead;
+  const readForRepair = read && typeof read === 'object' && !Array.isArray(read)
+    && read.goalRevision === snapshot.goalRevision && read.workspaceRevision === snapshot.workspaceRevision
+    && read.modelCalls === snapshot.usage.modelCalls;
+  return wallDeliveryOnly(snapshot, config) && workspaceRepairCanUseReserve(snapshot, config)
+    && (snapshot.context.routedLeadRepairGoal === snapshot.goalRevision || snapshot.reasoningStallRetry === true || !!readForRepair);
+}
+/** A failed, current required check still needs work. Leave runtime/route hard limits in force. */
+export function workspaceRepairCanUseReserve(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active && !snapshot.queuedGuidance.length
-    && snapshot.context.routedLeadRepairGoal === snapshot.goalRevision && wallDeliveryOnly(snapshot, config)
     && workspaceReceiptRepairPending(snapshot, config) && config.tools.some(tool => !tool.readOnly
       && (tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file')
       && (config.contract.allowedToolNames === null || config.contract.allowedToolNames.includes(tool.name)));

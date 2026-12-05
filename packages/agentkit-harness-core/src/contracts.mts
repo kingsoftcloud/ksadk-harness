@@ -154,6 +154,7 @@ export interface HostVerificationBinding {
   evidenceTools: string[]; contextSourceId: string | null;
   executorCommand?: string;
   executorTarget?: string;
+  workspaceScopePath?: string;
 }
 export interface TaskContract {
   objective: string; revision: string; constraints: string[]; acceptance: AcceptanceItem[];

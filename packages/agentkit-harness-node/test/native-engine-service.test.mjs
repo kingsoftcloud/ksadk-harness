@@ -18,7 +18,7 @@ import { ENGINE_HOST_EFFECT, waitForHostReceipt } from '../src/native/engine-hos
 import { createEngineRuntime, engineProviderCompatibilityRule, ENGINE_EXECUTION_POLICY } from '../src/native/engine-runtime.mjs';
 import { admitProviderCompatibilityPolicy, applyProviderChatCompatibility } from '../src/native/model-provider-compat.mjs';
 import { ENGINE_VERIFICATION } from '../src/native/engine-verification.mjs';
-import { deliveryNetChanges, engineDeliveryEvidence } from '../src/native/engine-delivery-evidence.mjs';
+import { declaredWorkspaceScopePath, deliveryNetChanges, engineDeliveryEvidence } from '../src/native/engine-delivery-evidence.mjs';
 
 test('the session frame boundary accepts RPC replies and host callbacks', () => {
   const result = { jsonrpc: '2.0', id: 'reply', result: null };
@@ -27,6 +27,86 @@ test('the session frame boundary accepts RPC replies and host callbacks', () => 
   assert.deepEqual(parseEngineSessionFrame(JSON.stringify(callback)), callback);
   for (const line of ['', '{', 'null', '{"jsonrpc":"2.0","id":"reply"}'])
     assert.equal(parseEngineSessionFrame(line), null);
+});
+
+test('a passing command cannot verify delivery with a new file outside the requested scope', async t => {
+  const command = 'node --test smoke.test.cjs', checkPath = 'solution.cjs';
+  const objective = '修改范围：只改 solution.cjs，可以局部编辑或整文件写入。\n交付方式：以工作区和验收回执交付。\n验收命令：`' + command + '`';
+  assert.equal(declaredWorkspaceScopePath(objective), checkPath);
+  assert.equal(declaredWorkspaceScopePath('Only edit `src/main.js`.'), 'src/main.js');
+  assert.equal(declaredWorkspaceScopePath('Fix src/main.js.'), undefined);
+  assert.equal(declaredWorkspaceScopePath('Only edit first.js and second.js.'), undefined);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-workspace-scope-')));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  writeFileSync(join(workspace, checkPath), 'module.exports = 1;');
+  writeFileSync(join(workspace, 'smoke.test.cjs'), `
+    const assert = require('node:assert/strict');
+    const value = require('./solution.cjs');
+    if (value === 2) require('node:fs').writeFileSync('_dbg.json', '{}');
+    assert.ok(value === 2 || value === 3);
+  `);
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  let mode = 'out-of-scope', requestCount = 0, checks = 0;
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'scope-fixture', scope,
+    model: { name: 'fixture', protocol: 'openai-chat', baseUrl: 'https://model.invalid/v1', apiKey: async () => 'fixture' },
+    authorize: async () => assert.fail('Approval belongs to the Run ledger.'),
+    fetchImpl: async (_url, { body }) => {
+      const current = ++requestCount, exitsScope = mode === 'out-of-scope';
+      const final = JSON.parse(body).tools?.find(tool => tool.function.name === 'submit_final_output');
+      const action = current === 1 ? { name: 'read_workspace_file', arguments: { path: checkPath } }
+        : current === 2 ? { name: 'edit_workspace_file', arguments: { path: checkPath,
+          old_text: 'module.exports = ' + (exitsScope ? '1' : '2') + ';',
+          new_text: 'module.exports = ' + (exitsScope ? '2' : '3') + ';' } }
+        : current === 3 ? { name: 'run_command', arguments: { command } }
+        : final ? { name: final.function.name, arguments: { output: 'Done' } } : null;
+      assert.ok(current <= 4);
+      const frame = { id: 'response-' + mode + current, choices: [{ index: 0,
+        delta: action ? { tool_calls: [{ index: 0, id: 'call-' + current, type: 'function',
+          function: { name: action.name, arguments: JSON.stringify(action.arguments) } }] } : { content: 'Done' },
+        finish_reason: action ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+    callHostVerification: async input => {
+      assert.equal(input.definition.workspaceScopePath, undefined);
+      const receipt = input.evidence.calls.find(call => call.call.arguments.command === command
+        && call.content.exit_code === 0 && call.workspaceChangeObservation?.revision === input.workspaceRevision);
+      checks++;
+      return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+        status: receipt ? 'passed' : 'blocked', reason: receipt ? 'acceptance_command_passed' : 'acceptance_command_not_observed',
+        safeSummary: 'Acceptance outcome', evidenceRefs: receipt ? [receipt.eventId] : [] };
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  const verification = { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
+    verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null };
+  async function execute(runId) {
+    runtime.start({ runId, objective, hostVerification: verification, durableApprovals: true });
+    let result = await runtime.run(runId);
+    for (let index = 0; index < 3 && result.phase === 'awaiting_interaction'; index++) {
+      const approval = runtime.pendingApproval(result, runtime.load(runId).configuration);
+      assert.ok(approval.tool === 'edit_workspace_file' || approval.tool === 'run_command');
+      runtime.submit(runId, { commandId: runId + '-approve-' + index, kind: 'submit_interaction',
+        payload: { interactionId: approval.interactionId, decision: 'allow' } });
+      result = await runtime.run(runId);
+    }
+    return result;
+  }
+  const rejected = await execute('extra-file');
+  assert.equal(rejected.outcome, 'blocked', JSON.stringify({ phase: rejected.phase, reason: rejected.reason, requestCount, checks,
+    verification: rejected.verification?.reason, tools: runtime.events('extra-file', 0).filter(event => event.kind === 'tool.completed')
+      .map(({ payload }) => [payload.name, payload.status, payload.content?.code, payload.content?.exit_code]) }));
+  assert.match(rejected.verification.checks[0].safeSummary, /passed.*_dbg\.json/);
+  assert.equal(rejected.verification.reason, 'workspace_scope_changed');
+  assert.equal(readFileSync(join(workspace, '_dbg.json'), 'utf8'), '{}');
+  assert.equal((await runtime.run('extra-file')).outcome, 'blocked');
+  assert.equal(runtime.events('extra-file', 0).filter(event => event.kind === 'tool.completed'
+    && event.payload.name === 'run_command').length, 1);
+  assert.ok(checks > 0);
+
+  mode = 'already-present';
+  requestCount = 0;
+  assert.equal((await execute('within-scope')).outcome, 'verified');
+  assert.equal(readFileSync(join(workspace, '_dbg.json'), 'utf8'), '{}');
 });
 
 test('stdio can cancel a cold Run without reissuing its original Host callbacks', async t => {

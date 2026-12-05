@@ -1257,9 +1257,9 @@ export function createNativeWorkspaceTools({
     return 'sha256:' + captureStable(real).digest;
   }
 
-  function captureStable(real, delivery = false) {
-    const first = captureInventory(real, false, delivery);
-    const second = captureInventory(real, delivery, delivery);
+  function captureStable(real, delivery = false, scope = false) {
+    const first = captureInventory(real, false, delivery || scope);
+    const second = captureInventory(real, delivery, delivery || scope, scope);
     if (first.digest !== second.digest
       || first.entryCount !== second.entryCount
       || !entriesEqual(first.entries, second.entries)) {
@@ -1268,14 +1268,15 @@ export function createNativeWorkspaceTools({
     return second;
   }
 
-  function captureInventory(real, delivery = false, ignoreGit = false) {
+  function captureInventory(real, delivery = false, ignoreGit = false, scope = false) {
     const hash = createHash('sha256');
     hash.update('ksadk.directory-workspace/v1\0');
     const state = { entries: 0, hashedBytes: 0, list: [], byPath: Object.create(null),
-      delivery: delivery ? Object.create(null) : null, deliveryBytes: 0, ignoreGit };
+      delivery: delivery ? Object.create(null) : null, scope: scope ? Object.create(null) : null, deliveryBytes: 0, ignoreGit };
     scanDir(real, '', hash, state);
     state.list.sort();
-    return { digest: hash.digest('hex'), entryCount: state.entries, entries: state.list, byPath: state.byPath, delivery: state.delivery };
+    return { digest: hash.digest('hex'), entryCount: state.entries, entries: state.list, byPath: state.byPath,
+      delivery: state.delivery, scope: state.scope };
   }
 
   /** Compare two sorted entry-identity lists for exact equality. */
@@ -1302,10 +1303,12 @@ export function createNativeWorkspaceTools({
       // Re-stat after opening files below would race; record the pre-read identity
       // and verify it again at the end of the entry so a mid-entry change is caught.
       const before = entryIdentity(info);
+      const mode = Number(info.mode & 0o777n).toString(8);
       hash.update(`\0path\0${entryRel}`);
-      hash.update(`\0mode:${Number(info.mode & 0o777n).toString(8)}`);
+      hash.update(`\0mode:${mode}`);
       if (info.isDirectory() && !info.isSymbolicLink()) {
         hash.update('\0directory');
+        if (state.scope) state.scope[entryRel] = `directory:${mode}`;
         scanDir(real, entryRel, hash, state);
       } else if (info.isSymbolicLink()) {
         let target;
@@ -1315,6 +1318,7 @@ export function createNativeWorkspaceTools({
         if (state.hashedBytes > OBSERVE_MAX_HASHED) throw new CaptureError('capture_limit_exceeded');
         hash.update('\0symlink\0');
         hash.update(tb);
+        if (state.scope) state.scope[entryRel] = `symlink:${mode}:${createHash('sha256').update(tb).digest('hex')}`;
         state.list.push(`${entryRel}\tsymlink\t${before}`);
       } else if (info.isFile()) {
         if (state.hashedBytes + Number(info.size) > OBSERVE_MAX_HASHED) throw new CaptureError('capture_limit_exceeded');
@@ -1348,6 +1352,7 @@ export function createNativeWorkspaceTools({
         const fileDigest = fileHash.digest();
         hash.update('\0file\0');
         hash.update(fileDigest);
+        if (state.scope) state.scope[entryRel] = `file:${mode}:${fileDigest.toString('hex')}`;
         if (deliveryFile) {
           state.delivery[entryRel] = { digest: fileDigest.toString('hex') };
           if (retained && !retained.includes(0)) {
@@ -1536,6 +1541,12 @@ export function createNativeWorkspaceTools({
       const captured = captureStable(pinnedRootReal, true);
       checkRootBoundary();
       return captured.delivery;
+    },
+    captureScope() {
+      checkRootBoundary();
+      const { scope: entries } = captureStable(pinnedRootReal, false, true);
+      checkRootBoundary();
+      return entries;
     },
     capture(request) {
       if (request.sessionId !== store.sessionId) throw new CaptureError('workspace_session_mismatch');

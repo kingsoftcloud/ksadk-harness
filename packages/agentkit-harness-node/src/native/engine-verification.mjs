@@ -239,28 +239,48 @@ function passedCommandCheckpoint(request, definition, workspaceRevision) {
   return report;
 }
 
-export function engineVerificationPort(store, callHostVerification, digest, captureWorkspaceRevision) {
+export function engineVerificationPort(store, callHostVerification, digest, captureWorkspaceRevision, scopeChanges) {
   return {
     available: configuration => !!configuration.hostVerification,
     async verify(request) {
       const { scope, runId } = request;
       const authority = request.snapshot.verification ? store.authority?.(scope, runId) : undefined;
       const record = authority ?? store.load(scope, runId);
-      const definition = record.configuration.hostVerification;
+      const bound = record.configuration.hostVerification;
       const item = request.contract.acceptance[0];
       const candidate = request.candidate;
-      invariant(definition && item?.verifierRef === definition.verifierRef
-        && item.verifierVersion === definition.verifierVersion && candidate.binding, 'engine_verification_unbound');
+      invariant(bound && item?.verifierRef === bound.verifierRef
+        && item.verifierVersion === bound.verifierVersion && candidate.binding, 'engine_verification_unbound');
+      const { workspaceScopePath, ...definition } = bound;
       const commandVerifier = definition.verifierRef === ENGINE_COMMAND_VERIFIER;
       let workspaceRevision = null;
       if (commandVerifier) {
         try { workspaceRevision = captureWorkspaceRevision(request); }
         catch { request.signal.throwIfAborted(); }
       }
+      function requireWorkspaceScope(report) {
+        if (report.status !== 'passed' || workspaceScopePath === undefined) return report;
+        let outside = null;
+        try {
+          const changed = scopeChanges?.(runId, workspaceScopePath);
+          if (workspaceRevision && workspaceRevision === captureWorkspaceRevision(request)) outside = changed ?? null;
+        } catch { request.signal.throwIfAborted(); }
+        if (outside?.length === 0) return report;
+        const reason = outside === null ? 'workspace_scope_unconfirmed' : 'workspace_scope_changed';
+        const safeSummary = outside === null
+          ? 'The acceptance command passed, but the current workspace cannot be compared with its initial scope.'
+          : 'The acceptance command passed. Changes remain outside the requested file '
+            + JSON.stringify(workspaceScopePath) + ': ' + outside.slice(0, 4).map(path =>
+              JSON.stringify(redactDiagnosticText(path, 192))).join(', ')
+            + (outside.length > 4 ? ' and ' + (outside.length - 4) + ' other paths.' : '.');
+        return { ...report, status: 'unverified', reason, failureFingerprint: digest([reason, workspaceScopePath]),
+          checks: report.checks.map(check => ({ ...check, status: 'blocked', repairable: false,
+            safeSummary, evidence: { reason, commandPassed: true } })) };
+      }
       const checkpoint = commandVerifier && passedCommandCheckpoint(request, definition, workspaceRevision);
       if (checkpoint) {
         request.signal.throwIfAborted();
-        return { ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding };
+        return requireWorkspaceScope({ ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding });
       }
       const { unknownDeclaredCommand, ...evidence } = verificationEvidence(authority ? store.load(scope, runId) : record,
         definition, request.snapshot.goal, workspaceRevision);
@@ -308,12 +328,12 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       const safeSummary = (result.safeSummary
         + (failedChecks.length ? ' 失败测试：' + failedChecks.join('、') : '')
         + (mismatches.length ? ' 数值断言（实际值 ≠ 期望值）：' + mismatches.join('、') : '')).slice(0, 2048);
-      return { ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
+      return requireWorkspaceScope({ ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
         reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason, failedChecks]),
         checks: [{ id: item.id, status: needsCommandEvidence ? 'not_run' : result.status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
           verificationMethod: item.verificationMethod, evidence: { reason: result.reason },
           evidenceRefs: needsCommandEvidence ? [`workspace-revision:${workspaceRevision}`] : result.evidenceRefs,
-          safeSummary, repairable: needsCommandEvidence || result.status === 'failed' }] };
+          safeSummary, repairable: needsCommandEvidence || result.status === 'failed' }] });
     },
   };
 }

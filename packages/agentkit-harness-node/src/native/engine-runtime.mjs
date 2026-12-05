@@ -22,7 +22,7 @@ import { isProviderCompatibilityRule } from './model-inline-reasoning.mjs';
 import { createNativeContextPort } from './context-counter.mjs';
 import { bindNativeContext, nativeContextDefaults } from './context-profile.mjs';
 import { privateDirectory } from './local-command-state.mjs';
-import { createEngineDeliveryJournal, engineDeliveryEvidence } from './engine-delivery-evidence.mjs';
+import { createEngineDeliveryJournal, declaredWorkspaceScopePath, engineDeliveryEvidence } from './engine-delivery-evidence.mjs';
 import { createNativeWorkspaceTools } from './workspace-tools.mjs';
 import { createNativeLocalCommandTools } from './local-command-tools.mjs';
 import { createOwnedCommandResolver } from './owned-command.mjs';
@@ -305,7 +305,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const local = execution.localExecution(executionOptions);
   const workspace = createNativeWorkspaceTools({ workspaceRoot: root, stateDir: join(stateDir, 'workspace'), sessionId,
     authorize: request => decide(request, true) });
-  const deliveries = createEngineDeliveryJournal(join(stateDir, 'delivery'), () => workspace.captureDelivery());
+  const deliveries = createEngineDeliveryJournal(join(stateDir, 'delivery'), () => workspace.captureDelivery(), () => workspace.captureScope());
   const commands = windows ? null : createNativeLocalCommandTools({ workspaceRoot: root, stateRoot: join(stateDir, 'commands'), sessionId,
     settings: local.settings, sourceEnv: local.environment, outputPolicy: local.outputPolicy, environmentPolicy: local.environmentPolicy,
     shellPolicy: commandSandbox,
@@ -685,7 +685,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const ports = { model: runModelPort, tools, workspace,
     context: engineContextPort(contextPort, callHostContext),
     verification: { ...engineVerificationPort(store, callHostVerification, digest,
-      request => workspace.capture(request).revision), ...(leadership ? { workspaceAcceptance } : {}) },
+      request => workspace.capture(request).revision, deliveries.scopeChanges), ...(leadership ? { workspaceAcceptance } : {}) },
     hooks: engineHookPort(callHostHook, request => {
       const { snapshot } = store.authority(request.scope, request.runId);
       const indexes = new Set(request.input.compaction.messageRefs.map(ref => Number(ref.split(':', 3)[1])));
@@ -727,6 +727,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     if (verification?.verifierRef === ENGINE_COMMAND_VERIFIER) {
       invariant(verification.evidenceTools.length === 0, 'engine_command_verification_evidence_invalid');
       if (runtimeTools.some(tool => tool.name === 'run_command')) verification.evidenceTools = ['run_command'];
+      const scopePath = ['1', '2'].includes(verification.verifierVersion) && declaredWorkspaceScopePath(objective);
+      if (scopePath) verification.workspaceScopePath = scopePath;
     }
     const effectBound = hosted.some(tool => tool.hostEffectProtocol === ENGINE_HOST_EFFECT);
     const scopedCallbacks = contextSources.length || hooks.definitions.length || effectBound || !!verification;
@@ -775,7 +777,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   /** Admit a new Run. The Run freezes the preset and instructions it starts with. */
   function start(input) {
     const { identity, configuration, preset, hostTools } = prepareRun(input);
-    try { deliveries.begin(input.runId); } catch { /* Optional presentation evidence. */ }
+    try { deliveries.begin(input.runId, configuration.hostVerification?.workspaceScopePath); }
+    catch { /* The verifier reports any unavailable scope observation. */ }
     kernel.start(initialSnapshot(identity, configuration, digest(configuration)), configuration);
     return { runId: input.runId, preset, hostTools };
   }

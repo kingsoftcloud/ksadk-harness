@@ -1,4 +1,5 @@
 import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import { fullBudgetOutputRecovery } from './response-continuation.mjs';
 import { canonical, invariant } from './values.mjs';
 import { outstandingChildCalls } from './child-budget.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -77,7 +78,7 @@ export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfigura
 /** A passing checkpoint may close a workspace delivery when we already know
  * which result to deliver. A test receipt alone does not establish a required
  * model answer, undeclared artifacts, or external work. */
-function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+export function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
   return config.contract.constraints.length === 0 && config.contract.finalSubmissionSchema === null
     && config.contract.finalOutputFormat === 'text'
@@ -87,8 +88,12 @@ function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunCon
 /** Explicit receipt delivery can use the final available model call to repair
  * the workspace. A fresh independently verified receipt still gates delivery. */
 export function workspaceReceiptRepairPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return workspaceReceiptDeliveryRequested(snapshot, config) && currentWorkspaceCheckNeedsRepair(snapshot, config);
+}
+
+export function currentWorkspaceCheckNeedsRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const report = snapshot.verification;
-  return !!workspaceAcceptanceCommand(snapshot, config) && workspaceReceiptDeliveryRequested(snapshot, config)
+  return !!workspaceAcceptanceCommand(snapshot, config)
     && snapshot.workspaceRevision !== null && snapshot.checkpointWorkspaceRevision === snapshot.workspaceRevision
     && report?.workspaceDependency === 'required' && report.workspaceRevision === snapshot.workspaceRevision
     && report.contractRevision === config.contract.revision && snapshot.repairs < config.limits.maxRepairs
@@ -189,7 +194,7 @@ export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfigurat
 export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguration): Partial<RunSnapshot> {
   invariant(snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification, 'checkpoint_report_missing');
   const checks = snapshot.verification.checks;
-  const required = config?.outputRecoveryPolicy === 'response-boundary/v8'
+  const required = config && fullBudgetOutputRecovery(config)
     ? config.contract.acceptance.filter(check => check.required) : [];
   const verified = required.length > 0 && snapshot.verification.status === 'passed'
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'

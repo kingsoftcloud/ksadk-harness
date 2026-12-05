@@ -1,3 +1,4 @@
+import { recoveryViewPending } from './response-continuation.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
 import { emptyUsage, terminal } from './contracts.mjs';
@@ -20,7 +21,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, workspaceReceiptRepairPending } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -43,7 +44,7 @@ import { collectContextContributions, contextSourceUnavailable, expiredHostContr
 import { validateInstructionScopes } from './instruction-scopes.mjs';
 import { refreshContextSources } from './context-source-refresh.mjs';
 import { outputRestartPayload, reasoningStallRetryTokens } from './output-recovery.mjs';
-import { responseContinuationPending } from './response-continuation.mjs';
+import { fullBudgetOutputRecovery, responseContinuationPending } from './response-continuation.mjs';
 import { reduceTurnInput } from './turn-input.mjs';
 import { modelStreamCapture } from './model-stream.mjs';
 import { browserRecoveryTransition } from './browser-runtime.mjs';
@@ -520,7 +521,10 @@ export class NativeKernel {
           const repair = grantRoutingRepair(snapshot, admittedConfiguration, config.limits.maxWallMs === null
             ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot));
           if (repair) {
-            this.commit(snapshot, lease, transition(snapshot, { executionRoutingTakeover: repair },
+            this.commit(snapshot, lease, transition(snapshot, { executionRoutingTakeover: repair,
+              ...(config.outputRecoveryPolicy === 'response-boundary/v9' ? { preparedContext: null,
+                messages: [...snapshot.messages, { role: 'system' as const, kind: 'host_request_guidance',
+                  content: 'The current workspace failed its required check. The remaining takeover calls are reserved for a concrete repair. Use the source already read and change the requested implementation. The host will check the new revision.' }] } : {}) },
               [{ kind: 'routing.repair_budget_reserved', payload: { modelCalls: repair.active!.repairModelCalls! } }]));
             continue;
           }
@@ -541,7 +545,7 @@ export class NativeKernel {
             ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
           const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy != null
             && (snapshot.providerRetryNotBefore ?? 0) > this.now();
-          const recoveryReserve = snapshot.reasoningStallRetry && config.outputRecoveryPolicy === 'response-boundary/v8'
+          const recoveryReserve = snapshot.reasoningStallRetry && fullBudgetOutputRecovery(config)
             && snapshot.phase === 'preparing_context' && !responseContinuationPending(snapshot, config)
             ? reasoningRecoveryReserve(snapshot, config) : 0;
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
@@ -891,7 +895,7 @@ export class NativeKernel {
       && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
     const routing = snapshot.executionRoutingTakeover?.active;
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
-      && intent.payload.finalizationOnly !== true && configuration.outputRecoveryPolicy === 'response-boundary/v8'
+      && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
@@ -1208,6 +1212,8 @@ export class NativeKernel {
               ...(result.action === 'blocked' ? { outcome: 'blocked' as const, reason: result.reason } : {}),
               context: { ...snapshot.context, preparedCursor: intent.payload.cursor ?? null,
                 ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } };
+            if (result.action === 'blocked' && result.reason === 'reasoning_recovery_view_unchanged')
+              changes = { ...changes, phase: 'paused', outcome: null, reason: 'output_budget_exhausted', resumePhase: 'preparing_context' };
             if (this.policies.forRun(configuration).review.reviewPending(snapshot) && result.action !== 'ready') changes = { ...changes, ...this.policies.forRun(configuration).review.unavailableReview(snapshot, 'review_context_budget_unavailable') };
             if (result.action === 'ready') {
               invariant(result.admission && result.admission.sourceDigest === contextSourceDigest(snapshot, this.digest)
@@ -1216,6 +1222,9 @@ export class NativeKernel {
                 admission: result.admission,
                 ...(result.toolResultPruning ? { toolResultPruning: result.toolResultPruning } : {}),
                 ...(configuration.contextSources.length ? { sourceFence: executionFence } : {}) };
+              if (result.toolResultPruning?.trigger === 'reasoning_recovery' && recoveryViewPending(snapshot, configuration)) {
+                changes.context = { ...changes.context, reasoningRecoverySourceRefs: result.toolResultPruning.sourceMessageRefs };
+              }
               assertHookFeedbackRetained(snapshot, changes.preparedContext.messages);
               assertGuidanceRetained(snapshot, changes.preparedContext.messages);
             }
@@ -1574,10 +1583,18 @@ export class NativeKernel {
     const messages = review ? snapshot.preparedContext ? modelContextMessages(snapshot, this.digest) : this.policies.forRun(configuration).review.deliveryReviewMessages(snapshot)
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
           : deliveryTaskMessages(beforeCall, configuration, browserTaskMessages(beforeCall, configuration, modelContextMessages(snapshot, this.digest)));
-    return { ...context, profile, ...(review ? { purpose: 'delivery_review' as const } : {}),
+    const tools = modelToolCatalog(beforeCall, configuration, this.policies);
+    const activeRoute = snapshot.executionRoutingTakeover?.active;
+    const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
+    const actionRequired = configuration.outputRecoveryPolicy === 'response-boundary/v9'
+      && (snapshot.reasoningStallRetry || reservedRepair)
+      && !review && !intent.payload.finalizationOnly && tools.length > 0
+      && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file')
+      && workspaceReceiptRepairPending(snapshot, configuration);
+    return { ...context, profile, ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,
-      tools: copy(modelToolCatalog(beforeCall, configuration, this.policies)), finalizationOnly: intent.payload.finalizationOnly === true,
+      tools: copy(tools), finalizationOnly: intent.payload.finalizationOnly === true,
       maxInlineImageBytes: configuration.limits.maxInlineImageBytes };
   }
   private async dispatch(context: PortContext, snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent,

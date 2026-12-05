@@ -32,7 +32,7 @@ import { canonical, currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDe
   validateModelFailure } from '@kingsoftcloud/agentkit-harness-core';
 import { publicErrorMessage } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { createEngineRuntime, engineApprovalSubject, ENGINE_APPROVAL_CONTRACT, ENGINE_EXECUTION_POLICY,
-  ENGINE_INPUT_IMAGES, studioRouteMindGateway } from './engine-runtime.mjs';
+  ENGINE_INPUT_IMAGES, studioRouteMindAuto } from './engine-runtime.mjs';
 import { ENGINE_VIEW_CONTRACT } from './engine-view-store.mjs';
 import { ENGINE_TOOL_POLICY } from './engine-tool-policy.mjs';
 import { ENGINE_CONTEXT } from './engine-context.mjs';
@@ -461,7 +461,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           context: params.services?.context === ENGINE_CONTEXT,
           hooks: params.services?.hooks === ENGINE_HOOKS,
           verification: params.services?.verification === ENGINE_VERIFICATION,
-          routingAdvisor: !observeOnly && params.services?.routingAdvisor === ROUTING_ADVISOR,
+          routingAdvisor: !observeOnly && params.services?.routingAdvisor === ROUTING_ADVISOR && studioRouteMindAuto(startup.model),
           toolEffects: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT,
           toolReceipts: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT
             && params.services?.toolReceipts === TOOL_RECEIPT_OBSERVATION_CONTRACT,
@@ -476,8 +476,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
             { ...request, phase: 'consult' }, 28000, signal),
         },
         routingTakeover: {
-          returnsToDefault: () => startup.model.protocol === 'openai-chat' && startup.model.name === 'auto'
-            && studioRouteMindGateway(startup.model.baseUrl),
+          returnsToDefault: () => host?.services?.routingAdvisor === true && studioRouteMindAuto(startup.model),
           enabled: () => host?.services?.routingAdvisor === true,
           select: (runId, evidence, signal, envelope) => callHost('host/routingAdvisor', { runId, phase: 'takeover',
             envelope: { ...envelope, explicitOutputTokens: startup.model.requestOutputTokens ?? null },

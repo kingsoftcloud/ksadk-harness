@@ -12,7 +12,7 @@ import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
 import { sourceReuseProjector } from './context-source-reuse.mjs';
 import { defaultToolPruningThreshold, projectOldToolResults, toolPruningIdleElapsed } from './context-microcompact.mjs';
 import { summaryContinuityInstructions, validSummaryContinuity } from './summary-continuity.mjs';
-import { responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
+import { recoveryViewPending, responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
 import { verificationModelView } from './model-surface.mjs';
 import { currentInstructionContribution, hostInstructionContribution } from './context-contributions.mjs';
 import { projectBackgroundCommands } from './background-contract.mjs';
@@ -269,6 +269,24 @@ function groupsOf(messages: Message[], indexes: number[]): number[][] {
   }
   invariant(group === null, 'context_pending_tool_protocol');
   return groups;
+}
+// After repeated empty responses, a parallel read batch has already been seen.
+// Keep its first file and files named by the user in full. Other successful
+// reads can be previewed without discarding the tool-call frames or receipts.
+function recoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs: string[], tools: ToolDefinition[]): Set<string> {
+  const batches = groups.filter(group => snapshot.messages[group[0]!]!.toolCalls?.length);
+  const selected = new Set(batches.slice(0, -1).flatMap(group => group.slice(1).map(index => refs[index]!)));
+  const latest = batches.at(-1);
+  if (!latest) return selected;
+  const calls = snapshot.messages[latest[0]!]!.toolCalls!;
+  if (calls.length < 2 || !calls.every(call => tools.some(tool => tool.name === call.name && tool.contextRole === 'workspace_read'))) return selected;
+  for (const index of latest.slice(1)) {
+    const call = calls.find(item => item.callId === snapshot.messages[index]!.callId);
+    const path = call?.arguments.path;
+    if (!call || call === calls[0] || typeof path !== 'string' || !path || snapshot.goal.includes(path)) continue;
+    selected.add(refs[index]!);
+  }
+  return selected;
 }
 function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: RunConfiguration): Set<number> {
   const mandatory = new Set<number>(), messages = snapshot.messages;
@@ -677,6 +695,28 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const preserveHandoffReads = Boolean(handoff?.limits);
   const workingSet = forceCompaction && !preserveHandoffReads ? []
     : workingSetGroups(snapshot, state, config, groups, indexes, refs);
+  const firstRecoveryView = recoveryViewPending(snapshot, config);
+  const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
+  const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision
+    && Array.isArray(savedRefs) ? new Set(savedRefs.filter((ref): ref is string => typeof ref === 'string')) : undefined;
+  if (!forceCompaction && !handoff && !state.compaction && (firstRecoveryView || retainedSourceRefs?.size)) {
+    const sources = config.tools.filter(tool => tool.readOnly &&
+      ['workspace_read', 'workspace_search', 'workspace_list'].includes(tool.contextRole));
+    const projected = projectOldToolResults(snapshot.messages, refs, groups, sources,
+      mandatoryIndexes(snapshot, groups, config), 0, digest, 2000, retainedSourceRefs ?? recoveryReadRefs(snapshot, groups, refs, sources));
+    if (projected.clearedIndexes.length) {
+      const focused = withSummary(indexes.map(index => projected.messages[index]!), state.history?.summary ?? '', continuity, contributions);
+      const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
+      if (canSend(post) && (firstRecoveryView || post < (contextWindow - outputReserve) * policy.triggerRatio) && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
+        acceptedPruning = { sourceMessageRefs: projected.clearedIndexes.map(index => refs[index]!),
+          toolCallIds: projected.clearedCallIds, preInputTokens: counted, postInputTokens: post,
+          savedTokens: counted - post, trigger: 'reasoning_recovery' };
+        return result('ready', 'reasoning_recovery_source_previews', focused,
+          { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
+      }
+    }
+    if (firstRecoveryView) return result('blocked', 'reasoning_recovery_view_unchanged');
+  }
   const pruningThreshold = policy.pruneThresholdTokens ?? (policy.pruneThresholdPolicy === 'zcode-local/v1'
     ? defaultToolPruningThreshold((contextWindow - outputReserve) * policy.triggerRatio)
     : (contextWindow - outputReserve) * policy.triggerRatio);

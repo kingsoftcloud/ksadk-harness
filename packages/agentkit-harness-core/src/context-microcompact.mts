@@ -27,17 +27,18 @@ function failedObservation(content: string): boolean {
 /** Disposable request projection. Original transcript and durable receipts stay intact. */
 export function projectOldToolResults(messages: Message[], refs: string[], groups: number[][], tools: ToolDefinition[],
   protectedIndexes: ReadonlySet<number>, keepRecent: number, digest: (value: unknown) => string,
-  previewCharacters?: number):
+  previewCharacters?: number, selectedRefs?: ReadonlySet<string>):
   { messages: Message[]; clearedIndexes: number[]; clearedCallIds: string[] } {
   const projected = copy(messages), protectedSet = new Set(protectedIndexes);
   const definitions = new Map(tools.map(tool => [tool.name, tool]));
   const batches = groups.filter(group => messages[group[0]!]!.toolCalls?.length);
-  for (const group of batches.slice(-keepRecent)) for (const index of group) protectedSet.add(index);
+  for (const group of keepRecent > 0 ? batches.slice(-keepRecent) : []) for (const index of group) protectedSet.add(index);
   const clearedIndexes: number[] = [], clearedCallIds: string[] = [];
   for (const group of batches) {
     if (group.some(index => protectedSet.has(index))) continue;
     const calls = new Map(messages[group[0]!]!.toolCalls!.map(call => [call.callId, call]));
     for (const index of group.slice(1)) {
+      if (selectedRefs && !selectedRefs.has(refs[index]!)) continue;
       const message = messages[index]!, call = message.callId ? calls.get(message.callId) : undefined;
       const definition = call ? definitions.get(call.name) : undefined;
       if (message.role !== 'tool' || !call || message.name !== call.name || !definition || message.toolOutcome !== 'ok'

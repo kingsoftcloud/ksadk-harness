@@ -1041,6 +1041,9 @@ for (const mode of ['original policy', 'custom policy', 'RouteMind leadership'])
     finally { ledger.close(); }
   };
   const firstChild = inspectChild();
+  const recovery = ({ configuration }) => [configuration.outputRecoveryPolicy, configuration.outputRestartPolicy,
+    configuration.providerRecoveryPolicy, configuration.rateLimitRetryPolicy];
+  assert.deepEqual(recovery(firstChild), ['response-boundary/v9', 'per-response/v2', 'provider-recovery/v3', 'short-exponential/v2']);
   if (leadership) {
     assert.equal(firstChild.configuration.limits.deadlineAt, deadlineAt - 10_000);
     const [brief] = firstChild.configuration.inputMessages;
@@ -1069,6 +1072,7 @@ for (const mode of ['original policy', 'custom policy', 'RouteMind leadership'])
   assert.equal((await waitFor(status => status.terminal)).phase, 'completed');
   assert.equal((await approve(second.interactionId)).status, 'duplicate');
   assert.equal(readFileSync(join(childRoot, 'child-2.txt'), 'utf8'), 'saved 2');
+  assert.deepEqual(recovery(inspectChild()), recovery(firstChild));
   assert.equal(statSync(firstFile, { bigint: true }).mtimeNs, firstStamp);
   if (leadership) assert.equal(readFileSync(join(workspace, 'child-1.txt'), 'utf8'), 'saved 1');
   else assert.equal(existsSync(join(workspace, 'child-1.txt')), false);
@@ -1324,7 +1328,9 @@ test('new engine Runs freeze the default recent budget and use the bound route i
   assert.equal(override.profile.maxTokensPerImage, 2048);
 });
 
-test('RouteMind compacts on the original endpoint before sending a compatible request to the incoming model', async t => {
+for (const modelName of ['auto', 'glm-5.4']) test(
+  modelName === 'auto' ? 'RouteMind compacts on the original endpoint before sending a compatible request to the incoming model'
+    : 'a fixed model on the same proxy recovers from truncation without consulting RouteMind', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-compaction-'));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace);
@@ -1332,12 +1338,17 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
   writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const runId = 'route-compaction';
+  let selections = 0;
   const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
   const requests = [];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
-    model: { name: 'auto', baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
-    authorize: async () => 'deny', routingTakeover: { async select(id, evidence) {
+    model: { name: modelName, baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
+    authorize: async () => 'deny', routingAdvisor: { enabled: () => modelName !== 'auto',
+      select: async () => { selections++; return null; } },
+    routingTakeover: { async select(id, evidence) {
+      selections++;
+      assert.equal(modelName, 'auto');
       assert.equal(id, runId);
       if (evidence.pureCutoffsWithoutProgress < 2) return null;
       assert.equal(evidence.pureCutoffsWithoutProgress, 2);
@@ -1359,7 +1370,7 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
         finish = 'tool_calls';
         delta = { tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
           function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
-      } else {
+      } else if (modelName === 'auto' || requests.length <= 4) {
         finish = 'length';
         reasoningTokens = 128;
         delta = { reasoning_content: 'Working through the requested reasoning.' };
@@ -1374,13 +1385,20 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
   runtime.start({ runId, objective: 'Read the recorded observations and report a summary.' });
   const snapshot = await runtime.run(runId);
   assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
+  if (modelName !== 'auto') {
+    assert.ok(requests.length >= 5);
+    assert.ok(requests.every(({url, body}) => body.model === modelName && url === baseUrl + '/chat/completions'));
+    assert.ok(!snapshot.executionRoutingTakeover?.active);
+    assert.equal(selections, 0);
+    return;
+  }
   assert.equal(snapshot.executionRoutingTakeover.active.modelId, 'glm-5.3');
   const target = requests.findIndex(row => row.body.model === 'glm-5.3');
   assert.ok(target > 4);
   assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });
 
-for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
+for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
   skip: !['darwin', 'linux'].includes(process.platform),
 }, async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-lead-repair-'));
@@ -1397,7 +1415,7 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
       apiKey: async () => 'fixture-key' }, authorize: async () => assert.fail('Normal durable approvals must stay in the ledger'),
     defaultChildRoles: true,
-    subAgents: [{ name: 'executor', instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
+    subAgents: [{ name: remaining === 120_000 ? 'routemind-executor' : 'executor', instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
       modelProfileId: 'routemind-role:executor|glm-5.3-flash', maxTurns: 4 }],
     async fetchImpl(url, options) {
       if (url.includes('%3Aexecutor/')) {
@@ -1406,7 +1424,8 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
       }
       const request = JSON.parse(options.body);
       const step = ++models;
-      const [name, args] = step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
+      const [name, args] = step === 1 && remaining === 120_000 ? ['read_workspace_file', { path: 'solution.cjs' }]
+        : step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
         : step === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
           : step === 3 ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
           : ['run_command', { command }];
@@ -1455,6 +1474,83 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
   }
   assert.equal(childCalls, 1);
   const events = store.events(scope, 'lead');
+  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length, Number(remaining === 120_000));
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
   assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command').length, Number(remaining >= 25_000));
+});
+
+test('only an Auto binding on the Studio RouteMind gateway admits routing callbacks', async () => {
+  const { studioRouteMindAuto } = await import('../src/native/engine-runtime.mjs');
+  const bound = 'http://127.0.0.1:1234/agentkit/models/bound/v1';
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound }), true);
+  for (const name of ['glm-5.4', 'kimi-k3.1-pro-highspeed', 'deepseek-flash', 'custom-model']) {
+    assert.equal(studioRouteMindAuto({ name, baseUrl: bound }), false);
+  }
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: 'https://example.test/v1' }), false);
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
+});
+
+test('a settled executor patch failing the parent check returns to authorized repair and is verified again', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  const command = 'node --test smoke.test.cjs';
+  writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 1;');
+  writeFileSync(join(workspace, 'smoke.test.cjs'), "require('node:assert/strict').equal(require('./solution.cjs'),42);");
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  let childRunId, parentCalls = 0, childCalls = 0;
+  const write = n => ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = ' + n + ';', overwrite: true }];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
+    model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1', apiKey: async () => 'fixture' },
+    authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
+    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.', tools: ['read_workspace_file', 'write_workspace_file'],
+      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: 4 }],
+    async fetchImpl(url) {
+      const child = url.includes('%3Aexecutor/');
+      let action;
+      if (child) {
+        if (++childCalls === 1) action = ['read_workspace_file', { path: 'solution.cjs' }];
+        else if (childCalls === 2) action = write(2);
+      } else {
+        action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
+          ['native_child_merge', { child_run_id: childRunId }], ['run_command', { command }],
+          ['read_workspace_file', { path: 'solution.cjs' }], write(42), ['run_command', { command }]][parentCalls++];
+        assert.ok(parentCalls <= 6);
+      }
+      const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
+      const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
+        function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : { content: 'Patch available.' };
+      const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+    async callHostVerification(input) {
+      const receipt = input.evidence.calls.find(item => item.call.arguments.command === command
+        && item.workspaceChangeObservation?.status === 'captured' && item.workspaceChangeObservation.revision === input.workspaceRevision
+        && item.content.evidence_incomplete === false);
+      const status = !receipt ? 'blocked' : receipt.content.exit_code === 0 ? 'passed' : 'failed';
+      return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+        status, reason: receipt ? 'acceptance_command_' + status : 'acceptance_command_not_observed', safeSummary: status, evidenceRefs: receipt ? [receipt.eventId] : [] };
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  runtime.start({ runId: 'parent', objective: 'Fix the exported answer.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+    durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
+      verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null } });
+  let result = await runtime.run('parent');
+  const approvals = [];
+  while (result.phase === 'awaiting_interaction' && approvals.length < 8) {
+    const approval = runtime.pendingApproval(result, runtime.load('parent').configuration);
+    if (approval.childRunId) childRunId = approval.childRunId;
+    approvals.push(approval.tool);
+    runtime.submit('parent', { commandId: 'approve-' + approvals.length, kind: 'submit_interaction',
+      payload: { interactionId: approval.interactionId, decision: 'allow' } });
+    result = await runtime.run('parent');
+  }
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls }));
+  assert.deepEqual(approvals, ['write_workspace_file', 'native_child_merge', 'run_command', 'write_workspace_file', 'run_command']);
+  assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
+  const events = runtime.events('parent', 0);
+  assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, 1);
+  assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
+    .map(event => event.payload.content.exit_code), [1, 0]);
 });

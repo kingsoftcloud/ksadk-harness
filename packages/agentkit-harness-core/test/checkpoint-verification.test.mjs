@@ -362,3 +362,55 @@ for (const patchPasses of [false, true]) test(`output recovery hands the current
   } });
   assert.equal((await reopened.runUntilIdle(scope, 'run')).phase, result.phase);
 });
+
+test('reasoning-only cutoff obtains the missing receipt before repair with ample model time', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const check = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Fix the module.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: ['read_workspace_file', 'edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
+    limits: { maxModelCalls: 8, verificationIdleToolCalls: 1 },
+  });
+  const receipts = [], requests = [];
+  let revision = 0;
+  const store = new MemoryRunStore();
+  const kernel = new NativeKernel({ store, owner: 'receipt-recovery', digest, ports: {
+    workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+    tools: { async execute({ call }) {
+      if (call.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
+      if (call.name === 'edit_workspace_file') {
+        revision++;
+        return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['module.js'] };
+      }
+      assert.equal(call.name, 'run_command');
+      assert.equal(call.arguments.command, 'npm test');
+      assert.ok(!receipts.includes(revision));
+      receipts.push(revision);
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision ? 0 : 1 } };
+    } },
+    model: { async generate(request) {
+      requests.push(request);
+      if (requests.length === 1) return call('read_workspace_file');
+      if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
+        textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
+        usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+      if (requests.length === 3) return call('edit_workspace_file');
+      return finish();
+    } },
+    verification: { async verify(request) {
+      const status = receipts.includes(revision) ? revision ? 'passed' : 'failed' : 'not_run';
+      return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+        checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          repairable: status !== 'passed', safeSummary: 'Current command status', evidenceRefs: ['receipt'] }] });
+    } },
+  } });
+  kernel.start(snapshot, config);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
+  assert.deepEqual(receipts, [0, 1]);
+  assert.equal(requests[2].toolChoice, 'required');
+  assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
+});

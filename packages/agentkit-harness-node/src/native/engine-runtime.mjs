@@ -9,7 +9,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
-  resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
+  currentWorkspaceCheckNeedsRepair, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
 
 /** Control tools the kernel adds while a Run executes, beyond those listed in its configuration. */
 const KERNEL_TOOL_NAMES = [FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL];
@@ -110,6 +110,11 @@ export function studioRouteMindGateway(baseUrl) {
   const url = new URL(baseUrl);
   return url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
     && /^\/agentkit\/models\/(?:bound|routemind-balanced%3A[a-zA-Z0-9._-]+%7Cep-[a-zA-Z0-9-]+)\/v1$/i.test(url.pathname);
+}
+
+export function studioRouteMindAuto(model) {
+  return model.name === 'auto' && (model.protocol ?? 'openai-chat') === 'openai-chat'
+    && studioRouteMindGateway(model.baseUrl);
 }
 
 /** Keep visual estimation separate from encoded payload size. Pi uses an
@@ -267,14 +272,15 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   if (windows) privateDirectory(realpathSync(stateDir));
   const startingUrl = new URL(model.baseUrl);
   const studioRolePath = /^\/agentkit\/models\/routemind-role%3A[a-zA-Z0-9._-]+\/v1$/i;
-  const leadership = defaultChildRoles && model.protocol === 'openai-chat'
+  const customRoles = nativeChildRoles({ subAgents });
+  const leadership = customRoles.some(role => /^routemind-role:[a-zA-Z0-9._-]+\|/.test(role.modelProfileId ?? ''))
+    && defaultChildRoles && startingUrl.protocol === 'http:' && model.protocol === 'openai-chat'
     && ['127.0.0.1', '[::1]'].includes(startingUrl.hostname) && studioRolePath.test(startingUrl.pathname);
   const description = admitEngineModel(leadership ? { ...model, compatibilityRule: 'kspmas-gateway' } : model);
   const summaryDescription = summaryModel ? admitEngineModel(summaryModel) : description;
   invariant(!description.input.includes('image') || summaryDescription.input.includes('image'), 'engine_summary_model_images_unsupported');
   invariant(summaryReasoningEffort === undefined || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(summaryReasoningEffort),
     'engine_summary_reasoning_effort_invalid');
-  const customRoles = nativeChildRoles({ subAgents });
   const supportsImages = description.input.includes('image');
   const store = runStore ?? new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const approvalEvidence = request => store.toolApprovalEvidence?.(request.scope, request.runId, request.call.callId)
@@ -372,18 +378,29 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
     const executionTime = maxWallMs === null ? Infinity
       : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
-    if (!run.childRunIds.length && executionTime > 0) return 'waiting_for_child_patch';
+    if (!run.childRunIds.length && executionTime > 0) {
+      // Studio supplies this single bound role only for a selected leadership run.
+      // Allow one planning turn, then dispatch through the ordinary tool journal.
+      if (run.phase === 'preparing_context' && run.usage.modelCalls > 0 && customRoles.length === 1
+        && customRoles[0].name === 'routemind-executor'
+        && !run.messages.some(message => !message.history && message.toolCalls?.some(call => call.name === 'native_delegate'))) {
+        return { kind: 'delegate_executor', role: customRoles[0].name,
+          task: 'Implement the original user goal in the isolated workspace and validate the patch against the requested checks.' };
+      }
+      return 'waiting_for_child_patch';
+    }
     const events = store.events(run.scope, run.runId);
-    if (events.some(leadPatchPublished)) return 'ready';
+    const merged = events.some(leadPatchPublished);
+    if (merged && !currentWorkspaceCheckNeedsRepair(run, configuration)) return 'ready';
     const delegate = events.findLast(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
     const child = run.children.find(item => item.runId === delegate?.payload.content?.child_run_id);
     const failed = child?.state === 'failed' || delegate?.payload.status === 'error'
       && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string';
-    if (failed && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
+    if ((merged || failed) && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
       const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
         && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));
       if (writeAdmitted && executionTime >= 25_000) return 'lead_repair';
-      return 'child_patch_unavailable';
+      return merged ? 'ready' : 'child_patch_unavailable';
     }
     return executionTime <= 0 ? 'child_patch_unavailable' : 'waiting_for_child_patch';
   }
@@ -525,7 +542,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const takeoverPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => {
     // Credentials stay in the authenticated Studio proxy.
     const url = new URL(description.baseUrl);
-    invariant(description.protocol === 'openai-chat' && studioRouteMindGateway(url), 'engine_routing_takeover_unavailable');
+    invariant(studioRouteMindAuto(model) && routingTakeover && routingTakeover.enabled?.(request.runId) !== false,
+      'engine_routing_takeover_unavailable');
     url.pathname = '/agentkit/models/' + encodeURIComponent('routemind-role:' + request.routingModel.profileId) + '/v1';
     return { protocol: 'openai-chat', baseUrl: url.href, apiKey: await model.apiKey(), model: request.routingModel.modelId };
   } });
@@ -546,7 +564,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       const fileWorkspaces = createStudioNativeChildWorkspaces({ workspaceRoot: root, stateDir });
       const commandResource = commands ? childCommandResource({ ...local.binding,
         controls: { ...local.binding.controls, shellPolicy: commandSandbox ?? local.binding.controls.shellPolicy } }) : null;
-      children = await createNativeChildren({ roles, scope, sessionId, store, tools: childTools, fileWorkspaces,
+      children = await createNativeChildren({ roles, scope, sessionId, store, tools: childTools, fileWorkspaces, inheritParentRecovery: true,
         commandResource, isClosed: () => lifetime.signal.aborted, detachSignal: lifetime.signal,
         restrictTools: (tools, parent) => tools.flatMap(tool => {
           if (!childTools.some(definition => definition.name === tool.name)) return [tool];
@@ -639,7 +657,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       return engineUserObservations(store, request.scope, snapshot, { indexes });
     }),
     artifacts, background, ...(children ? { children: children.owner } : {}) };
-  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming, routingAdvisor, routingTakeover, yieldToHost: () => scheduler.yield() });
+  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming,
+    ...(studioRouteMindAuto(model) ? { routingAdvisor, routingTakeover } : {}), yieldToHost: () => scheduler.yield() });
 
   function prepareRun({ runId, objective, conversation, inputImages, hostInstructions = '', hostTools, toolPolicy,
     hostContext, hostHooks, hostVerification, executionPolicy, preset: presetName, maxModelCalls = null,

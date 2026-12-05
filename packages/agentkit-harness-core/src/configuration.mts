@@ -169,9 +169,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     && typeof config.hostRecoveryBinding === 'object' && !Array.isArray(config.hostRecoveryBinding), 'invalid_host_recovery_binding');
   invariant(config.guidancePolicy == null || config.guidancePolicy === 'boundary-guide/v1', 'invalid_guidance_policy');
   invariant(config.inputPolicy === undefined || config.inputPolicy === 'before-first-model/v1', 'invalid_input_policy');
-  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
+  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
   invariant(config.outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(config.outputRestartPolicy)
-    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
+    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
   invariant(config.approvalOutcomePolicy === undefined || config.approvalOutcomePolicy === 'owner-outcome/v1', 'invalid_approval_outcome_policy');
   invariant(config.rateLimitRetryPolicy == null
     || ['short-exponential/v1', 'short-exponential/v2'].includes(config.rateLimitRetryPolicy), 'invalid_rate_limit_retry_policy');

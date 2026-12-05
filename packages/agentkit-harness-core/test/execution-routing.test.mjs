@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { emptyUsage, NativeKernel } from '../dist/index.mjs';
+import { advertisedTools, emptyUsage, NativeKernel } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
@@ -179,6 +179,21 @@ test('a bound failed acceptance can reserve repair steps once, within time and t
   assert.deepEqual(granted.active.receiptKeys, active.receiptKeys);
   assert.equal(routingConfiguration({ ...run, executionRoutingTakeover: granted }, config).limits.maxModelCalls, 12);
   assert.equal(grantRoutingRepair({ ...run, executionRoutingTakeover: granted }, config, 55000), undefined);
+
+  const repairConfig = { ...config, outputRecoveryPolicy: 'response-boundary/v9',
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'edit_workspace_file', readOnly: false }), tool({ name: 'run_command', readOnly: false })] };
+  const repairRun = { ...run, executionRoutingTakeover: granted };
+  const names = state => advertisedTools(state, repairConfig).map(item => item.name);
+  assert.deepEqual(names(repairRun), ['read_workspace_file', 'edit_workspace_file']);
+  const source = { role: 'tool', name: 'read_workspace_file', callId: 'source', toolOutcome: 'ok', content: 'source text' };
+  assert.deepEqual(names({ ...repairRun, messages: [...run.messages, source] }), ['edit_workspace_file']);
+  assert.ok(names({ ...repairRun, messages: [{ ...source, history: true }] }).includes('read_workspace_file'));
+  assert.ok(names({ ...run, messages: [source] }).includes('read_workspace_file'));
+  assert.deepEqual(names({ ...repairRun, workspaceRevision: 'changed', messages: [source] }),
+    names({ ...run, workspaceRevision: 'changed', messages: [source] }));
+  const diagnosticSlot = { ...repairRun, messages: [source], usage: { ...repairRun.usage, modelCalls: 10 } };
+  assert.ok(names(diagnosticSlot).includes('read_workspace_file'));
 
   const exhausted = { ...run, phase: 'paused', resumePhase: 'preparing_context', reason: 'delivery_repair_budget_exhausted',
     usage: { ...run.usage, modelCalls: 12 }, executionRoutingTakeover: granted };

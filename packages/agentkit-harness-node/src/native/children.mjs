@@ -112,7 +112,7 @@ export function nativeChildRoles(spec = {}, { childAllocationPolicy } = {}) {
 
 /** Bind every child to a declared role and its own scoped tool state. */
 export async function createNativeChildren({ roles, scope, sessionId, store, tools, hasSkills, hasMcp, mcpBinding, skillBinding, skillInstructions, workspaceContext, instructionTimeoutRecovery,
-  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools, parentDeliveryReserve }) {
+  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools, parentDeliveryReserve, inheritParentRecovery = false }) {
   if (!roles.length) return null;
   if (workspaceContext !== undefined) {
     validateNativeWorkspaceContext(workspaceContext);
@@ -124,9 +124,9 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
   invariant(toolAdmissionPolicy === undefined || toolAdmissionPolicy === 'discover-before-retry/v1', 'studio_native_child_admission_policy_invalid');
   invariant(toolExecutionPolicy === undefined || toolExecutionPolicy === 'owner-execution/v1', 'studio_native_child_execution_policy_invalid');
   invariant(providerRecoveryPolicy === undefined || ['provider-recovery/v2', 'provider-recovery/v3'].includes(providerRecoveryPolicy ?? ''), 'native_child_provider_recovery_policy_invalid');
-  invariant(outputRecoveryPolicy === undefined || ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(outputRecoveryPolicy), 'studio_native_child_output_policy_invalid');
+  invariant(outputRecoveryPolicy === undefined || ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(outputRecoveryPolicy), 'studio_native_child_output_policy_invalid');
   invariant(outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(outputRestartPolicy)
-    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(outputRecoveryPolicy), 'native_child_output_restart_policy_invalid');
+    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(outputRecoveryPolicy), 'native_child_output_restart_policy_invalid');
   invariant(approvalOutcomePolicy === undefined || approvalOutcomePolicy === 'owner-outcome/v1', 'native_child_approval_outcome_policy_invalid');
   if (conversationPresentation !== undefined) validateConversationPresentation(conversationPresentation);
   invariant(childTaskPolicy === undefined || childTaskPolicy === CHILD_TASK_POLICY, 'studio_native_child_task_policy_invalid');
@@ -182,6 +182,11 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       ...(inheritedSkills ? { skillBinding: structuredClone(skillBinding) } : {}),
       ...(inheritedMcp ? { mcpBinding: structuredClone(mcpBinding) } : {}) });
   }
+  // Existing parents retain the recovery contract in force when admitted.
+  const childRecovery = parent => inheritParentRecovery && parent.outputRecoveryPolicy === 'response-boundary/v9'
+    ? { outputRecoveryPolicy: parent.outputRecoveryPolicy, outputRestartPolicy: parent.outputRestartPolicy,
+        providerRecoveryPolicy: parent.providerRecoveryPolicy, rateLimitRetryPolicy: parent.rateLimitRetryPolicy }
+    : { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy: undefined };
   const childScope = role => ({ ...scope, agentId: `${scope.agentId}:child:${role.name}` });
   const merge = [...bindings.values()].some(binding => binding.isolatedWrite)
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
@@ -195,8 +200,10 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     resolveChild: async request => {
       const role = byName.get(request.role), available = bindings.get(request.role);
       invariant(role && available, 'studio_native_child_role_unbound');
-      const bound = restrictTools ? { ...available, tools: restrictTools(available.tools,
-        store.authority(request.parent.scope, request.parent.runId).configuration) } : available;
+      const parentConfig = inheritParentRecovery || restrictTools
+        ? store.authority(request.parent.scope, request.parent.runId).configuration : {};
+      const { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy } = childRecovery(parentConfig);
+      const bound = restrictTools ? { ...available, tools: restrictTools(available.tools, parentConfig) } : available;
       const args = request.call.arguments;
       const refs = args.media ?? [];
       invariant(Array.isArray(refs) && refs.length <= 20 && refs.every(ref => ref && typeof ref === 'object'
@@ -240,6 +247,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
         ...(conversationPresentation ? { conversationPresentation } : {}),
         ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
         ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
         ...(childPlanPolicy ? { childPlanPolicy } : {}),
@@ -274,6 +282,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(outputRestartPolicy ? { outputRestartPolicy } : {}),
         ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
         ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
         ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
         ...(executionResource ? { backgroundNotificationPolicy: 'completed-before-model/v1' } : {}),
@@ -308,6 +317,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     restoreChild: async ({ identity, configuration, binding }) => {
       const available = bindings.get(binding.role), role = byName.get(binding.role);
       const parent = store.load(binding.parent.scope, binding.parent.runId);
+      const { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy } = childRecovery(parent.configuration);
       const bound = available && restrictTools
         ? { ...available, tools: restrictTools(available.tools, parent.configuration) } : available;
       const call = parent.intents.find(item => item.operationKey === binding.parentOperationKey)?.payload.calls
@@ -333,12 +343,14 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       // Reconstruct the same normalized profile, rather than comparing it to
       // the Host's deliberately partial input and rejecting every live child.
       const profile = bound && configure({ profile: bound.model.profile, contract: configuration.contract,
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         limits: { effectTimeoutMs: configuration.limits.effectTimeoutMs },
         hostBindingDigest: configuration.hostBindingDigest }).profile;
       invariant(bound && role && canonical(configuration.tools) === canonical(bound.tools)
         && configuration.outputRecoveryPolicy === outputRecoveryPolicy
         && configuration.outputRestartPolicy === outputRestartPolicy
         && configuration.approvalOutcomePolicy === approvalOutcomePolicy
+        && (configuration.rateLimitRetryPolicy ?? null) === (rateLimitRetryPolicy ?? null)
         && configuration.providerRecoveryPolicy === providerRecoveryPolicy
         && configuration.toolExecutionPolicy === toolExecutionPolicy
         && configuration.toolAdmissionPolicy === (bound.toolDiscoveryPolicy ? toolAdmissionPolicy : undefined)
@@ -365,6 +377,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
           ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
           ...(conversationPresentation ? { conversationPresentation } : {}),
           ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+          ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
           ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
           ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
           ...(childPlanPolicy ? { childPlanPolicy } : {}),

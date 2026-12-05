@@ -283,7 +283,7 @@ export interface ContextPlanningResult {
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];
   preInputTokens: number; postInputTokens: number; savedTokens: number;
-  trigger?: 'idle' | 'token_pressure'; idleElapsedMs?: number;
+  trigger?: 'idle' | 'token_pressure' | 'reasoning_recovery'; idleElapsedMs?: number;
 }
 export interface ContextSourceDefinition {
   contract: 'agentkit.native-context-source/v1'; sourceId: string; bindingDigest: string;
@@ -347,7 +347,7 @@ export interface RunConfiguration {
   stopHookContinuationLimit: number; delegationDepth: number;
   modelRecoveryPolicy: 'manual' | 'pure-inference/v1';
   guidancePolicy?: 'boundary-guide/v1' | null;
-  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | 'response-boundary/v8' | null;
+  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | 'response-boundary/v8' | 'response-boundary/v9' | null;
   /** Restart allowance belongs to one interrupted response chain. v2 pauses
    * exhausted chains for explicit resume instead of terminating the Run.
    * Legacy Runs retain their frozen accounting and exhaustion behavior. */
@@ -783,7 +783,8 @@ export interface SourceReadBudget {
   counterId: string; tokenizerDigest: string; sourceGroupSize: number;
   maxSourceUnits: number; maxResultUnits: number; maxResultBytes: number;
 }
-export type WorkspaceAcceptanceAdmission = 'ready' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair';
+export type WorkspaceAcceptanceAdmission = 'ready' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair'
+  | { kind: 'delegate_executor'; role: string; task: string };
 
 export interface VerificationPort {
   workspaceAcceptance?(snapshot: RunSnapshot, configuration: RunConfiguration): WorkspaceAcceptanceAdmission;

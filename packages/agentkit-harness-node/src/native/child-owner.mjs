@@ -378,7 +378,12 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const parentDeadline = parentDeliveryReserve && foreground
           ? Math.min(request.childWorkDeadlineAt ?? Infinity, parentLimits.deadlineAt === undefined ? Infinity
             : parentLimits.deadlineAt - Math.max(10_000, parentLimits.finalizationReserveWallMs)) : Infinity;
-        if (Number.isFinite(parentDeadline)) check(now() < parentDeadline, 'child_delivery_window_closed');
+        const workRemaining = parentDeadline - now();
+        if (Number.isFinite(parentDeadline)) check(workRemaining > 0, 'child_delivery_window_closed');
+        // Keep a third of the remaining execution window for lead repair and merge.
+        // Acceptance already has its own reserve beyond parentDeadline.
+        const childDeadline = args.role === 'routemind-executor' && Number.isFinite(parentDeadline)
+          ? parentDeadline - Math.floor(workRemaining / 3) : parentDeadline;
         const source = continuationSource(request);
         const childSessionId = source?.child.snapshot.sessionId ?? runId;
         if (source) {
@@ -403,7 +408,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const childConfiguration = { ...copy(bound.configuration), delegationDepth: request.budget.depth + 1,
           ...(inheritedPlan ? { planModePolicy: CHILD_PLAN_MODE_POLICY, planModeInitialActive: binding.planMode } : {}),
           limits: { ...bound.configuration.limits, maxModelCalls: binding.maxModelCalls, maxToolCalls: binding.maxToolCalls,
-            ...(Number.isFinite(parentDeadline) ? { deadlineAt: Math.min(parentDeadline, bound.configuration.limits.deadlineAt ?? Infinity) } : {}) }, childOwnerBinding: binding };
+            ...(Number.isFinite(parentDeadline) ? { deadlineAt: Math.min(childDeadline, bound.configuration.limits.deadlineAt ?? Infinity) } : {}) }, childOwnerBinding: binding };
         // This is a newly admitted child, not an upgrade of a stored run.
         // Inherited Plan mode adds a required strategy to its own frozen set.
         const modules = childConfiguration.policyModules ?? defaultPolicyBindings(childConfiguration);

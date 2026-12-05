@@ -10,14 +10,14 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptRepairPending } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
 import { prepareChildLifecycle, unsettledChildren } from './child-runtime.mjs';
 import { toolResourceUsage, toolUsageIncomplete } from './tool-resource-usage.mjs';
 import { completeContinuation, outputRecoveryMode, reasoningOnlyCutoff, reasoningStall, reasoningStallRetryTokens, restartContinuation } from './output-recovery.mjs';
-import { responseBoundaryRecovery, responseContinuationPending, responseScopedOutputRestarts } from './response-continuation.mjs';
+import { fullBudgetOutputRecovery, recoveryViewPending, responseBoundaryRecovery, responseContinuationPending, responseScopedOutputRestarts } from './response-continuation.mjs';
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
@@ -91,6 +91,24 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const receiptRepair = (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
+  const activeRoute = snapshot.executionRoutingTakeover?.active;
+  const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
+  if (config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || reservedRepair)
+    && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)) {
+    const hasSource = snapshot.messages.some(message => !message.history && message.role === 'tool'
+      && message.name === 'read_workspace_file' && message.toolOutcome === 'ok');
+    if (recoveryViewPending(snapshot, config) || reservedRepair && (!hasSource || modelRoom(snapshot, config) > 1)) {
+      const actionable = admitted.filter(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file'
+        || tool.readOnly && tool.contextRole === 'workspace_read');
+      if (actionable.length) return actionable;
+    }
+    const edits = admitted.filter(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+    // Prefer the smallest in-place repair after a source read. A subsequent
+    // continuation still admits replacement/creation when a local edit did not work.
+    const local = edits.find(tool => tool.name === 'edit_workspace_file');
+    if (local && snapshot.continuations === 1 && hasSource) return [local];
+    if (edits.length) return edits;
+  }
   return [...admitted, ...(submission ? [submission] : [])];
 }
 export interface PlanCapabilities {
@@ -100,6 +118,12 @@ export interface PlanCapabilities {
 /** Stable declaration is distinct from the per-turn execution admission above. */
 export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
+  const activeRoute = snapshot.executionRoutingTakeover?.active;
+  const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
+  if (config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || reservedRepair)
+    && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)) {
+    return advertisedTools(snapshot, config, policies);
+  }
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
     || policies.forRun(config).review.reviewPending(snapshot)) return discoveryModelTools(snapshot, config, advertisedTools(snapshot, config, policies));
   const submission = finalSubmissionTool(config);
@@ -118,11 +142,12 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
   const childLifecycle = prepareChildLifecycle(snapshot, config);
   if (childLifecycle) return childLifecycle;
   if (capabilities.workspaceAcceptance === 'lead_repair') {
-    return transition(snapshot, { phase: 'preparing_context', candidate: null, verification: null,
+    const failedCheck = currentWorkspaceCheckNeedsRepair(snapshot, config);
+    return transition(snapshot, { phase: 'preparing_context', candidate: null, verification: failedCheck ? snapshot.verification : null,
       reason: null, outcome: null, preparedContext: null, reasoningStallRetry: false,
       context: { ...snapshot.context, routedLeadRepairGoal: snapshot.goalRevision, preparedCursor: null },
       messages: [...snapshot.messages, { role: 'system', kind: 'host_request_guidance',
-        content: 'The host has reassigned the current implementation to you after the delegated executor failed and was settled. Repair the workspace using the available write tools under normal approvals. Run the required acceptance command. Handle this repair directly.' }] },
+        content: 'The host has reassigned the current implementation to you. The delegated work did not deliver a passing patch. Repair the workspace using the available write tools under normal approvals. Run the required acceptance command. Handle this repair directly.' }] },
       [{ kind: 'routing.lead_repair_admitted', payload: { goalRevision: snapshot.goalRevision } }]);
   }
   if (capabilities.workspaceAcceptance === 'child_patch_unavailable') {
@@ -220,6 +245,18 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     }
     const observation = observeExecutionBudget(snapshot, config);
     if (observation) return observation;
+    const delegation = capabilities.workspaceAcceptance;
+    if (!deadlineAcceptance && snapshot.phase === 'preparing_context' && typeof delegation === 'object'
+      && delegation.kind === 'delegate_executor' && snapshot.context.executorScheduledGoal !== snapshot.goalRevision
+      && !snapshot.planMode?.active && !snapshot.pendingTools.length
+      && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'native_delegate' && tool.childBudgetPolicy === 'delegate/v1')) {
+      const call = { callId: 'delegate-' + digest([snapshot.runId, snapshot.goalRevision]).slice(0, 32), name: 'native_delegate',
+        arguments: { role: delegation.role, task: delegation.task } };
+      return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+        context: { ...snapshot.context, executorScheduledGoal: snapshot.goalRevision },
+        messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+      [{ kind: 'routing.executor_scheduled', payload: { callId: call.callId } }]);
+    }
     const recovery = toolErrorRecoveryBoundary(snapshot, config, modelRoom(snapshot, config));
     if (recovery) return recovery;
     if (!deadlineAcceptance && config.profile.operatorGuidancePolicy === 'journaled-system/v1'
@@ -252,11 +289,19 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       && !policies.forRun(config).review.reviewPending(snapshot)) {
       const remainingModelCalls = modelRoom(snapshot, config);
       const reserved = deadlineAcceptance !== null || remainingModelCalls <= config.limits.finalizationReserveModelCalls || wallDeliveryOnly(snapshot, config);
-      const candidate = checkpointCandidate(snapshot, config, digest, reserved);
+      // A reasoning-only response supplies no new observation. For a workspace
+      // delivery, obtain the declared acceptance evidence before asking again.
+      const repair = snapshot.context.repairAcceptancePending;
+      const justRepaired = repair && typeof repair === 'object' && !Array.isArray(repair)
+        && repair.goalRevision === snapshot.goalRevision && repair.toolCall === snapshot.usage.toolCalls;
+      const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || !!justRepaired)
+        && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
+        && workspaceReceiptDeliveryRequested(snapshot, config);
+      const candidate = checkpointCandidate(snapshot, config, digest, reserved || recoveryCheck);
       if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
         [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
       const check = capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
-        && (reserved || remainingModelCalls <= config.limits.verificationReserveModelCalls)
+        && (reserved || recoveryCheck || remainingModelCalls <= config.limits.verificationReserveModelCalls)
         && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
       if (check) return transition(snapshot, { phase: 'executing_tools', pendingTools: [check], preparedContext: null,
         messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [check] }] },
@@ -453,7 +498,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   // errors, malformed calls and context-overflow retries keep this input debt.
   if (snapshot.hookState && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind)
     && (result.toolCalls.length > 0 || result.text.trim())) base.hookState = { ...currentHookState(snapshot), feedback: [] };
-  const fullBudgetRecovery = config.outputRecoveryPolicy === 'response-boundary/v8';
+  const fullBudgetRecovery = fullBudgetOutputRecovery(config);
   const observedThinkingRecovery = fullBudgetRecovery || config.outputRecoveryPolicy === 'response-boundary/v7';
   const adaptiveRecovery = observedThinkingRecovery || config.outputRecoveryPolicy === 'response-boundary/v6';
   const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
@@ -590,7 +635,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       // The last response duration is not the cost of a smaller next action.
       // Admit recovery inside the actual execution window and enforce its
       // deadline when the model call is dispatched.
-      if (timedEmptyCutoff && snapshot.continuations < continuationLimit && config.limits.maxWallMs !== null
+      if (timedEmptyCutoff && config.limits.maxWallMs !== null && (snapshot.continuations < continuationLimit || config.outputRecoveryPolicy === 'response-boundary/v9')
         && timing.elapsedMs + reasoningRecoveryReserve(snapshot, config) >= config.limits.maxWallMs)
         return { ...base, ...exhausted(), reason: snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
           ? 'routing_delivery_time_unavailable' : 'output_recovery_deadline', messages: continuation().messages };
@@ -610,16 +655,34 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (stalled || timedEmptyCutoff) {
         const attemptedBudget = adaptiveRecovery
           ? snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens : config.profile.maxOutputTokens;
+        // Only spend the caller's third continuation on a materially different
+        // request. The context planner must prove that useful input was removed.
+        if (config.outputRecoveryPolicy === 'response-boundary/v9' && resumable && stalled && emptyCutoff
+          && config.contextPolicy?.enabled && snapshot.reasoningStallRetry && snapshot.continuations === 2
+          && config.profile.maxContinuations >= 3 && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision
+          && !responseContinuationPending(snapshot, config) && !finalizationOnly(snapshot, config)
+          && snapshot.messages.some(message => message.role === 'tool' && message.toolOutcome === 'ok')) {
+          return { ...base, phase: 'preparing_context', continuations: 3, reasoningStallRetry: true,
+            context: { ...snapshot.context, preparedCursor: null, reasoningRecoverySourceRefs: [], reasoningRecoveryViewGoal: snapshot.goalRevision },
+            messages: [...snapshot.messages, { role: 'user', kind: 'output_limit_reasoning_observation',
+              content: 'Earlier source reads may appear as previews. Use the recorded failure and fix one concrete part of the implementation. If an exact excerpt is missing, read just that range. Keep the original task scope and reuse command receipts.' }] };
+        }
         if (fullBudgetRecovery ? snapshot.continuations >= Math.min(continuationLimit, 2)
           : snapshot.reasoningStallRetry || snapshot.continuations >= continuationLimit
             || reasoningStallRetryTokens(attemptedBudget) >= attemptedBudget)
           return { ...base, ...exhausted(), messages: snapshot.messages };
         const suffix = responseContinuationPending(snapshot, config);
-        const messages: Message[] = fullBudgetRecovery && snapshot.reasoningStallRetry ? snapshot.messages
+        const repeat = snapshot.reasoningStallRetry && fullBudgetRecovery;
+        const focusedAction = repeat && config.outputRecoveryPolicy === 'response-boundary/v9' && !suffix;
+        const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
+          kind: 'output_limit_reasoning_observation',
+          content: 'Two responses have used the output budget without producing an action. Work on just one part of the original request in this response. Use the latest committed observations. If you already read the target and a repair is due, emit a small localized edit within the requested scope now. If essential evidence is missing, request only that evidence. For an answer-only task give the first concrete answer now.' }] : repeat ? snapshot.messages
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'
-              : timedEmptyCutoff
+              : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
+                ? 'Use the failure already recorded for this workspace. Apply one small correction to the requested implementation now, using the exact source you read. Preserve the user’s edit scope. Do not create diagnostic scripts or change the acceptance checks. The host will verify the resulting revision.'
+                : timedEmptyCutoff
                 ? 'The previous response spent its output budget without taking action. Start from the last committed state. Take only the next concrete step now and finish its tool arguments. If an existing check failed, use its evidence to repair the workspace before checking again. Leave completed commands untouched. If the task needs no tool, provide the answer directly.'
                 : snapshot.executionRoutingTakeover?.active
                   ? 'Start with one executable step toward the first unmet requirement. Use the retained evidence and make one tool call now. Leave the rest for later.'
@@ -743,6 +806,9 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     if (result.workspaceChangedPaths?.length || workspaceChangeUnobserved(result)) {
       updated.workspaceDirtySinceCheckpoint = true;
       updated.lastWorkspaceMutationToolCall = updated.usage.toolCalls;
+      if (config.outputRecoveryPolicy === 'response-boundary/v9' && result.status === 'ok'
+        && (call.name === 'edit_workspace_file' || call.name === 'write_workspace_file') && workspaceReceiptRepairPending(snapshot, config))
+        updated.context = { ...updated.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision, toolCall: updated.usage.toolCalls } };
     }
     if (workspaceChange) {
       updated.workspaceRevision = workspaceChange.revision;

@@ -18,7 +18,7 @@ import { currentInstructionContribution, hostInstructionContribution } from './c
 import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
-import { boundWorkspaceReceiptDelivery } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair } from './verification.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -327,6 +327,23 @@ function recoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs: strin
     const path = call?.arguments.path;
     if (!call || call === calls[0] || typeof path !== 'string' || !path || snapshot.goal.includes(path)) continue;
     selected.add(refs[index]!);
+  }
+  return selected;
+}
+function scopedRecoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs: string[], path: string): Set<string> {
+  const selected = new Set<string>();
+  for (const [start, ...results] of groups) {
+    const calls = snapshot.messages[start!]!.toolCalls;
+    if (!calls?.length) continue;
+    for (const index of results) {
+      const call = calls.find(item => item.callId === snapshot.messages[index]!.callId);
+      const requested = call?.arguments.path;
+      if (call?.name !== 'read_workspace_file' || typeof requested !== 'string') continue;
+      const source = requested.replace(/^\.\//, '');
+      if (source === path || snapshot.goal.includes(source) || source.includes('\\')
+        || source.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      selected.add(refs[index]!);
+    }
   }
   return selected;
 }
@@ -762,22 +779,29 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
       retainScopedSupport ? counters.confirmReadViews : undefined);
   const firstRecoveryView = recoveryViewPending(snapshot, config);
+  const repairPath = config.hostVerification?.workspaceScopePath;
+  const scopedFirstRecovery = policy.enabled && snapshot.reasoningStallRetry === true && snapshot.continuations === 1
+    && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision && repairPath
+    && canRequestReasoningRepair(snapshot, config, tools) ? repairPath : undefined;
   const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
   const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision
     && Array.isArray(savedRefs) ? new Set(savedRefs.filter((ref): ref is string => typeof ref === 'string')) : undefined;
-  if (!forceCompaction && !handoff && !state.compaction && (firstRecoveryView || retainedSourceRefs?.size)) {
+  if (!forceCompaction && !handoff && !state.compaction && (firstRecoveryView || scopedFirstRecovery || retainedSourceRefs?.size)) {
     const sources = config.tools.filter(tool => tool.readOnly &&
       ['workspace_read', 'workspace_search', 'workspace_list'].includes(tool.contextRole));
+    const selectedRefs = retainedSourceRefs ?? (scopedFirstRecovery
+      ? scopedRecoveryReadRefs(snapshot, groups, refs, scopedFirstRecovery) : recoveryReadRefs(snapshot, groups, refs, sources));
     const projected = projectOldToolResults(snapshot.messages, refs, groups, sources,
-      mandatoryIndexes(snapshot, groups, config), 0, digest, 2000, retainedSourceRefs ?? recoveryReadRefs(snapshot, groups, refs, sources));
+      mandatoryIndexes(snapshot, groups, config), 0, digest, 2000, selectedRefs);
     if (projected.clearedIndexes.length) {
       const focused = withSummary(indexes.map(index => projected.messages[index]!), state.history?.summary ?? '', continuity, contributions);
       const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
-      if (canSend(post) && (firstRecoveryView || post < (contextWindow - outputReserve) * policy.triggerRatio) && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
+      if (canSend(post) && (firstRecoveryView || scopedFirstRecovery || post < (contextWindow - outputReserve) * policy.triggerRatio)
+        && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
         acceptedPruning = { sourceMessageRefs: projected.clearedIndexes.map(index => refs[index]!),
           toolCallIds: projected.clearedCallIds, preInputTokens: counted, postInputTokens: post,
           savedTokens: counted - post, trigger: 'reasoning_recovery' };
-        return result('ready', 'reasoning_recovery_source_previews', focused,
+        return result('ready', scopedFirstRecovery ? 'reasoning_recovery_scoped_source_previews' : 'reasoning_recovery_source_previews', focused,
           { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
       }
     }

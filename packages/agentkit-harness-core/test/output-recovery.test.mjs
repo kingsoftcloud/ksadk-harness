@@ -935,6 +935,52 @@ test(`a third reasoning recovery requires a measured reduction in reusable sourc
   assert.equal(reduceModel(snapshot, result, { ...config, profile: { ...config.profile, maxContinuations: 2 } }, 120_000, 0, digest).phase, 'paused');
 });
 
+test('the first scoped repair retry previews old support reads and preserves the target and check receipt', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Repair src/target.js using spec/users.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'src/target.js' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+    contextPolicy: { tokenizerId: 'counter', tokenizerDigest: 'counter/v1', enabled: true, triggerRatio: .8,
+      targetRatio: .5, summaryMaxTokens: 80, maxCompactions: null, maxCompactionsWithoutProgress: 3,
+      minModelTurnsBetween: 0, maxSummaryRetries: 1 },
+  });
+  snapshot.workspaceRevision = snapshot.checkpointWorkspaceRevision = 'v1';
+  snapshot.verification = { status: 'failed', workspaceDependency: 'required', workspaceRevision: 'v1',
+    contractRevision: config.contract.revision, checks: [{ id: 'test', verifierId: verifierRef, status: 'failed', repairable: true,
+      verificationMethod: 'deterministic', evidenceRefs: ['failed-check'], safeSummary: 'Expected 14; received 4.' }] };
+  const reads = ['support.js', './src/target.js', 'spec/users.js'].map(path => ({ callId: path, name: 'read_workspace_file', arguments: { path } }));
+  const source = path => (path + '\n').repeat(600);
+  const check = { callId: 'failed-check', name: 'run_command', arguments: { command: 'npm test' } };
+  snapshot.messages.push({ role: 'assistant', content: '', toolCalls: reads },
+    ...reads.map(call => ({ role: 'tool', name: call.name, callId: call.callId, toolOutcome: 'ok', content: source(call.callId) })),
+    { role: 'assistant', content: '', toolCalls: [check] },
+    { role: 'tool', name: check.name, callId: check.callId, toolOutcome: 'ok', content: 'Exit 1: expected 14; received 4.' });
+  const before = structuredClone(snapshot);
+  const cutoff = response('', 'output_limit', { usageReported: true, textCommitVersion: 'provider-finished-text/v1',
+    outputBoundary: 'no-visible-output/v1', usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } });
+  const retry = { ...snapshot, ...reduceModel(snapshot, cutoff, config, 50_000, 0, digest) };
+  assert.equal(retry.continuations, 1);
+  const counters = { countRequest: async messages => Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4),
+    countText: async text => Math.ceil(text.length / 4) };
+  const normal = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(normal.toolResultPruning, undefined);
+  const plan = await planNativeContext(retry, config, config.tools, counters, digest, false, true);
+  assert.equal(plan.action, 'ready');
+  assert.equal(plan.reason, 'reasoning_recovery_scoped_source_previews');
+  assert.deepEqual(plan.toolResultPruning.toolCallIds, ['support.js']);
+  assert.ok(plan.toolResultPruning.savedTokens >= 256);
+  for (const path of ['./src/target.js', 'spec/users.js'])
+    assert.equal(plan.messages.find(message => message.callId === path).content, source(path));
+  assert.equal(plan.messages.find(message => message.callId === check.callId).content, 'Exit 1: expected 14; received 4.');
+  assert.equal(plan.admission.maxOutputTokens, normal.admission.maxOutputTokens);
+  assert.deepEqual(snapshot, before);
+});
+
 test('spent parallel reads retain the first file and explicit task paths; a new read remains available in full', async () => {
   const { config, snapshot } = fixture({
     outputRecoveryPolicy: 'response-boundary/v9',

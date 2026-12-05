@@ -1303,8 +1303,10 @@ export class NativeKernel {
                 admission: result.admission,
                 ...(result.toolResultPruning ? { toolResultPruning: result.toolResultPruning } : {}),
                 ...(configuration.contextSources.length ? { sourceFence: executionFence } : {}) };
-              if (result.toolResultPruning?.trigger === 'reasoning_recovery' && recoveryViewPending(snapshot, configuration)) {
-                changes.context = { ...changes.context, reasoningRecoverySourceRefs: result.toolResultPruning.sourceMessageRefs };
+              if (result.toolResultPruning?.trigger === 'reasoning_recovery'
+                && (result.reason === 'reasoning_recovery_scoped_source_previews' || recoveryViewPending(snapshot, configuration))) {
+                changes.context = { ...changes.context, reasoningRecoveryViewGoal: snapshot.goalRevision,
+                  reasoningRecoverySourceRefs: result.toolResultPruning.sourceMessageRefs };
               }
               assertHookFeedbackRetained(snapshot, changes.preparedContext.messages);
               assertGuidanceRetained(snapshot, changes.preparedContext.messages);

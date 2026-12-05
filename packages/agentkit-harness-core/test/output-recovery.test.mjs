@@ -71,14 +71,18 @@ test('v3 cold reopen retains unfinished work, tools and the original single-effe
   assert.equal(result.finalText, 'The implementation was written after recovery.');
 });
 
-test('sealed unmetered Chat thinking focuses local continuation without spending a takeover or replaying a tool', async t => {
+for (const wire of ['streamed', 'buffered'])
+test(`sealed unmetered Chat thinking focuses local continuation without spending a takeover or replaying a tool (${wire})`, async t => {
   const cutoff = [
     { choices: [{ index: 0, delta: { reasoning_content: 'Reviewing the state.' }, finish_reason: null }] },
     { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
   ].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
   const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: 'openai-chat',
     baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'external-reasoner' }),
-  fetchImpl: async () => new Response(cutoff, { headers: { 'content-type': 'text/event-stream' } }) });
+  fetchImpl: async () => wire === 'streamed'
+    ? new Response(cutoff, { headers: { 'content-type': 'text/event-stream' } })
+    : Response.json({ choices: [{ index: 0, finish_reason: 'length',
+      message: { role: 'assistant', content: null, reasoning_content: 'Reviewing the state.' } }] }) });
   let calls = 0, executed = 0, observed, continuation;
   const run = setup(t, { sqlite: true, options: {
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',

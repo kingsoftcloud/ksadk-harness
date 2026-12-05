@@ -266,7 +266,7 @@ export function parseOpenAIBuffered(bodyText, request, { captureReplay = false, 
       failureKind: 'incomplete_response', reasoning: '', captureReplay,
     });
   }
-  const reasoning = captureReplay || onThinking ? chatReasoning(message) : '';
+  const reasoning = chatReasoning(message, captureReplay || Boolean(onThinking));
   const result = finalizeResult({
     kind: null, text, toolCalls: calls, reportedUsage, request, finishReason: finish,
     streamComplete: true, reasoning, captureReplay,
@@ -339,13 +339,19 @@ function chatRefusal(value) {
   return value.length > 0;
 }
 
-function chatReasoning(message) {
+function chatReasoning(message, strict = true) {
   const native = message.reasoning_content;
   const alias = message.reasoning;
   for (const value of [native, alias]) {
-    if (value != null && typeof value !== 'string') throw new ProtocolError('invalid private reasoning field', 'delta_invalid');
+    if (value != null && typeof value !== 'string') {
+      if (!strict) return '';
+      throw new ProtocolError('invalid private reasoning field', 'delta_invalid');
+    }
   }
-  if (native && alias && native !== alias) throw new ProtocolError('conflicting private reasoning fields', 'delta_invalid');
+  if (native && alias && native !== alias) {
+    if (!strict) return '';
+    throw new ProtocolError('conflicting private reasoning fields', 'delta_invalid');
+  }
   return native || alias || '';
 }
 

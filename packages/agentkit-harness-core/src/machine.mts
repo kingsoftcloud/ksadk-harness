@@ -235,7 +235,7 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     if (edit && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
       && recoveryEditPaths(snapshot).includes(scopedRepairPath))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
-    if (edit && snapshot.reasoningStallRetry && snapshot.continuations === 1)
+    if (edit && snapshot.reasoningStallRetry && snapshot.continuations > 0 && snapshot.continuations <= 2)
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
     if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
@@ -700,7 +700,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     || sealedUnmeteredThinking;
   const truncatedToolArguments = config.outputRecoveryPolicy === 'response-boundary/v9'
     && result.outputBoundary === 'tool-call/v1' && result.toolCalls.length === 0;
-  const scopedToolRecovery = truncatedToolArguments && snapshot.continuations === 0
+  const scopedToolRecovery = truncatedToolArguments && snapshot.continuations < 2
     && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
     ? currentScopedRepairPath(snapshot, config) : undefined;
   const toolFragmentOnly = truncatedToolArguments && (!result.text.trim() || !!scopedToolRecovery);
@@ -937,10 +937,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const suffix = responseContinuationPending(snapshot, config);
         const repeat = snapshot.reasoningStallRetry && fullBudgetRecovery;
         const focusedAction = repeat && config.outputRecoveryPolicy === 'response-boundary/v9' && !suffix;
+        const repeatRepairPath = focusedAction ? currentScopedRepairPath(snapshot, config) : undefined;
         const executorTarget = !repeat && firstScopedEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
         const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
           kind: 'output_limit_reasoning_observation',
-          content: 'Two responses have used the output budget without producing an action. Work on just one part of the original request in this response. Use the latest committed observations. If you already read the target and a repair is due, emit a small localized edit within the requested scope now. If essential evidence is missing, request only that evidence. For an answer-only task give the first concrete answer now.' }] : repeat ? snapshot.messages
+          content: repeatRepairPath
+            ? 'Use the latest required check result and make one small in-place edit in ' + JSON.stringify(repeatRepairPath)
+              + '. Finish its arguments in this response. If the exact source is missing, read only the required range. The host will check the new revision.'
+            : 'Two responses have used the output budget without producing an action. Work on just one part of the original request in this response. Use the latest committed observations. If you already read the target and a repair is due, emit a small localized edit within the requested scope now. If essential evidence is missing, request only that evidence. For an answer-only task give the first concrete answer now.' }] : repeat ? snapshot.messages
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'

@@ -867,6 +867,44 @@ test('a repair stays due for acceptance after later non-mutating receipts in the
     context: { ...edited.context, workspaceCursor: `${snapshot.goalRevision}:10:16:` } }).snapshot.phase, 'verifying');
 });
 
+test('a scoped verification repair stays focused through a second cutoff', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    tools: [tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'write_workspace_file', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'read_command_output' }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+  });
+  const repair = { ...snapshot, goal: objective, reasoningStallRetry: true, continuations: 1,
+    context: { reasoningRepairGoalRevision: snapshot.goalRevision }, workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
+    verification: { status: 'failed', contractRevision: config.contract.revision, workspaceDependency: 'required', workspaceRevision: 'v1',
+      checks: [{ status: 'failed', repairable: true, verificationMethod: 'deterministic', verifierId: verifierRef, evidenceRefs: ['receipt'] }] } };
+  for (const hasToolFragment of [false, true]) {
+    const result = { ...finish(), kind: 'output_limit', text: hasToolFragment ? 'I will edit the implementation.' : '',
+      textCommitVersion: 'provider-finished-text/v1', outputBoundary: hasToolFragment ? 'tool-call/v1' : 'no-visible-output/v1',
+      usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: hasToolFragment ? 7800 : 8192 } };
+    const changes = reduceModel(repair, result, config, 0, 0, digest);
+    const next = { ...repair, ...changes };
+    assert.equal(next.phase, 'preparing_context');
+    assert.equal(next.continuations, 2);
+    assert.equal(next.reasoningStallRetry, true);
+    assert.deepEqual(next.pendingTools, []);
+    assert.match(next.messages.at(-1).content, /small in-place edit in "module\.js"/);
+    assert.equal(next.verification, repair.verification);
+    const catalog = modelToolCatalog(next, config);
+    assert.deepEqual(catalog.map(item => item.name), ['edit_workspace_file', 'read_workspace_file']);
+    assert.deepEqual(catalog[0].parameters.properties.path.enum, ['module.js']);
+    const stale = { ...next, workspaceRevision: 'new-revision' };
+    assert.ok(modelToolCatalog(stale, config).some(item => item.name === 'run_command'));
+    assert.equal(reduceModel(next, result, config, 0, 0, digest).phase, 'paused');
+  }
+});
+
 test('after a stalled repair reads the named source, only its next inference focuses on editing', () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';

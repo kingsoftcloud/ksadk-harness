@@ -922,10 +922,10 @@ export class NativeKernel {
       && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
       && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
     const takeover = snapshot.executionRoutingTakeover, routing = takeover?.active;
-    const returnLimits = intent.kind === 'model' && intent.payload.purpose === 'compaction'
-      && takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault ? takeover.pending.limits : undefined;
-    const returnReserve = returnLimits?.firstActionMs
-      ? returnLimits.firstActionMs + Math.max(returnLimits.deliveryReserveMs ?? 0, reserve) : 0;
+    const pendingSummary = intent.kind === 'model' && intent.payload.purpose === 'compaction' ? takeover?.pending : undefined;
+    const summaryLimits = pendingSummary?.limits;
+    const summaryReserve = summaryLimits?.firstActionMs
+      ? summaryLimits.firstActionMs + Math.max(summaryLimits.deliveryReserveMs ?? 0, reserve) : 0;
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
@@ -935,8 +935,8 @@ export class NativeKernel {
     const allowWorkspaceRepair = taskRecovery ? workspaceRepairCanUseReserve(snapshot, configuration)
       : workspaceRepairInDeliveryWindow(snapshot, configuration);
     const normalReserve = (handoff || taskRecovery) && !allowWorkspaceRepair ? reserve : 0;
-    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve, returnReserve));
-    const boundaryCode = () => returnReserve > 0 ? 'routing_return_summary_time_unavailable'
+    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve, summaryReserve));
+    const boundaryCode = () => summaryReserve > 0 ? 'routing_summary_time_unavailable'
       : routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
       : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'
         : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
@@ -1034,13 +1034,29 @@ export class NativeKernel {
         case 'model': {
           if (intent.payload.purpose === 'compaction') {
             const result = validateModelResult(raw as unknown as ModelResult);
+            const now = this.now();
             changes = reduceContextModel(snapshot, result, configuration,
-              addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }), this.now(), this.random());
+              addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }), now, this.random());
             if (result.failureDiagnostic || snapshot.diagnostics.lastModelFailure) changes.diagnostics = {
               ...(changes.diagnostics ?? snapshot.diagnostics),
               lastModelFailure: result.failureDiagnostic ? objectValue(result.failureDiagnostic) : null,
             };
             if (result.failureDiagnostic) facts.push({ kind: 'model.failure_observed', payload: objectValue(result.failureDiagnostic) });
+            const summaryAttempts = changes.contextState?.compaction?.providerErrors ?? 0;
+            const retryAt = changes.retryNotBefore ?? 0;
+            const retryDelay = Math.max(0, retryAt - now);
+            if (summaryLimits && result.kind === 'provider_retryable_error' && result.failureDiagnostic?.httpStatus === 429
+              && (summaryAttempts >= 2 || changes.phase === 'paused' || this.monotonicNow() + retryDelay >= wallBoundary())) {
+              // A handoff is optional. A second throttle ends its summary work;
+              // the previous executor continues against its existing checkpoint.
+              // For an outbound handoff, preserve the source's provider cooldown.
+              changes = { ...changes, ...abortRoutingCompaction(snapshot),
+                ...(pendingSummary?.returnToDefault ? { providerRetryNotBefore: snapshot.providerRetryNotBefore ?? 0 }
+                  : { retryNotBefore: retryAt }) };
+              facts.push({ kind: pendingSummary?.returnToDefault ? 'routing.return_deferred' : 'routing.takeover_deferred',
+                payload: { reason: 'summary_rate_limited', attempt: summaryAttempts,
+                  ...(retryAt > now && !pendingSummary?.returnToDefault ? { retryAt: Math.ceil(retryAt) } : {}) } });
+            }
             if (changes.phase === 'paused' && changes.reason === 'provider_unavailable')
               facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason,
                 retryAt: Math.ceil(changes.retryNotBefore ?? 0),
@@ -1049,7 +1065,8 @@ export class NativeKernel {
               messageCursor: snapshot.messages.length, usageReported: result.usageReported !== false,
               proposalAvailable: !!changes.contextState?.compaction?.proposal } });
             if (changes.phase !== 'paused' && typeof changes.retryNotBefore === 'number' && changes.retryNotBefore > 0)
-              facts.push({ kind: 'model.retry_scheduled', payload: { retryAt: Math.ceil(changes.retryNotBefore), purpose: 'compaction',
+              facts.push({ kind: 'model.retry_scheduled', payload: { retryAt: Math.ceil(changes.retryNotBefore),
+                purpose: changes.phase === 'compacting' ? 'compaction' : 'task',
                 attempt: result.kind === 'provider_retryable_error' ? changes.contextState?.compaction?.providerErrors ?? 1
                   : changes.contextState?.compaction?.errors ?? 1,
                 ...(result.failureDiagnostic ? { failure: objectValue(result.failureDiagnostic) } : {}) } });
@@ -1451,10 +1468,10 @@ export class NativeKernel {
           phase: intent.payload.purpose === 'compaction' ? 'compacting' : 'preparing_context',
           diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
         facts.push({ kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey } });
-      } else if (code === 'routing_return_summary_time_unavailable' && intent.kind === 'model') {
+      } else if (code === 'routing_summary_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
-        facts.push({ kind: 'routing.return_deferred', payload: { reason: code } });
+        facts.push({ kind: pendingSummary?.returnToDefault ? 'routing.return_deferred' : 'routing.takeover_deferred', payload: { reason: code } });
       } else if (code === 'routing_delivery_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',

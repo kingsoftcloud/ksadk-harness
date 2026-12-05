@@ -1408,8 +1408,10 @@ test('new engine Runs freeze the default recent budget and use the bound route i
   assert.equal(override.profile.maxTokensPerImage, 2048);
 });
 
-for (const modelName of ['auto', 'glm-5.4']) test(
-  modelName === 'auto' ? 'RouteMind compacts on the original endpoint before sending a compatible request to the incoming model'
+for (const [modelName, throttleSummary] of [['auto', false], ['auto', 'repeat'], ['auto', 'beyond-window'], ['glm-5.4', false]]) test(
+  throttleSummary === 'beyond-window' ? 'RouteMind defers a summary whose Retry-After exceeds the repair window'
+    : throttleSummary ? 'RouteMind defers a repeatedly throttled takeover summary and continues on the source endpoint'
+    : modelName === 'auto' ? 'RouteMind compacts on the original endpoint before sending a compatible request to the incoming model'
     : 'a fixed model on the same proxy recovers from truncation without consulting RouteMind', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-compaction-'));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
@@ -1418,7 +1420,7 @@ for (const modelName of ['auto', 'glm-5.4']) test(
   writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const runId = 'route-compaction';
-  let selections = 0;
+  let selections = 0, summaries = 0;
   const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
   const requests = [];
@@ -1432,10 +1434,13 @@ for (const modelName of ['auto', 'glm-5.4']) test(
       assert.equal(id, runId);
       if (evidence.pureCutoffsWithoutProgress < 2) return null;
       assert.equal(evidence.pureCutoffsWithoutProgress, 2);
-      return { modelId: 'glm-5.3', profileId: 'glm-production' };
+      return { modelId: 'glm-5.3', profileId: 'glm-production', ...(throttleSummary ? { limits: {
+        contextWindow: 128000, maxInputTokens: 80000, maxOutputTokens: 128,
+        maxModelCalls: 6, firstActionMs: 1000, deliveryReserveMs: 2000,
+      } } : {}) };
     } }, fetchImpl: async (url, request) => {
       const body = JSON.parse(request.body);
-      requests.push({ url, body });
+      requests.push({ url, body, observedAt: Date.now() });
       let finish = 'stop', delta = { content: 'The verification task is finished.' }, reasoningTokens = 0;
       if (body.model === 'glm-5.3') {
         assert.match(url, /routemind-role%3Aglm-production\/v1\//);
@@ -1444,13 +1449,17 @@ for (const modelName of ['auto', 'glm-5.4']) test(
         assert.ok(store.events(scope, runId).some(event => event.kind === 'routing.takeover_activated'));
       } else if (!body.tools?.length) {
         assert.equal(url, baseUrl + '/chat/completions');
+        summaries++;
+        if (throttleSummary) return Response.json({ error: { code: 'rate_limit_error', message: 'Fixture throttle' } },
+          { status: 429, headers: { 'retry-after': throttleSummary === 'beyond-window' ? '60' : '1' } });
         delta = { content: JSON.stringify({ objective: ['Summarize notes'], constraints: [], completed: [], pending: [],
           evidence: ['Observations retained across compaction.'], failures: [], artifacts: [], nextSteps: [] }) };
       } else if (requests.length <= 2) {
         finish = 'tool_calls';
-        delta = { tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
+        delta = { ...(throttleSummary ? { content: 'Read the file before interpreting the recorded observation. '.repeat(18) } : {}),
+          tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
           function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
-      } else if (modelName === 'auto' || requests.length <= 4) {
+      } else if (modelName === 'auto' && !throttleSummary || requests.length <= 4) {
         finish = 'length';
         reasoningTokens = 128;
         delta = { reasoning_content: 'Working through the requested reasoning.' };
@@ -1462,14 +1471,36 @@ for (const modelName of ['auto', 'glm-5.4']) test(
         { headers: { 'content-type': 'text/event-stream' } });
     } });
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
-  runtime.start({ runId, objective: 'Read the recorded observations and report a summary.' });
+  runtime.start({ runId, objective: 'Read the recorded observations and report a summary.',
+    ...(throttleSummary === 'beyond-window' ? { executionPolicy: {
+      contract: 'agentkit.engine-execution-policy/v1', strategy: 'direct', maxWallMs: 30_000, maxToolCalls: null, maxModelCalls: null,
+    } } : {}) });
   const snapshot = await runtime.run(runId);
-  assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
+  assert.equal(snapshot.phase, throttleSummary === 'beyond-window' ? 'paused' : 'completed',
+    JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
   if (modelName !== 'auto') {
     assert.ok(requests.length >= 5);
     assert.ok(requests.every(({url, body}) => body.model === modelName && url === baseUrl + '/chat/completions'));
     assert.ok(!snapshot.executionRoutingTakeover?.active);
     assert.equal(selections, 0);
+    return;
+  }
+  if (throttleSummary) {
+    const events = store.events(scope, runId);
+    const deferrals = events.filter(event => event.kind === 'routing.takeover_deferred' && event.payload.reason === 'summary_rate_limited');
+    assert.equal(deferrals.length, 1);
+    const expectedAttempts = throttleSummary === 'beyond-window' ? 1 : 2;
+    assert.equal(deferrals[0].payload.attempt, expectedAttempts);
+    assert.equal(summaries, expectedAttempts);
+    assert.ok(requests.every(({ url }) => url === baseUrl + '/chat/completions'));
+    if (throttleSummary === 'beyond-window') {
+      assert.equal(snapshot.reason, 'provider_unavailable');
+      assert.equal(snapshot.providerRetryNotBefore, deferrals[0].payload.retryAt);
+      assert.ok(!requests.at(-1).body.tools?.length);
+    } else assert.ok(requests.at(-1).observedAt >= deferrals[0].payload.retryAt);
+    assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'read_workspace_file').length, 2);
+    assert.equal(snapshot.executionRoutingTakeover.active, undefined);
+    assert.equal(snapshot.executionRoutingTakeover.pending, undefined);
     return;
   }
   assert.equal(snapshot.executionRoutingTakeover.active.modelId, 'glm-5.3');

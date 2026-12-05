@@ -134,6 +134,31 @@ export function validateSingleEditRequest(oldText, relative) {
   return null;
 }
 
+/** The range is in the same line coordinates as read_workspace_file. Resolve
+ * it only against the retained read state and the exact file it observed. */
+export function replaceObservedLines(text, relative, args, state) {
+  const { line_range: range, new_text: replacement } = args;
+  const failure = (error_type, error_message, suggested_action) => ({ ok: false, path: relative, error_type, error_message,
+    executed: false, ...(suggested_action ? { suggested_action } : {}) });
+  const start = range?.start_line, end = range?.end_line;
+  if (Object.hasOwn(args, 'old_text') || args.replace_all || args.expected_replacements != null && args.expected_replacements !== 1
+    || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start
+    || typeof range.source_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(range.source_sha256) || typeof replacement !== 'string')
+    return failure('invalid_line_edit', 'Use one inclusive line_range with its read source_sha256 and new_text.');
+  if (range.source_sha256 !== state.contentSha256)
+    return failure('file_modified_since_read', 'The line range names a different source revision.', 'Read this file again before editing.');
+  if (end > state.totalLines || state.partial && !state.observedRanges?.some(([first, last]) => first <= start && last >= end))
+    return failure('read_range_not_observed', 'The requested lines were not all returned by a read of this revision.',
+      'Read the complete target range before editing.');
+  const lines = splitKeepends(text);
+  const separator = lines[end - 1]?.match(LINE_SPLIT_END)?.[0] ?? '';
+  const middle = replacement.replace(/\r\n|\r|\n/g, separator || '\n');
+  const updated = lines.slice(0, start - 1).join('') + middle
+    + (middle && separator && !LINE_SPLIT_END.test(middle) ? separator : '') + lines.slice(end).join('');
+  if (updated === text) return failure('no_change', 'The replacement leaves the file unchanged.');
+  return { ok: true, updated, replacements: 1, used_quote_normalization: false, match_strategy: 'read_line_range', match_candidate_count: 1 };
+}
+
 const QUOTE_MAP = { '“': '"', '”': '"', '„': '"', '‘': "'", '’': "'", '‚': "'" };
 const SMART_TO_ASCII = { '"': '“', "'": '‘' };
 

@@ -42,7 +42,7 @@ import {
 } from './workspace-paths.mjs';
 import {
   applySingleEdit, buildDiff, changeCounts, diffLineCount, readWorkspaceText,
-  splitlines, validateReadState, validateSingleEditRequest,
+  replaceObservedLines, splitlines, validateReadState, validateSingleEditRequest,
 } from './workspace-editing.mjs';
 import {
   WorkspaceStateStore, argumentsDigest, makeReadState, serializeReadState, deserializeReadState,
@@ -524,13 +524,14 @@ export function createNativeWorkspaceTools({
 
   function editWorkspaceFile(args, { preparedEdit } = {}) {
     const path = String(args.path ?? '');
+    const byLineRange = Object.hasOwn(args, 'line_range');
     const oldText = args.old_text;
     const newText = args.new_text;
     const expectedReplacements = Number(args.expected_replacements ?? 1);
     const replaceAll = Boolean(args.replace_all);
     const target = resolvePath(path);
     const rel = relativeOf(target);
-    const requestError = preparedEdit?.emptyOldText ? null : validateSingleEditRequest(oldText, rel);
+    const requestError = preparedEdit?.emptyOldText || byLineRange ? null : validateSingleEditRequest(oldText, rel);
     if (requestError) return requestError;
     if (preparedEdit?.create) {
       // Preparation observed absence. Recheck under the mutation lock, then use
@@ -556,9 +557,10 @@ export function createNativeWorkspaceTools({
     readError = validateReadState(target, rel, { state: pinned, content: text });
     if (readError) return readError;
     if (preparedEdit && text !== preparedEdit.text) return stalePreparedEdit(rel);
-    const editResult = preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, {
-      expectedReplacements, replaceAll, relative: rel, includeExactExcerpt: true,
-    });
+    const editResult = byLineRange ? replaceObservedLines(text, rel, args, pinned)
+      : preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, {
+        expectedReplacements, replaceAll, relative: rel, includeExactExcerpt: true,
+      });
     if (!editResult.ok) return editResult;
     const updated = String(editResult.updated);
     const diff = buildDiff(rel, text, updated);
@@ -1085,13 +1087,15 @@ export function createNativeWorkspaceTools({
     if (request.definition?.workspaceEditPolicy !== undefined) {
       if (!['zcode-match/v1', 'zcode-match/v2'].includes(request.definition.workspaceEditPolicy) || !['edit_workspace_file', 'multi_edit_workspace_file'].includes(name))
         return { status: 'error', content: { code: 'invalid_workspace_edit_policy' } };
-      try {
-        preparedEdit = await prepareEdit(request, guard);
-        if (preparedEdit.error) return { status: 'error', content: preparedEdit.error };
-      } catch (error) {
-        if (signal?.aborted) return canceled();
-        return { status: 'error', content: { ok: false, error_type: error instanceof WorkspacePathError ? 'path_escape' : publicErrorCode(error, 'edit_match_failed'),
-          error_message: publicErrorMessage(error), executed: false } };
+      if (name !== 'edit_workspace_file' || !Object.hasOwn(call.arguments ?? {}, 'line_range')) {
+        try {
+          preparedEdit = await prepareEdit(request, guard);
+          if (preparedEdit.error) return { status: 'error', content: preparedEdit.error };
+        } catch (error) {
+          if (signal?.aborted) return canceled();
+          return { status: 'error', content: { ok: false, error_type: error instanceof WorkspacePathError ? 'path_escape' : publicErrorCode(error, 'edit_match_failed'),
+            error_message: publicErrorMessage(error), executed: false } };
+        }
       }
     }
     const mutations = new Set(), publications = new Map(), reads = new Map(), displayChanges = new Map(), previousDisplayChanges = activeDisplayChanges,
@@ -1659,16 +1663,18 @@ export function workspaceToolDefinitions() {
       },
       required: ['files'], additionalProperties: false,
     }, { readOnly: false, concurrentSafe: false, contextRole: 'none', permissions: ['workspace:write'], timeoutMs: 60000 }),
-    def('edit_workspace_file', 'Replace exact text after reading or successfully writing the file. The prior operation must complete; do not batch dependent reads/writes and edits.', {
+    def('edit_workspace_file', 'After reading the file, prefer line_range for a multiline replacement. Supply the inclusive start_line and end_line and the source_sha256 from the read, plus new_text for that range. For an exact snippet, supply old_text and new_text. Do not batch an edit with its prerequisite read or write.', {
       type: 'object',
       properties: {
         path: { type: 'string' },
         old_text: { type: 'string' },
+        line_range: { type: 'object', properties: { start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 },
+          source_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } }, required: ['start_line', 'end_line', 'source_sha256'], additionalProperties: false },
         new_text: { type: 'string' },
         expected_replacements: { type: 'integer', default: 1, minimum: 1 },
         replace_all: { type: 'boolean', default: false },
       },
-      required: ['path', 'old_text', 'new_text'], additionalProperties: false,
+      required: ['path', 'new_text'], oneOf: [{ required: ['line_range'] }, { required: ['old_text'] }], additionalProperties: false,
     }, { readOnly: false, concurrentSafe: false, contextRole: 'none', permissions: ['workspace:write'], timeoutMs: 30000 }),
     def('multi_edit_workspace_file', 'Apply atomic exact edits after reading or successfully writing the file. The prior operation must complete; do not batch dependent reads/writes and edits.', {
       type: 'object',

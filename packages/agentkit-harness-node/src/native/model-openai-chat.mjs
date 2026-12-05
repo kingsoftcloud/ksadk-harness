@@ -366,6 +366,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
   return {
     text: '',
     reasoning: '',
+    sawReasoning: false,
     finish: null,
     usage: null,
     usageFrameIndex: null,
@@ -442,6 +443,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       if (this.finish != null && reasoning) throw new ProtocolError('private reasoning continued after finish', 'termination_conflict');
       budget?.output(content);
       budget?.output(reasoning);
+      this.sawReasoning ||= Boolean(reasoning.trim());
       if (captureReplay) this.reasoning += reasoning;
       if (this.finish != null && (content || delta.tool_calls)) {
         throw new ProtocolError('content continued after finish', 'termination_conflict');
@@ -565,7 +567,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
         calls = [{}];
       }
       const normalized = normalizeResponse({ text: this.text, toolCalls: calls, finishReason: finish,
-        hasReasoning: Boolean(this.reasoning.trim()) });
+        hasReasoning: this.sawReasoning });
       return sealModelReplay({ ...normalized, usage, usageReported }, profile, this.reasoning);
     },
 

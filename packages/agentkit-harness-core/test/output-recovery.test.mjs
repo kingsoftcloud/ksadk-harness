@@ -71,6 +71,47 @@ test('v3 cold reopen retains unfinished work, tools and the original single-effe
   assert.equal(result.finalText, 'The implementation was written after recovery.');
 });
 
+test('sealed unmetered Chat thinking focuses local continuation without spending a takeover or replaying a tool', async t => {
+  const cutoff = [
+    { choices: [{ index: 0, delta: { reasoning_content: 'Reviewing the state.' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
+  ].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: 'openai-chat',
+    baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'external-reasoner' }),
+  fetchImpl: async () => new Response(cutoff, { headers: { 'content-type': 'text/event-stream' } }) });
+  let calls = 0, executed = 0, observed, continuation;
+  const run = setup(t, { sqlite: true, options: {
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
+    profile: { ...fixture().config.profile, providerFamily: 'openai-chat', providerReplayMode: 'none',
+      providerThinkingDisplay: false, maxOutputTokens: 8192 },
+  }, async model(request) {
+    if (++calls === 1) return response('', 'tool_calls', { toolCalls: [{ callId: 'write-once', name: 'write', arguments: {} }] });
+    if (calls === 2) {
+      observed = await port.generate(request, () => {});
+      return observed;
+    }
+    continuation = request;
+    return response('Done.');
+  }, async tools() {
+    executed++;
+    return { status: 'ok', content: 'Committed' };
+  } });
+  const result = await run.kernel().runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(calls, 3);
+  assert.equal(executed, 1);
+  assert.equal(continuation.messages.at(-1).kind, 'output_limit_reasoning_observation');
+  assert.equal(continuation.profile.maxOutputTokens, 8192);
+  assert.equal(continuation.messages.filter(message => message.role === 'tool' && message.callId === 'write-once').length, 1);
+  assert.equal(observed.reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(observed.usageReported, false);
+  assert.equal(observed.providerReplay, undefined);
+  assert.equal(result.diagnostics.providerUsageIncomplete, true);
+  assert.equal(reasoningOnlyCutoff(observed, true), false, 'No metered evidence of a full reasoning budget');
+  assert.equal(result.executionRoutingEvidence?.pureCutoffsWithoutProgress ?? 0, 0);
+});
+
 for (const sqlite of [false, true]) test(`response recovery v2 ${sqlite ? 'sqlite' : 'memory'}: empty reasoning exhaustion pauses, preserves effects and requires explicit resume`, async t => {
   let calls = 0, writes = 0, recovered = false, recoveredCalls = 0;
   const budgets = [];

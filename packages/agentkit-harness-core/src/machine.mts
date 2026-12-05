@@ -689,9 +689,15 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
   const emptyCutoff = result.kind === 'output_limit' && result.outputBoundary === 'no-visible-output/v1'
     && !result.text.trim() && !result.toolCalls.length;
+  // A sealed thinking frame identifies a local recovery opportunity even
+  // when the gateway omits usage. Routing escalation still requires metering.
+  const sealedUnmeteredThinking = config.outputRecoveryPolicy === 'response-boundary/v9' && emptyCutoff
+    && result.textCommitVersion === 'provider-finished-text/v1' && result.usageReported === false
+    && result.reasoningOutputObserved === 'provider-thinking/v1' && !result.failureDiagnostic;
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
-    || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff);
+    || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff)
+    || sealedUnmeteredThinking;
   const truncatedToolArguments = config.outputRecoveryPolicy === 'response-boundary/v9'
     && result.outputBoundary === 'tool-call/v1' && result.toolCalls.length === 0;
   const scopedToolRecovery = truncatedToolArguments && snapshot.continuations === 0

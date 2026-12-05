@@ -782,3 +782,36 @@ test('scoped takeover retains only budgeted complete support reads rechecked on 
     assert.ok(refs(omitted).every(ref => !retained.includes(ref)), omitted);
   assert.equal(state.messages, messages);
 });
+
+for (const scenario of ['workspace-repair', 'suffix', 'unbound', 'uncertified']) {
+  test(`planning preserves the journal while projecting only a scoped repair cutoff (${scenario})`, async t => {
+    const verifierRef = 'engine.workspace-command-receipt';
+    const { snapshot, config } = setup(t, {
+      outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+      contract: { objective: 'Fix target.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+        acceptance: [acceptance({ verifierRef })] },
+      hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+        evidenceTools: ['run_command'], contextSourceId: null,
+        ...(scenario === 'unbound' ? {} : { workspaceScopePath: 'target.js' }) },
+      tools: [tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
+        tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    });
+    const replaced = scenario === 'workspace-repair';
+    const original = 'Draft reasoning about an uncommitted change. '.repeat(replaced ? 500 : 15);
+    const fragment = { role: 'assistant', kind: 'continuation_fragment', content: original, continuationResponseId: 'turn-7' };
+    const observation = { role: 'user', kind: 'continuation_observation', content: 'Continue the remaining work.',
+      continuationResponseId: fragment.continuationResponseId, continuationMode: scenario === 'suffix' ? 'suffix' : 'task_resume',
+      continuationFragmentDigest: scenario === 'uncertified' ? digest('different') : digest(original) };
+    const checked = { role: 'user', kind: 'verification_observation', content: 'Recorded check: expected 14, got 8.' };
+    const state = { ...snapshot, messages: [...snapshot.messages, fragment, observation, checked] };
+    const counters = { countRequest: async (messages, tools) => count(messages, tools), countText: async text => Math.ceil(text.length / 4) };
+    const result = await planNativeContext(state, config, config.tools, counters, digest, false, false);
+    assert.equal(result.action, 'ready', result.reason);
+    assert.equal(result.admission.maxOutputTokens, config.profile.maxOutputTokens);
+    assert.equal(result.messages.some(message => message.kind === 'verification_observation' && message.content === checked.content), true);
+    const view = result.messages.find(message => message.kind === fragment.kind);
+    assert.equal(view.content === original, !replaced);
+    if (replaced) assert.match(view.content, /committed verification receipts/);
+    assert.equal(state.messages.find(message => message.kind === fragment.kind).content, original);
+  });
+}

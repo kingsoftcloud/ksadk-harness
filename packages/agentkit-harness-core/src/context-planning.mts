@@ -18,6 +18,7 @@ import { currentInstructionContribution, hostInstructionContribution } from './c
 import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
+import { boundWorkspaceReceiptDelivery } from './verification.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -30,6 +31,32 @@ export interface ContextCounters {
 const emptyState = (): ContextPlanningState => ({ history: null, compaction: null, compactions: 0,
   compactionsWithoutProgress: 0, progressDigest: null, lastModelCall: 0 });
 export const contextMessageRef = (message: Message, index: number, digest: (value: unknown) => string): string => `message:${index}:${digest(message)}`;
+
+function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string) {
+  const retired = new Map<string, string>();
+  if (config.outputRecoveryPolicy === 'response-boundary/v9' && config.hostVerification?.workspaceScopePath
+    && boundWorkspaceReceiptDelivery(snapshot, config)) {
+    for (let index = 1; index < snapshot.messages.length; index++) {
+      const fragment = snapshot.messages[index - 1]!, observation = snapshot.messages[index]!;
+      const id = fragment.continuationResponseId;
+      if (fragment.role !== 'assistant' || fragment.kind !== 'continuation_fragment' || fragment.history
+        || fragment.media?.length || fragment.toolCalls?.length || !id
+        || observation.role !== 'user' || observation.kind !== 'continuation_observation' || observation.history
+        || observation.continuationMode !== 'task_resume' || observation.continuationResponseId !== id
+        || observation.continuationFragmentDigest !== digest(fragment.content)) continue;
+      retired.set(id, fragment.content);
+    }
+  }
+  // This affects the counted request only. The original fragment remains
+  // visible in the journal, and sealed response suffixes keep their text.
+  return (messages: Message[]) => retired.size ? messages.map(message => {
+    if (message.role !== 'assistant' || message.kind !== 'continuation_fragment' || !message.continuationResponseId
+      || retired.get(message.continuationResponseId) !== message.content) return message;
+    const { providerReplay: _replay, replayToolIds: _ids, providerReplayProjection: _projection, ...visible } = message;
+    return { ...visible, content: 'The previous workspace repair attempt reached the output limit before completing an action. Continue from the current workspace and the committed verification receipts.' };
+  }) : messages;
+}
+
 function historicalEntry(message: Message, index: number, digest: (value: unknown) => string, projection = message): ObjectValue {
   const projected = copy(projection);
   // Private provider protocol belongs only to live retained assistant frames.
@@ -567,6 +594,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const canSend = (counted: number) => counted <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
+  const projectRepair = scopedRepairContext(snapshot, config, digest);
   const compactTodoReceipts = config.modelSurface?.verificationProjection === 'readable-evidence/v1' && Boolean(snapshot.todos);
   const fixed = latestContinuityState(snapshot.messages) ? executionContinuityView(snapshot, config, policies).fixed : undefined;
   const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) => {
@@ -576,7 +604,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const latest = latestContinuityState(messages);
       messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
     }
-    return composeContext(reuseSources(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages), summary, continuity,
+    return composeContext(reuseSources(projectRepair(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages)), summary, continuity,
       contributions.filter(message => !currentInstructionContribution(message, config)), policy.continuityPlacement,
       contributions.filter(message => currentInstructionContribution(message, config)), fixed);
   };

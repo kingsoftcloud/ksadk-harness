@@ -624,8 +624,9 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
-for (const unchangedDiagnostic of [true, false]) {
-  test(`async scoped advice uses a freshly verified diagnostic (unchanged=${unchangedDiagnostic})`, async () => {
+for (const scenario of ['unchanged', 'changed', 'immediate']) {
+  test(`async scoped advice uses a freshly verified diagnostic (${scenario})`, async () => {
+    const unchangedDiagnostic = scenario !== 'changed', immediate = scenario === 'immediate';
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
       outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
@@ -639,6 +640,7 @@ for (const unchangedDiagnostic of [true, false]) {
     });
     const store = new MemoryRunStore(), tested = [];
     let revision = 0, requests = 0, consultations = 0;
+    let retriedAdvice = false;
     let respond;
     const kernel = new NativeKernel({ store, owner: 'scoped-advisor', digest, ports: {
       workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
@@ -650,7 +652,18 @@ for (const unchangedDiagnostic of [true, false]) {
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
         assert.equal(consultations, revision < 2 ? 0 : 1);
         assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'),
-          unchangedDiagnostic && revision === 3);
+          immediate ? revision >= 2 : unchangedDiagnostic && revision === 3);
+        if (immediate && revision === 2) {
+          const state = store.load(scope, 'run').snapshot;
+          assert.equal(state.context.pendingRepairAdvice.workspaceRevision, 'v2');
+          assert.equal(state.context.reasoningRepairReviewedGoalRevision, undefined);
+          assert.equal(request.reasoningActionRecovery, true);
+          if (!retriedAdvice) {
+            retriedAdvice = true;
+            return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 0 };
+          }
+        }
+        if (immediate && revision === 3) assert.equal(store.load(scope, 'run').snapshot.context.pendingRepairAdvice, undefined);
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'edit-' + revision, name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       } },
@@ -658,7 +671,7 @@ for (const unchangedDiagnostic of [true, false]) {
         if (action.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
         if (action.name === 'edit_workspace_file') {
           revision++;
-          if (revision === 3) respond({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } });
+          if (revision === 3 && !immediate) respond({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } });
           return { status: 'ok', workspaceChangedPaths: ['module.js'], content: 'Edited' };
         }
         assert.equal(action.arguments.command, 'npm test');
@@ -680,13 +693,18 @@ for (const unchangedDiagnostic of [true, false]) {
         assert.equal(evidence.checks[0].summary, '8 !== 14');
         return { modelId: 'advisor' };
       },
-      consult() { consultations++; return new Promise(resolve => { respond = resolve; }); },
+      consult() {
+        consultations++;
+        return immediate ? Promise.resolve({ diagnosis: 'Check the remaining boundary.', usage: { ...emptyUsage(), inputTokens: 16 } })
+          : new Promise(resolve => { respond = resolve; });
+      },
     } });
     kernel.start(snapshot, config);
     const result = await kernel.runUntilIdle(scope, 'run');
     assert.equal(result.outcome, 'verified', JSON.stringify({ requests, tested, consultations, reason: result.reason,
       events: store.events(scope, 'run').filter(event => event.kind.startsWith('routing.advisor')).map(event => event.payload) }));
     assert.equal(consultations, 1);
+    assert.equal(retriedAdvice, immediate);
     assert.deepEqual(tested, [0, 1, 2, 3, 4]);
     assert.equal(result.executionRoutingAdvisor.consultations[0].status, unchangedDiagnostic ? 'completed' : 'unconfirmed');
     assert.equal(result.usage.inputTokens, 16);

@@ -1093,9 +1093,13 @@ export class NativeKernel {
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
             { elapsedMs: this.elapsed(snapshot, settledAt) });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
-          if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)
-            && ['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
-            changes.context = { ...(changes.context ?? snapshot.context), reasoningRepairReviewedGoalRevision: snapshot.goalRevision };
+          if (['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
+            if (request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
+              const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
+              changes.context = context;
+            } else if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)) {
+              changes.context = { ...(changes.context ?? snapshot.context), reasoningRepairReviewedGoalRevision: snapshot.goalRevision };
+            }
           }
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
@@ -1637,15 +1641,18 @@ export class NativeKernel {
     // have been billed, so only the original in-flight observer can supply usage.
     const status = advice ? 'completed' as const : 'unconfirmed' as const;
     const consultations = [...ledger.consultations.slice(0, -1), { ...outstanding, status }];
+    const message: Message | null = advice ? { role: 'user', kind: 'routing_advisor_observation', content: canonical({
+      type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
+    }) } : null;
     const batch = transition(snapshot, {
       executionRoutingAdvisor: { ...ledger, consultations },
       ...(result?.usage ? { usage: addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }) }
         : { diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } }),
-      ...(advice ? { preparedContext: null, messages: [...snapshot.messages, {
-        role: 'user', kind: 'routing_advisor_observation', content: canonical({
-          type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
-        }),
-      }] } : {}),
+      ...(message ? { preparedContext: null, messages: [...snapshot.messages, message],
+        ...(pending?.revalidationDigest ? { context: { ...snapshot.context, pendingRepairAdvice: {
+          goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
+          fingerprint: pending.evidence.fingerprint, messageDigest: this.digest(message.content),
+        } } } : {}) } : {}),
     }, [{ kind: advice ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: {
       modelId: outstanding.modelId,
       ...(!advice ? { reason: halted ? 'run_held' : pending && !sameSubject ? 'evidence_changed'
@@ -1719,6 +1726,16 @@ export class NativeKernel {
       && shouldReviewReasoningRepair(snapshot, configuration, tools);
   }
 
+  private hasCurrentRepairAdvice(snapshot: RunSnapshot, messages: Message[]): boolean {
+    const advice = snapshot.context.pendingRepairAdvice;
+    return !!advice && typeof advice === 'object' && !Array.isArray(advice)
+      && advice.goalRevision === snapshot.goalRevision && advice.workspaceRevision === snapshot.workspaceRevision
+      && snapshot.verification?.status === 'failed' && snapshot.verification.workspaceRevision === snapshot.workspaceRevision
+      && advice.fingerprint === snapshot.verification.failureFingerprint
+      && messages.some(message => message.kind === 'routing_advisor_observation' && !message.history
+        && this.digest(message.content) === advice.messageDigest);
+  }
+
   private taskModelRequest(context: PortContext, snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent): ModelRequest {
     const review = intent.payload.purpose === 'delivery_review';
     const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
@@ -1740,7 +1757,7 @@ export class NativeKernel {
       && (beforeCall.reasoningStallRetry && beforeCall.continuations === 1
         || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
-      && !this.isReasoningRepairReview(beforeCall, configuration, intent, tools);
+      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || this.hasCurrentRepairAdvice(beforeCall, messages));
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
       ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),

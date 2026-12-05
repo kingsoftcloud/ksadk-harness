@@ -104,15 +104,20 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
   const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
   const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
   const record = { configuration: { hostVerification: definition, contextSources: [] }, events: [], intents: [], receipts: [] };
-  const add = (operationKey, revision, exitCode, cwd = '.') => {
+  const add = (operationKey, revision, exitCode, cwd = '.', stdout) => {
     record.intents.push({ operationKey, payload: { calls: [{ name: 'run_command', arguments: { command: 'npm test', cwd } }] } });
     record.events.push({ eventId: operationKey, kind: 'effect.settled', payload: { kind: 'tool', status: 'committed', operationKey } });
     record.receipts.push({ operationKey, status: 'committed', result: { results: [{ status: 'ok', content: {
       status: exitCode === null ? 'unknown' : exitCode ? 'failed' : 'completed',
-      exit_code: exitCode, evidence_incomplete: exitCode === null,
+      exit_code: exitCode, evidence_incomplete: exitCode === null, stdout,
     }, workspaceChangeObservation: revision && { status: 'captured', revision } }] } });
   };
-  add('initial-workspace-failed', 'original', 1);
+  const specFailure = (actual, expected) => [
+    "  code: 'ERR_ASSERTION',", "  actual: " + actual + ",",
+    "  expected: " + expected + ",", "  operator: 'strictEqual',",
+  ].join('\r\n');
+  const stdout = ['✖ smoke.test.cjs (19.2ms)', specFailure(3, 8), specFailure("'private-output'", "'private-expected'")].join('\n');
+  add('initial-workspace-failed', 'original', 1, '.', stdout);
   add('repaired-workspace-passed', 'edited', 0);
   const port = engineVerificationPort({ load: () => record }, async input => {
     const match = input.evidence.calls.find(c => ['.', '/workspace'].includes(c.call.arguments.cwd));
@@ -125,10 +130,12 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
   const request = { scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
     snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
     candidate: { candidateId: 'final', workspaceRevision: 'original', binding: { environmentDigest: 'environment' } } };
-  add('wrong-directory', 'original', 0, 'other');
+  add('wrong-directory', 'original', 1, 'other', specFailure(0, 5));
   const restored = await port.verify(request);
   assert.equal(restored.checks[0].status, 'failed');
   assert.deepEqual(restored.checks[0].evidenceRefs, ['initial-workspace-failed']);
+  assert.match(restored.checks[0].safeSummary, /smoke\.test\.cjs.*3 !== 8/);
+  assert.doesNotMatch(restored.checks[0].safeSummary, /private-output|private-expected|0 !== 5/);
   add('unknown-after-restore', null, null);
   const unknown = await port.verify(request);
   assert.equal(unknown.reason, 'acceptance_command_outcome_unconfirmed');

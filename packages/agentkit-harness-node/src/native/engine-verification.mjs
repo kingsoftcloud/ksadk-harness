@@ -36,6 +36,19 @@ function failedTestNames(output) {
   return [...names].sort();
 }
 
+function numericTestMismatches(output) {
+  if (typeof output !== 'string') return [];
+  // Node's spec reporter emits these fields for strict-equality assertions.
+  // Keep small numeric comparisons and leave out the raw log and string values.
+  const pattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: (\d{1,4}),\r?\n[ \t]+expected: (\d{1,4}),\r?\n[ \t]+operator: 'strictEqual',?[ \t]*\r?$/gm;
+  const mismatches = new Set();
+  for (const [, actual, expected] of output.slice(0, 16384).matchAll(pattern)) {
+    mismatches.add(actual + ' !== ' + expected);
+    if (mismatches.size >= 4) break;
+  }
+  return [...mismatches];
+}
+
 function capturedCommandRevision(entry) {
   const observation = entry?.workspaceChangeObservation;
   const content = entry?.content;
@@ -106,7 +119,8 @@ function verificationEvidence(record, definition, goal, workspaceRevision) {
         } } : call, status: result.status,
         content: boundCommand ? { exit_code: result.content?.exit_code ?? null,
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
-          ...(result.content?.exit_code > 0 ? { failedChecks: failedTestNames(result.content?.stdout) } : {}),
+          ...(result.content?.exit_code > 0 ? { failedChecks: failedTestNames(result.content?.stdout),
+            numericMismatches: numericTestMismatches(result.content?.stdout) } : {}),
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
@@ -226,10 +240,13 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       } catch {
         request.signal.throwIfAborted();
       }
-      const failedChecks = commandVerifier && result.status === 'failed' ? [...new Set(input.evidence.calls
-        .filter(call => result.evidenceRefs.includes(call.eventId)).flatMap(call => call.content?.failedChecks ?? []))].sort() : [];
-      const safeSummary = failedChecks.length
-        ? (result.safeSummary + ' 失败测试：' + failedChecks.join('、')).slice(0, 2048) : result.safeSummary;
+      const failedReceipts = commandVerifier && workspaceRevision && result.status === 'failed' ? input.evidence.calls.filter(call =>
+        result.evidenceRefs.includes(call.eventId) && capturedCommandRevision(call) === workspaceRevision && call.content.exit_code !== 0) : [];
+      const failedChecks = [...new Set(failedReceipts.flatMap(call => call.content.failedChecks ?? []))].sort();
+      const mismatches = [...new Set(failedReceipts.flatMap(call => call.content.numericMismatches ?? []))].slice(0, 4);
+      const safeSummary = (result.safeSummary
+        + (failedChecks.length ? ' 失败测试：' + failedChecks.join('、') : '')
+        + (mismatches.length ? ' 数值断言（实际值 ≠ 期望值）：' + mismatches.join('、') : '')).slice(0, 2048);
       return { ...base, status: result.status === 'blocked' ? 'unverified' : result.status,
         reason: result.reason, failureFingerprint: digest([definition, result.status, result.reason, failedChecks]),
         checks: [{ id: item.id, status: needsCommandEvidence ? 'not_run' : result.status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,

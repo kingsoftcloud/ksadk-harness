@@ -28,7 +28,7 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
@@ -1347,7 +1347,7 @@ export class NativeKernel {
               admission: result.admission as unknown as ObjectValue | null, compactions: result.state.compactions,
               ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } });
             if (snapshot.executionRoutingTakeover?.pending && result.action !== 'compact') {
-              const admitted = completedRoutingCompaction(snapshot, result, this.digest);
+              const admitted = completedRoutingHandoff(snapshot, result, this.digest);
               if (admitted) {
                 const pending = snapshot.executionRoutingTakeover.pending;
                 changes.executionRoutingTakeover = admitted;
@@ -1356,7 +1356,7 @@ export class NativeKernel {
                   changes.reasoningStallRetry = false;
                   if (pending.previousPhase === 'finalizing') changes.candidate = null;
                 }
-                // Rebuild the next request with the compacted checkpoint and the
+                // Rebuild the next request with the admitted checkpoint and the
                 // handoff note at the tail. Existing effects remain in this Run.
                 changes.messages = [...snapshot.messages, { role: 'user', kind: 'routing_handoff',
                   content: canonical({ type: 'routing_handoff',
@@ -1366,7 +1366,8 @@ export class NativeKernel {
                 changes.context = { ...changes.context, preparedCursor: null };
                 facts.push({ kind: pending.returnToDefault ? 'routing.return_activated' : 'routing.takeover_activated', payload: {
                   ...(admitted.active ? { modelId: admitted.active.modelId } : { previousModelId: pending.modelId }),
-                  compactionDigest: this.digest(result.state.history),
+                  ...(result.reason === 'routing_return_context_readmitted' ? { contextReused: true }
+                    : { compactionDigest: this.digest(result.state.history) }),
                 } });
               } else {
                 changes = { ...changes, ...abortRoutingCompaction(snapshot) };
@@ -2030,11 +2031,19 @@ export class NativeKernel {
           const collected = await collectContextContributions(context, snapshot, configuration, this.ports.context,
             messages => counters.countRequest(messages, [], 'task', configuration.profile.maxOutputTokens));
           const pendingRoute = snapshot.executionRoutingTakeover?.pending;
+          // The original executor can reuse its admitted journal plus the
+          // takeover's committed effects when that projection fits. Spend a
+          // summary call only if the original executor actually needs it.
+          const retainedReturn = repairBudgetReturn && !snapshot.contextState?.compaction
+            ? await planNativeContext(snapshot, configuration, tools, counters, this.digest, false, false, collected.messages, this.policies)
+            : undefined;
           // An intervention gets one paid summary attempt. A refused, partial
           // or multi-chunk summary leaves the current executor in charge.
           const routingSummarySpent = pendingRoute?.limits && pendingRoute.startedModelCalls !== undefined
             && snapshot.usage.modelCalls > pendingRoute.startedModelCalls && snapshot.contextState?.compaction?.proposal == null;
-          let planned = routingSummarySpent
+          let planned = retainedReturn?.action === 'ready'
+            ? { ...retainedReturn, reason: 'routing_return_context_readmitted' }
+            : routingSummarySpent
             ? { action: 'blocked' as const, reason: 'routing_summary_budget_exhausted',
               state: snapshot.contextState!, messages: [], admission: null }
             : await planNativeContext(snapshot, configuration, tools, counters,

@@ -218,12 +218,16 @@ export function takeoverReceiptKeys(record: StoredRun): string[] | null {
   return completed.reverse().slice(-24);
 }
 
-export function completedRoutingCompaction(snapshot: RunSnapshot, plan: ContextPlanningResult,
+export function completedRoutingHandoff(snapshot: RunSnapshot, plan: ContextPlanningResult,
   digest: (value: unknown) => string): RoutingTakeoverState | null {
   const state = snapshot.executionRoutingTakeover, pending = state?.pending;
-  if (!pending || plan.action !== 'ready' || !plan.state.history?.summary?.trim()
-    || plan.state.compactions <= pending.previousCompactions
+  if (!pending || plan.action !== 'ready'
     || pending.goalRevision !== snapshot.goalRevision || pending.workspaceRevision !== snapshot.workspaceRevision) return null;
+  const checkedReturn = pending.returnToDefault && state.repairBudgetReturnAttempted
+    && plan.reason === 'routing_return_context_readmitted' && plan.admission !== null
+    && !plan.state.compaction && plan.state.compactions === pending.previousCompactions;
+  if (checkedReturn) return { evaluated: state.evaluated, repairBudgetReturnAttempted: true };
+  if (!plan.state.history?.summary?.trim() || plan.state.compactions <= pending.previousCompactions) return null;
   const history = plan.state.history;
   if (history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
     || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount))) return null;

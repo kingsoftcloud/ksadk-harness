@@ -33,7 +33,8 @@ const takeoverStreams = {
   reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
   action: 'a tool draft within the first action budget lets the takeover finish and verify',
   'paged-source': 'reading another source page preserves the reasoning deadline until a repair changes the workspace',
-  'repair-budget': 'an exhausted takeover returns once for repair and verification within the original Run budget',
+  'repair-budget': 'an exhausted takeover reuses fitting context and returns without a summary',
+  'repair-budget-summary-required': 'an exhausted takeover summarizes only when the original context does not fit',
   'repair-budget-no-time': 'an exhausted takeover stays paused when the wall deadline cannot fit a handback',
   'repair-budget-no-room': 'an exhausted takeover stays paused when the outer model budget cannot fit a handback',
   'repair-budget-summary-failure': 'a failed handback summary restores the exhausted takeover state without replay',
@@ -42,6 +43,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const repairBudget = stream.startsWith('repair-budget');
   const insufficient = stream === 'repair-budget-no-time' || stream === 'repair-budget-no-room';
   const summaryFailure = stream === 'repair-budget-summary-failure';
+  const summaryRequired = summaryFailure || stream === 'repair-budget-summary-required';
   const startsWithRead = stream === 'cutoff' || stream === 'paged-source';
   const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source';
   const verifierRef = 'engine.workspace-command-receipt';
@@ -107,7 +109,11 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     ports: {
       context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
         async countText({ text }) { return Math.ceil(text.length / 4); },
-        async countRequest({ messages }) { return 100 + Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4); } } },
+        async countRequest({ messages, purpose }) {
+          if (summaryRequired && purpose === 'task' && messages.some(message => message.content.startsWith('Old tentative draft. ')))
+            return config.profile.contextWindow + 100;
+          return 100 + Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
+        } } },
       workspace: { async observe() { return { status: 'ok', revision, changedPaths: [] }; } },
       model: { async generate(request, emit) {
         if (request.purpose === 'compaction') {
@@ -186,16 +192,17 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(result.verification.workspaceRevision, 'v2');
   assert.deepEqual(effects, [...(repairBudget ? [] : ['read_workspace_file']), 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
-  assert.equal(summaries, stream === 'action' ? 0 : 1);
+  assert.equal(summaries, stream === 'action' || stream === 'repair-budget' ? 0 : 1);
   assert.equal(cutoffs, repairBudget ? 0 : startsWithRead ? 2 : 1);
   assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
   assert.equal(routes, 0);
   assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
   assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget ? undefined : true);
   assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget ? true : undefined);
-  if (repairBudget) assert.equal(result.usage.modelCalls, 12);
+  if (repairBudget) assert.equal(result.usage.modelCalls, summaryRequired ? 12 : 11);
   const events = store.events(scope, 'run');
   assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
+  if (stream === 'repair-budget') assert.ok(events.some(event => event.kind === 'routing.return_activated' && event.payload.contextReused === true));
   if (yieldsDuringStream) {
     const returned = events.find(event => event.kind === 'routing.return_requested');
     assert.equal(returned.payload.reason, 'first_action_window_exhausted');

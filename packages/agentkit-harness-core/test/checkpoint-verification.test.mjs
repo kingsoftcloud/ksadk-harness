@@ -416,6 +416,28 @@ test('reasoning-only cutoff obtains the missing receipt before repair with ample
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
+test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    outputRecoveryPolicy: 'response-boundary/v9',
+  });
+  const edited = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'restored-revision',
+    checkpointWorkspaceRevision: 'intermediate-revision', workspaceDirtySinceCheckpoint: true,
+    context: { ...snapshot.context, workspaceCursor: `${snapshot.goalRevision}:9:16:`,
+      repairAcceptancePending: { goalRevision: snapshot.goalRevision, modelCall: 9 } },
+    usage: { ...snapshot.usage, modelCalls: 9, toolCalls: 16 }, lastWorkspaceMutationToolCall: 16 };
+  const prepare = state => plan(state, config, { context: false, workspace: true, verification: true }, digest);
+  assert.equal(prepare(edited).snapshot.phase, 'verifying');
+  assert.equal(prepare(edited).snapshot.candidate.workspaceRevision, 'restored-revision');
+  assert.notEqual(prepare({ ...edited, usage: { ...edited.usage, modelCalls: 10 },
+    context: { ...edited.context, workspaceCursor: `${snapshot.goalRevision}:10:16:` } }).snapshot.phase, 'verifying');
+});
+
 test('after a stalled repair reads the named source, only its next inference focuses on editing', () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';

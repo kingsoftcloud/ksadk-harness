@@ -353,8 +353,11 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       // A reasoning-only response supplies no new observation. For a workspace
       // delivery, obtain the declared acceptance evidence before asking again.
       const repair = snapshot.context.repairAcceptancePending;
+      // Other receipts in the same batch, such as a denied command, do not
+      // invalidate the most recent committed workspace repair.
       const justRepaired = repair && typeof repair === 'object' && !Array.isArray(repair)
-        && repair.goalRevision === snapshot.goalRevision && repair.toolCall === snapshot.usage.toolCalls;
+        && repair.goalRevision === snapshot.goalRevision && (repair.modelCall === undefined
+          ? repair.toolCall === snapshot.usage.toolCalls : repair.modelCall === snapshot.usage.modelCalls);
       const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9' && (snapshot.reasoningStallRetry || !!justRepaired)
         && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
         && workspaceReceiptDeliveryRequested(snapshot, config);
@@ -891,7 +894,8 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
       updated.lastWorkspaceMutationToolCall = updated.usage.toolCalls;
       if (config.outputRecoveryPolicy === 'response-boundary/v9' && result.status === 'ok'
         && (call.name === 'edit_workspace_file' || call.name === 'write_workspace_file') && workspaceReceiptRepairPending(snapshot, config))
-        updated.context = { ...updated.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision, toolCall: updated.usage.toolCalls } };
+        updated.context = { ...updated.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
+          modelCall: updated.usage.modelCalls } };
     }
     if (workspaceChange) {
       updated.workspaceRevision = workspaceChange.revision;

@@ -1033,6 +1033,8 @@ test('the first scoped repair retry previews old support reads and preserves the
     outputBoundary: 'no-visible-output/v1', usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } });
   const retry = { ...snapshot, ...reduceModel(snapshot, cutoff, config, 50_000, 0, digest) };
   assert.equal(retry.continuations, 1);
+  assert.equal(retry.messages.at(-1).kind, 'output_limit_reasoning_observation');
+  assert.match(retry.messages.at(-1).content, /first concrete failure.*actual and expected/);
   const counters = { countRequest: async messages => Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4),
     countText: async text => Math.ceil(text.length / 4) };
   const normal = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);

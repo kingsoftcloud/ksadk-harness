@@ -994,7 +994,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               : executorTarget ? 'Use the complete source already read from ' + JSON.stringify(executorTarget)
                 + '. Make one concrete, scoped edit now. The required check can run after the edit is committed.'
               : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
-                ? 'Use the failure already recorded for this workspace. Apply one small correction to the requested implementation now, using the exact source you read. Preserve the user’s edit scope. Do not create diagnostic scripts or change the acceptance checks. The host will verify the resulting revision.'
+                ? 'Start with the first concrete failure reported by the current workspace check. Compare its actual and expected results when available. Make one small edit using exact source text. Keep the original requirements and other behavior intact. Do not create diagnostic scripts or change the acceptance checks. The host will check the resulting revision.'
                 : timedEmptyCutoff
                 ? 'The previous response spent its output budget without taking action. Start from the last committed state. Take only the next concrete step now and finish its tool arguments. If an existing check failed, use its evidence to repair the workspace before checking again. Leave completed commands untouched. If the task needs no tool, provide the answer directly.'
                 : snapshot.executionRoutingTakeover?.active

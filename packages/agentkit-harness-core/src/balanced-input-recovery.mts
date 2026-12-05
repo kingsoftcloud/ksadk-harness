@@ -44,6 +44,10 @@ export function balancedRepairToolChoice(snapshot: RunSnapshot, config: RunConfi
   if (!snapshot.preparedContext?.balancedRepair || config.profile.providerFamily !== 'openai-chat') return undefined;
   const repair = balancedInputRecovery(snapshot, config);
   if (!repair || repair.modelCallsBeforeRepair !== snapshot.usage.modelCalls) return undefined;
-  return tools.some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
+  const edit = tools.find(tool => tool.name === 'edit_workspace_file' && !tool.readOnly);
+  const properties = edit?.parameters.properties;
+  const path = properties && typeof properties === 'object' && !Array.isArray(properties) ? properties.path : undefined;
+  const paths = path && typeof path === 'object' && !Array.isArray(path) ? path.enum : undefined;
+  return Array.isArray(paths) && paths.length === 1 && paths[0] === repair.path
     ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined;
 }

@@ -128,6 +128,14 @@ test('an executor only schedules a missing check for its current scoped patch', 
   assert.equal(check().repairable, true);
   assert.deepEqual(check().evidenceRefs, ['checked']);
   assert.match(check().safeSummary, /executor_workspace_check_timed_out/);
+  settled.content = { exit_code: 1, evidence_incomplete: false, status: 'failed', stderr: [
+    '  File "/workspace/solution.py", line 55',
+    '    partial edit',
+    '    ^',
+    'IndentationError: private command output',
+  ].join('\n') };
+  assert.match(check().safeSummary, /solution\.py:55 \(IndentationError\)/);
+  assert.doesNotMatch(check().safeSummary, /private command output|\/workspace/);
   settled.content.evidence_incomplete = true;
   assert.equal(check().status, 'blocked');
   receipt.result.results = [{ status: 'ok', content: { evidence_incomplete: true, status: 'unknown' } }];
@@ -161,6 +169,16 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
     'AssertionError [ERR_ASSERTION]: An unrelated failure',
     '    at external (/workspace-private/outside.cjs:4:2)',
     specFailure("'private-output'", "'private-expected'"),
+    'Traceback (most recent call last):',
+    '  File "/workspace/tests/check.py", line 7, in <module>',
+    '    from solution import *',
+    '  File "/workspace/solution.py", line 55',
+    '    invalid line',
+    '    ^',
+    'SyntaxError: private error details',
+    '  File "/workspace-private/hidden.py", line 91',
+    '    invalid outside line',
+    'TabError: another private detail',
   ].join('\n');
   add('initial-workspace-failed', 'original', 1, '.', stdout);
   add('repaired-workspace-passed', 'edited', 0);
@@ -181,7 +199,9 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
   assert.deepEqual(restored.checks[0].evidenceRefs, ['initial-workspace-failed']);
   assert.match(restored.checks[0].safeSummary, /smoke\.test\.cjs.*3 !== 8/);
   assert.match(restored.checks[0].safeSummary, /tests\/smoke\.test\.cjs:2:129/);
-  assert.doesNotMatch(restored.checks[0].safeSummary, /private-output|private-expected|0 !== 5|helper\.cjs|outside\.cjs|file:\/\/|\/workspace/);
+  assert.match(restored.checks[0].safeSummary, /solution\.py:55 \(SyntaxError\)/);
+  assert.doesNotMatch(restored.checks[0].safeSummary,
+    /private|0 !== 5|helper\.cjs|outside\.cjs|hidden\.py|check\.py|file:\/\/|\/workspace/);
   add('unknown-after-restore', null, null);
   const unknown = await port.verify(request);
   assert.equal(unknown.reason, 'acceptance_command_outcome_unconfirmed');

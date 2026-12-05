@@ -52,6 +52,13 @@ function numericTestMismatches(output) {
   return [...mismatches];
 }
 
+function localFailurePath(path, workspaceRoot) {
+  if (!isAbsolute(path)) return null;
+  const local = relative(workspaceRoot, path);
+  if (!local || local === '..' || local.startsWith('..' + sep) || isAbsolute(local) || local.length > 160) return null;
+  return redactDiagnosticText(local.split(sep).join('/'), 160);
+}
+
 function localAssertionLocations(output, workspaceRoot) {
   if (typeof output !== 'string' || !workspaceRoot) return [];
   const locations = new Set();
@@ -70,10 +77,8 @@ function localAssertionLocations(output, workspaceRoot) {
     let path;
     try { path = frame[1].startsWith('file://') ? fileURLToPath(frame[1]) : frame[1]; }
     catch { continue; }
-    if (!isAbsolute(path)) continue;
-    const local = relative(workspaceRoot, path);
-    if (!local || local === '..' || local.startsWith('..' + sep) || isAbsolute(local) || local.length > 160) continue;
-    const label = redactDiagnosticText(local.split(sep).join('/'), 160);
+    const label = localFailurePath(path, workspaceRoot);
+    if (!label) continue;
     locations.add(label + ':' + frame[2] + ':' + frame[3]);
     linesRemaining = 0;
     if (locations.size === 4) break;
@@ -84,6 +89,33 @@ function localAssertionLocations(output, workspaceRoot) {
 function commandFailureLocations(content, workspaceRoot) {
   return [...new Set([...localAssertionLocations(content?.stdout, workspaceRoot),
     ...localAssertionLocations(content?.stderr, workspaceRoot)])].slice(0, 4);
+}
+
+// The Python interpreter reports parse failures before application code can run.
+// Keep only the workspace-relative frame and error class from the settled check.
+function pythonSyntaxLocations(output, workspaceRoot) {
+  if (typeof output !== 'string' || !workspaceRoot) return [];
+  let location = null, linesRemaining = 0;
+  const locations = new Set();
+  for (const line of output.slice(0, 16384).split(/\r?\n/)) {
+    const frame = /^ +File "([^"\r\n]+)", line ([1-9]\d{0,6})$/.exec(line);
+    if (frame) {
+      const path = localFailurePath(frame[1], workspaceRoot);
+      location = path ? path + ':' + frame[2] : null;
+      linesRemaining = 4;
+      continue;
+    }
+    if (!location || linesRemaining-- <= 0) continue;
+    const error = /^(SyntaxError|IndentationError|TabError):/.exec(line);
+    if (error) {
+      locations.add(location + ' (' + error[1] + ')');
+      if (locations.size === 4) break;
+      location = null;
+    } else if (!/^ +\S/.test(line)) {
+      location = null;
+    }
+  }
+  return [...locations];
 }
 
 function confirmedCommandOutcome(result) {
@@ -151,6 +183,9 @@ function verificationEvidence(record, definition, goal, workspaceRevision, works
       const named = rawCommand !== null && (namedCommands.has(rawCommand)
         || rawCommand.endsWith(' 2>&1') && namedCommands.has(rawCommand.slice(0, -5)));
       if (!named && (calls.length >= 64 || available <= 0)) continue;
+      const syntaxLocations = boundCommand && result.content?.exit_code > 0
+        ? [...new Set([...pythonSyntaxLocations(result.content.stdout, workspaceRoot),
+          ...pythonSyntaxLocations(result.content.stderr, workspaceRoot)])].slice(0, 4) : [];
       const entry = { operationKey: admitted.length > 1 ? `${operationKey}:call:${offset + 1}` : operationKey,
         eventId: event.eventId, call: boundCommand ? { name: call.name, arguments: {
           command: call.arguments.command,
@@ -162,7 +197,8 @@ function verificationEvidence(record, definition, goal, workspaceRevision, works
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
           ...(result.content?.exit_code > 0 ? { failedChecks: failedTestNames(result.content?.stdout),
             numericMismatches: numericTestMismatches(result.content?.stdout),
-            failedLocations: commandFailureLocations(result.content, workspaceRoot) } : {}),
+            failedLocations: commandFailureLocations(result.content, workspaceRoot),
+            ...(syntaxLocations.length ? { syntaxLocations } : {}) } : {}),
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
           : result.content ?? null,
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
@@ -207,11 +243,11 @@ function executorCommandEvidence(record, command, workspaceRoot) {
   });
   const latest = matching.find(entry => capturedCommandRevision(entry) === revision);
   if (!latest) return { receipt: null, safeToSchedule: matching.every(entry => capturedCommandRevision(entry) !== null) };
-  const { exit_code, status, failedChecks, numericMismatches, failedLocations } = latest.content;
+  const { exit_code, status, failedChecks, numericMismatches, failedLocations, syntaxLocations } = latest.content;
   return { safeToSchedule: false, receipt: { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
     ...(status === 'timed_out' ? { timed_out: true } : {}),
     ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [],
-      failed_locations: failedLocations ?? [] } : {}) } };
+      failed_locations: failedLocations ?? [], ...(syntaxLocations?.length ? { syntax_locations: syntaxLocations } : {}) } : {}) } };
 }
 
 export function observedExecutorCommand(record, command, workspaceRoot) {
@@ -242,7 +278,8 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
       const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out' : 'executor_workspace_check_' + status;
       const summary = failed
-        ? [reason, ...receipt.failed_checks, ...receipt.failed_locations, ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
+        ? [reason, ...(receipt.syntax_locations ?? []), ...receipt.failed_checks, ...receipt.failed_locations,
+          ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
       return { candidateId: candidate.candidateId, contractRevision: contract.revision, binding: candidate.binding,
         workspaceRevision: candidate.workspaceRevision, workspaceDependency: 'required',
         status: passed ? 'passed' : failed ? 'failed' : 'unverified', reason,
@@ -364,7 +401,9 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       const failedChecks = [...new Set(failedReceipts.flatMap(call => call.content.failedChecks ?? []))].sort();
       const locations = [...new Set(failedReceipts.flatMap(call => call.content.failedLocations ?? []))].slice(0, 4);
       const mismatches = [...new Set(failedReceipts.flatMap(call => call.content.numericMismatches ?? []))].slice(0, 4);
+      const syntax = [...new Set(failedReceipts.flatMap(call => call.content.syntaxLocations ?? []))].slice(0, 4);
       const safeSummary = (result.safeSummary
+        + (syntax.length ? ' 语法错误：' + syntax.join('、') : '')
         + (failedChecks.length ? ' 失败测试：' + failedChecks.join('、') : '')
         + (locations.length ? ' 断言位置：' + locations.join('、') : '')
         + (mismatches.length ? ' 数值断言（实际值 ≠ 期望值）：' + mismatches.join('、') : '')).slice(0, 2048);

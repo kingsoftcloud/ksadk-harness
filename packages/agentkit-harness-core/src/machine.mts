@@ -173,6 +173,19 @@ function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration
     ? config.hostVerification?.workspaceScopePath : undefined;
 }
 
+export function scopedDraftEditPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
+  if (config.profile.scopedDraftActionPolicy !== 'required-tool/v1' || config.childOwnerBinding || snapshot.continuations !== 1
+    || snapshot.workspaceObservationStatus !== 'captured'
+    || snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId) return undefined;
+  const fragment = snapshot.messages.at(-2), boundary = snapshot.messages.at(-1);
+  if (fragment?.role !== 'assistant' || fragment.kind !== 'continuation_fragment' || fragment.history
+    || !fragment.content.trim() || !fragment.continuationResponseId || fragment.toolCalls?.length
+    || boundary?.role !== 'user' || boundary.kind !== 'continuation_observation' || boundary.history
+    || boundary.continuationResponseId !== fragment.continuationResponseId || boundary.continuationMode !== 'task_resume')
+    return undefined;
+  return currentScopedRepairPath(snapshot, config);
+}
+
 function firstReceiptRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   return snapshot.reasoningStallRetry === true && snapshot.continuations === 1
     && canRequestReasoningRepair(snapshot, config, config.tools) ? config.hostVerification?.workspaceScopePath : undefined;
@@ -232,6 +245,8 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   if (scopedRepairPath) {
     const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
     const edit = edits.find(tool => tool.name === 'edit_workspace_file');
+    if (edit && scopedDraftEditPath(snapshot, config))
+      return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
     if (edit && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
       && recoveryEditPaths(snapshot).includes(scopedRepairPath))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
@@ -1022,7 +1037,17 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     }
     case 'policy_abort': return { ...base, phase: 'finalizing', outcome: 'blocked', reason: 'model_policy_abort' };
     case 'user_abort': return { ...base, phase: 'finalizing', outcome: 'unverified', reason: 'model_user_abort' };
-    case 'provider_terminal_error': return { ...base, phase: 'finalizing', outcome: 'failed', reason: 'provider_terminal_error' };
+    case 'provider_terminal_error': {
+      if (result.failureDiagnostic?.httpStatus === 400 && !result.text.trim() && !result.toolCalls.length
+        && snapshot.modelErrors < config.profile.maxRetries && scopedDraftEditPath(snapshot, config)) {
+        // Some balanced upstreams accept the request only with automatic tool selection.
+        // Leave the journaled action boundary and retry the original authorized scope.
+        return { ...base, phase: 'preparing_context', modelErrors: snapshot.modelErrors + 1,
+          messages: [...snapshot.messages, { role: 'user', kind: 'model_feedback',
+            content: 'The gateway rejected the focused tool request before executing anything. Continue with the available repair tools.' }] };
+      }
+      return { ...base, phase: 'finalizing', outcome: 'failed', reason: 'provider_terminal_error' };
+    }
   }
 }
 export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls: ToolCall[], intent: EffectIntent, config: RunConfiguration,

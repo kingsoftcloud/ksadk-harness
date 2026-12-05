@@ -16,7 +16,7 @@ import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
 import { addUsage, firstScopedEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, toolRoom,
-  reduceTools, settle, validateModelResult } from './machine.mjs';
+  reduceTools, scopedDraftEditPath, settle, validateModelResult } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
@@ -1774,7 +1774,8 @@ export class NativeKernel {
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
     // Messages can reject forced selection with thinking enabled. Keep the focused catalog in that case.
     const actionRequired = !review && !intent.payload.finalizationOnly && profile.providerFamily !== 'anthropic-messages'
-      && (firstScopedEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration))
+      && (firstScopedEditAfterCutoff(beforeCall, configuration) || focusedReceiptRepair(beforeCall, configuration)
+        || scopedDraftEditPath(beforeCall, configuration))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
       && (beforeCall.reasoningStallRetry && beforeCall.continuations === 1

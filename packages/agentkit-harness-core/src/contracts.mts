@@ -123,6 +123,8 @@ export interface ModelProfile {
   /** Absence retains old local discovery; each new model binding freezes its own mode. */
   providerToolSearchPolicy?: 'local-only/v1' | 'anthropic-deferred/v1';
   controllerReasoningPolicy?: 'disclosed-delegate/v1';
+  /** An admitted gateway supports required selection for a sealed repair continuation. */
+  scopedDraftActionPolicy?: 'required-tool/v1';
   anthropicPolicy?: { contract: 'anthropic-wire/v1'; midSystem: boolean; blockBinding: 'drop_block' | 'disabled' };
   promptCachePolicy?: 'anthropic-prefix/v1';
   operatorGuidancePolicy?: 'journaled-system/v1';

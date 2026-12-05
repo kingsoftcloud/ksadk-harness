@@ -1475,6 +1475,8 @@ for (const [modelName, throttleSummary] of [['auto', false], ['auto', 'repeat'],
     ...(throttleSummary === 'beyond-window' ? { executionPolicy: {
       contract: 'agentkit.engine-execution-policy/v1', strategy: 'direct', maxWallMs: 30_000, maxToolCalls: null, maxModelCalls: null,
     } } : {}) });
+  assert.equal(runtime.load(runId).configuration.profile.scopedDraftActionPolicy,
+    modelName === 'auto' ? 'required-tool/v1' : undefined);
   const snapshot = await runtime.run(runId);
   assert.equal(snapshot.phase, throttleSummary === 'beyond-window' ? 'paused' : 'completed',
     JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));

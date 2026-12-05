@@ -719,11 +719,14 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
 
 for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cutoff'], ['routed', 'hard-deadline'],
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
-  ['fixed', 'premature-repair-draft']])
+  ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
+  ['fixed', 'balanced-draft-cutoff-fallback']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
-  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft;
+  const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
+  const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
+  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff;
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const verifierRef = 'engine.workspace-command-receipt';
@@ -733,7 +736,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, ...(needsFollowup ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
-    profile: { ...fixture().config.profile, requestTimeoutMs: 220_000 },
+    profile: { ...fixture().config.profile, requestTimeoutMs: 220_000, providerFamily: 'openai-chat',
+      ...(balanced ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}) },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
@@ -773,7 +777,23 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.equal(reduceModel(unchecked, finish(), config, 0, 0, digest).phase, 'verifying');
         return { ...finish(), text: 'I could not finish the repair.' };
       }
-      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft)) {
+      if (draftCutoff && requests === repairRequest + 1) {
+        assert.deepEqual(receipts, [0, 1]);
+        return { ...finish(), kind: 'output_limit', text: 'I would edit the remaining case by',
+          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'assistant-text/v1' };
+      }
+      if (draftCutoff && requests === repairRequest + 2) {
+        assert.equal(request.toolChoice, balanced ? 'required' : undefined);
+        if (balanced) assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
+        if (rejectedSelection) return { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
+          contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
+        } };
+      }
+      if (rejectedSelection && requests === repairRequest + 3) {
+        assert.equal(request.toolChoice, undefined);
+        assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
+      }
+      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft || draftCutoff) + Number(rejectedSelection)) {
         const state = store.load(scope, 'run').snapshot;
         assert.equal(state.reasoningStallRetry, false);
         assert.equal(state.verification.status, 'failed');
@@ -842,7 +862,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft));
+  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft || draftCutoff) + Number(rejectedSelection));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

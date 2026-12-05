@@ -282,6 +282,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     'invalid_chat_usage_policy');
   invariant(profile.controllerReasoningPolicy === undefined || profile.controllerReasoningPolicy === 'disclosed-delegate/v1',
     'invalid_controller_reasoning_policy');
+  invariant(profile.scopedDraftActionPolicy === undefined || profile.scopedDraftActionPolicy === 'required-tool/v1'
+    && profile.providerFamily === 'openai-chat', 'invalid_scoped_draft_action_policy');
   invariant(profile.promptCachePolicy === undefined || profile.promptCachePolicy === 'anthropic-prefix/v1'
     && profile.providerFamily === 'anthropic-messages', 'invalid_prompt_cache_policy');
   if (profile.anthropicPolicy !== undefined) {

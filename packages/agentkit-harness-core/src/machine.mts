@@ -825,6 +825,22 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           messages: [...snapshot.messages, { ...message, kind: 'unstructured_final_draft' },
             { role: 'user', kind: 'final_submission_required', content: 'Submit the complete final answer through submit_final_output.' }] };
       }
+      const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
+      const repairPath = currentScopedRepairPath(beforeCall, config);
+      if (repairPath && snapshot.context.repairDraftRetryGoalRevision !== snapshot.goalRevision
+        && !responseContinuationPending(snapshot, config) && !snapshot.workspaceDirtySinceCheckpoint
+        && modelRoom(snapshot, config) > 0 && toolRoom(snapshot, config) > 0
+        && advertisedTools(beforeCall, config, policies).some(tool => !tool.readOnly && workspaceFileMutation(tool.name))) {
+        // A prose draft on a known failing revision cannot supply new evidence.
+        // Give the current repair one actionable continuation before verifying another draft.
+        return { ...base, phase: 'preparing_context', modelErrors: 0, preparedContext: null,
+          context: { ...snapshot.context, repairDraftRetryGoalRevision: snapshot.goalRevision },
+          messages: [...snapshot.messages, { ...message, kind: 'unstructured_final_draft' },
+            { role: 'user', kind: 'verification_feedback', content: canonical({
+              instruction: 'The required check still fails on this workspace revision. The last response was a draft. Use the recorded failure and make one focused edit now. The host runs the required check after a committed edit. If a concrete blocker requires user action, report it.',
+              path: repairPath,
+            }) }] };
+      }
       const text = normalizedFinalText(completeContinuation(snapshot.messages, result.text, digest), config.contract.finalOutputFormat);
       return { ...base, ...finalDeliveryChanges(snapshot, config), phase: 'verifying', modelErrors: 0, candidate: { candidateId: `${snapshot.runId}:candidate:${snapshot.usage.modelCalls}`,
         text, goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision },

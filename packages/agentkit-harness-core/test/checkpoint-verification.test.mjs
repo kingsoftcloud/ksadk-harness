@@ -712,10 +712,12 @@ for (const scenario of ['unchanged', 'changed', 'immediate']) {
 }
 
 for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cutoff'], ['routed', 'hard-deadline'],
-  ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve']])
+  ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
+  ['fixed', 'premature-repair-draft']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
-  const needsFollowup = scenario === 'committed-repair-crosses-reserve';
+  const prematureDraft = scenario === 'premature-repair-draft';
+  const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft;
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const verifierRef = 'engine.workspace-command-receipt';
@@ -756,7 +758,11 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           outputBoundary: 'no-visible-output/v1', usageReported: true,
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
       }
-      if (needsFollowup && requests === repairRequest + 1) {
+      if (prematureDraft && requests === repairRequest + 1) {
+        assert.deepEqual(receipts, [0, 1]);
+        return { ...finish(), text: 'I could not finish the repair.' };
+      }
+      if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft)) {
         const state = store.load(scope, 'run').snapshot;
         assert.equal(state.reasoningStallRetry, false);
         assert.equal(state.verification.status, 'failed');
@@ -765,6 +771,13 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           && tool.parameters.properties.path.enum[0] === 'module.js'));
         assert.ok(!request.tools.some(tool => tool.name === 'run_command' || tool.name === 'submit_final_output'));
         assert.ok(!request.messages.some(message => message.kind === 'deadline_delivery_policy'));
+        if (prematureDraft) {
+          assert.equal(state.context.repairDraftRetryGoalRevision, state.goalRevision);
+          assert.ok(request.messages.some(message => message.kind === 'verification_feedback'
+            && message.content.includes('The last response was a draft')));
+          const repeat = reduceModel(state, finish(), config, 0, 0, digest);
+          assert.equal(repeat.phase, 'verifying', 'A second draft gets normal verification.');
+        }
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'second-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
@@ -818,7 +831,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, repairRequest + Number(needsFollowup));
+  assert.equal(requests, repairRequest + Number(needsFollowup) + Number(prematureDraft));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

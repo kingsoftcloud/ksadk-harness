@@ -413,7 +413,7 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   return best;
 }
 async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][],
-  digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']): Promise<number[] | undefined> {
+  digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']) {
   const recovery = balancedInputRecovery(snapshot, config);
   const command = recovery && workspaceAcceptanceCommand(snapshot, config);
   if (!recovery || !command) return undefined;
@@ -434,10 +434,52 @@ async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfigura
   if (!receipt || !report || receipt[0]! > report[0]!) return undefined;
   const keep = mandatoryIndexes(snapshot, groups, config);
   for (const index of [...receipt, ...report]) keep.add(index);
-  return groups.flatMap(group => group[0]! >= source[0]! || group.some(index => {
+  const selected = groups.flatMap(group => group[0]! >= source[0]! || group.some(index => {
     const message = messages[index]!;
     return keep.has(index) || message.kind === 'guidance' || message.media?.length;
   }) ? group : []);
+  const acceptanceArtifacts = new Set<string>();
+  for (const [start, ...results] of groups) {
+    const calls = messages[start!]!.toolCalls;
+    for (const index of results) {
+      const message = messages[index]!;
+      if (message.role !== 'tool' || message.name !== 'run_command' || message.history || message.toolOutcome !== 'ok') continue;
+      const call = calls?.find(call => call.callId === message.callId);
+      if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env
+        || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') continue;
+      try {
+        const output = JSON.parse(message.content);
+        if (output?.backend === 'sandbox/local_process' && output.evidence_incomplete === false
+          && typeof output.artifact_uri === 'string' && output.artifact_uri) acceptanceArtifacts.add(output.artifact_uri);
+      } catch { /* An unrecognized receipt does not authorize omitting a reference. */ }
+    }
+  }
+  return { selected, acceptanceArtifacts };
+}
+
+/** The current raw check and verifier observation are already in this view.
+ * The ledger keeps both the complete continuity fact and any archived output. */
+function compactBalancedRepairContinuity(message: Message, snapshot: RunSnapshot, acceptanceArtifacts: ReadonlySet<string>): Message {
+  if (message.role !== 'user' || message.kind !== CONTINUITY_STATE || message.history || message.persistent || message.media?.length)
+    return message;
+  try {
+    const facts = JSON.parse(message.content) as ObjectValue;
+    if (facts?.type !== CONTINUITY_STATE || facts.goalRevision !== snapshot.goalRevision
+      || facts.workspaceRevision !== snapshot.workspaceRevision) return message;
+    const { verification: _verification, ...view } = facts;
+    if (Array.isArray(view.artifactRefs)) {
+      const retained = view.artifactRefs.filter(reference => !reference || typeof reference !== 'object'
+        || Array.isArray(reference) || typeof reference.uri !== 'string' || !acceptanceArtifacts.has(reference.uri));
+      const omitted = view.artifactRefs.length - retained.length;
+      if (retained.length) view.artifactRefs = retained;
+      else delete view.artifactRefs;
+      const catalog = view.artifactCatalog;
+      if (omitted && catalog && typeof catalog === 'object' && !Array.isArray(catalog)
+        && typeof catalog.omitted === 'number' && Number.isSafeInteger(catalog.omitted))
+        view.artifactCatalog = { ...catalog, omitted: catalog.omitted + omitted };
+    }
+    return { ...message, content: canonical(view) };
+  } catch { return message; }
 }
 
 /** Fresh, bounded source identities are protected before applying token ceilings. */
@@ -807,9 +849,9 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const retainScopedSupport = preserveHandoffReads && !handoff?.returnToDefault
     || !fits && Boolean(state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId);
   if (!forceCompaction && !handoff && !state.compaction) {
-    const selected = await balancedRepairIndexes(snapshot, config, groups, digest, counters.confirmReadViews);
-    if (selected && selected.length < indexes.length) {
-      const focused = view(selected);
+    const repair = await balancedRepairIndexes(snapshot, config, groups, digest, counters.confirmReadViews);
+    if (repair) {
+      const focused = view(repair.selected).map(message => compactBalancedRepairContinuity(message, snapshot, repair.acceptanceArtifacts));
       const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
       if (canSend(post) && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
         assertHookFeedbackRetained(snapshot, focused);

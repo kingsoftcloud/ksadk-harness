@@ -823,6 +823,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
             && message.name === 'read_workspace_file' && message.content.includes('module.exports = 1;')));
           assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'run_command'));
           assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
+          const continuity = messages => JSON.parse(messages.filter(message => message.kind === 'execution_continuity_state').at(-1).content);
+          assert.ok(continuity(state.messages).verification, 'The ledger keeps the actual verification observation');
+          assert.equal(Boolean(continuity(request.messages).verification), !balanced || incompleteRead || changedSource);
           assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);
           assert.equal(store.events(scope, 'run').filter(event => event.kind === 'context.balanced_recovery_source_scheduled').length,
             Number(balanced));

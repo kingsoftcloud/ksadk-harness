@@ -397,6 +397,51 @@ test('the first fixed-model retry can use the complete named source before any c
   assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
 });
 
+test('a scoped repair with prose before an incomplete tool uses an in-place edit on its next request', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    contract: {
+      objective: ['Fix module.js.', 'Delivery: workspace and acceptance receipt', 'Acceptance command: `npm test`'].join('\n'),
+      acceptance: [acceptance({ verifierRef })],
+    },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'read_command_output' }),
+      ...['edit_workspace_file', 'write_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+  });
+  const current = { ...snapshot, phase: 'requesting_model', workspaceRevision: 'edited', checkpointWorkspaceRevision: 'edited',
+    workspaceModifiedPaths: ['module.js'], usage: { ...snapshot.usage, modelCalls: 5 },
+    executionRoutingTakeover: { evaluated: 'repair', active: { modelId: 'route', profileId: 'route',
+      compactionDigest: 'handoff', receiptKeys: [], budgetRunId: snapshot.runId } },
+    verification: { workspaceDependency: 'required', workspaceRevision: 'edited', contractRevision: config.contract.revision,
+      checks: [{ id: config.contract.acceptance[0].id, status: 'failed', verifierId: verifierRef, repairable: true,
+        verificationMethod: 'deterministic', evidenceRefs: ['receipt-1'] }] } };
+  const output = { kind: 'output_limit', text: 'I will replace the implementation.', toolCalls: [],
+    textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'tool-call/v1', usageReported: true,
+    usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 7214 } };
+  const next = reduceModel(current, output, config, 148_000, 0, digest);
+  assert.equal(next.phase, 'preparing_context');
+  assert.equal(next.continuations, 1);
+  assert.equal(next.reasoningStallRetry, true);
+  assert.equal(next.messages.at(-1).continuationMode, 'task_resume');
+  assert.match(next.messages.at(-1).content, /not executed.*one small in-place edit in "module\.js"/);
+  assert.ok(!next.pendingTools?.length);
+
+  const resumed = { ...current, ...next };
+  const catalog = modelToolCatalog(resumed, config);
+  assert.deepEqual(catalog.map(tool => tool.name), ['edit_workspace_file', 'read_workspace_file']);
+  assert.deepEqual(catalog[0].parameters.properties.path.enum, ['module.js']);
+  const wrongAction = { ...call('write_workspace_file'), toolCalls: [{ name: 'write_workspace_file', callId: 'rewrite', arguments: { path: 'module.js' } }] };
+  const rejected = reduceModel({ ...resumed, phase: 'requesting_model' }, wrongAction, config, 149_000, 0, digest);
+  assert.ok(!rejected.pendingTools?.length);
+
+  const unscoped = { ...current, executionRoutingTakeover: undefined };
+  const ordinary = reduceModel(unscoped, output, config, 148_000, 0, digest);
+  assert.notEqual(ordinary.reasoningStallRetry, true);
+  assert.ok(modelToolCatalog({ ...unscoped, ...ordinary }, config).some(tool => tool.name === 'write_workspace_file'));
+});
+
 for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
   ['openai-chat', true, 1], ['anthropic-messages', true, 1], ['openai-chat', false, 1], ['openai-chat', true, 2],
   ['openai-chat', true, 2, true],

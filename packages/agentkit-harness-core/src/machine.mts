@@ -217,6 +217,9 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     if (edit && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
       && recoveryEditPaths(snapshot).includes(scopedRepairPath))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+    if (edit && snapshot.reasoningStallRetry && snapshot.continuations === 1)
+      return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
+        ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
     if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
       ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file' || tool.name === 'read_command_output'))];
   }
@@ -665,8 +668,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
     || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff);
-  const toolFragmentOnly = config.outputRecoveryPolicy === 'response-boundary/v9' && result.outputBoundary === 'tool-call/v1'
-    && !result.text.trim() && result.toolCalls.length === 0;
+  const truncatedToolArguments = config.outputRecoveryPolicy === 'response-boundary/v9'
+    && result.outputBoundary === 'tool-call/v1' && result.toolCalls.length === 0;
+  const scopedToolRecovery = truncatedToolArguments && snapshot.continuations === 0
+    && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
+    ? currentScopedRepairPath(snapshot, config) : undefined;
+  const toolFragmentOnly = truncatedToolArguments && (!result.text.trim() || !!scopedToolRecovery);
   // Keep the stall marker through transport errors and context preparation.
   // A truncated tool fragment without committed output is not progress.
   if (snapshot.reasoningStallRetry && (result.kind === 'tool_calls' || result.kind === 'final_candidate'
@@ -808,18 +815,22 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const mode = result.text ? outputRecoveryMode({ ...snapshot, ...base }, config,
           advertisedTools({ ...snapshot, ...base }, config, policies).length > 0, result) : 'empty_output';
         const responseId = snapshot.pendingIntent ?? `${snapshot.runId}:model:${snapshot.usage.modelCalls}`;
+        const repairInstruction = scopedToolRecovery
+          ? 'The last tool call was cut off and was not executed. Make one small in-place edit in ' + JSON.stringify(scopedToolRecovery)
+            + ' using the last committed workspace and verification result. If exact source is missing, read only the needed range. The host will check the new revision.'
+          : undefined;
         const messages: Message[] = [...snapshot.messages,
           ...(result.text ? [{ ...message, kind: 'continuation_fragment', continuationResponseId: responseId }] : []),
           { role: 'user', kind: 'continuation_observation', continuationMode: mode, continuationResponseId: responseId,
             ...(responseBoundaryRecovery(config) && config.contract.finalOutputFormat === 'text' && mode === 'suffix'
               ? { continuationPolicy: 'response-boundary/v2' as const } : {}),
             continuationFragmentDigest: digest(result.text), content: mode === 'task_resume'
-              ? 'The previous output was interrupted while task tools remain available. It is work in progress, not a completed delivery. Continue from the last committed state using the available tools as needed; break remaining work into smaller actions. Incomplete tool calls were not executed. Give a fresh final answer only after the task is complete.'
+              ? repairInstruction ?? 'The previous output was interrupted while task tools remain available. It is work in progress, not a completed delivery. Continue from the last committed state using the available tools as needed; break remaining work into smaller actions. Incomplete tool calls were not executed. Give a fresh final answer only after the task is complete.'
               : result.text ? 'The last response hit its output limit. Return only the exact missing suffix of that response. '
                 + (responseBoundaryRecovery(config) ? 'You may replay the final incomplete line verbatim before continuing; the Host joins this exact overlap. Do not replay any complete line. ' : '')
                 + 'Incomplete tool calls were not executed.'
                 : toolFragmentOnly
-                  ? 'The last tool call was cut off. Incomplete tool calls were not executed. Keep all committed work and request one smaller, complete action from the current state.'
+                  ? repairInstruction ?? 'The last tool call was cut off. Incomplete tool calls were not executed. Keep all committed work and request one smaller, complete action from the current state.'
                   : 'The last response hit its output limit without visible content or a committed tool call. Continue from the last committed state in smaller steps; answer only if the task is complete.' }];
         return { mode, messages };
       };
@@ -910,8 +921,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         continuations: snapshot.continuations + 1,
         messages: [...snapshot.messages, { role: 'user', kind: 'response_continuation_feedback',
           content: 'No visible continuation was returned. The interrupted text response is still pending. Return only its missing text suffix.' }] };
+      const next = continuation();
       return { ...base, phase: 'preparing_context', continuations: snapshot.continuations + 1,
-        messages: continuation().messages };
+        ...(scopedToolRecovery && next.mode !== 'suffix' ? { reasoningStallRetry: true } : {}), messages: next.messages };
     }
     case 'context_overflow':
       return { ...base, phase: 'compacting', context: { ...snapshot.context, preparedCursor: null } };

@@ -699,6 +699,8 @@ export interface ModelStreamEvent { kind: 'text' | 'thinking' | 'tool_delta' | '
 export interface ModelStreamRecord { time: number; event: ModelStreamEvent }
 export interface ModelPort { generate(request: ModelRequest, emit: (event: ModelStreamEvent) => void): Promise<ModelResult> }
 export interface ToolRequest extends PortContext {
+  /** Host clock cutoff for delegated work, leaving the parent's delivery reserve. */
+  childWorkDeadlineAt?: number;
   /** Kernel-sealed command restriction, present only in an active Plan mode. */
   planMode?: 'session-plan/v1';
   resultGovernance?: 'runtime-artifacts/v1';
@@ -781,7 +783,10 @@ export interface SourceReadBudget {
   counterId: string; tokenizerDigest: string; sourceGroupSize: number;
   maxSourceUnits: number; maxResultUnits: number; maxResultBytes: number;
 }
+export type WorkspaceAcceptanceAdmission = 'ready' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair';
+
 export interface VerificationPort {
+  workspaceAcceptance?(snapshot: RunSnapshot, configuration: RunConfiguration): WorkspaceAcceptanceAdmission;
   available?(configuration: RunConfiguration): boolean;
   verify(request: PortContext & { candidate: CompletionCandidate; contract: TaskContract; snapshot: RunSnapshot }): Promise<VerificationReport>;
 }

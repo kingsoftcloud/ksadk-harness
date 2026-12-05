@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use the delivery reserve to run declared acceptance once for the current workspace after a model yields at the recovery deadline. Reuse recorded results on resume.
+- Give owned children a bounded cancellation window at the parent deadline. Keep the original cancellation and known receipts across reconnects.
+- In RouteMind lead mode, wait for a merged patch before scheduling acceptance. A lead can repair after the child has settled with failure when time and existing permissions allow.
+
 - Recover from empty output-limit responses within the actual time left for execution.
   Leave the verification reserve available and ignore incomplete recovery tool calls.
 - Give context summaries their own admitted model route and context-fitted output allowance.

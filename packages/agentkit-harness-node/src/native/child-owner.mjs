@@ -115,6 +115,11 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
     entry.idle?.abort(new NativeError('child_idle_woken'));
     return receipt;
   };
+  const submitOwnedCancel = (entry, record) => {
+    if (record.commands.some(row => row.command.kind === 'cancel')) return;
+    const parent = record.configuration.childOwnerBinding.parent.runId;
+    submit(entry, { commandId: `parent-cancel-${hash({ parent, child: entry.runId })}`, kind: 'cancel', payload: {} });
+  };
   const drive = entry => {
     if (entry.promise) return entry.promise;
     entry.error = null;
@@ -370,9 +375,10 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
           return foreground ? foregroundResult(request, reservation) : startupReceipt(reservation, saved.role);
         }
         const parentLimits = effective(parent).limits;
-        const parentDeadline = parentDeliveryReserve && foreground && parentLimits.deadlineAt
-          ? parentLimits.deadlineAt - Math.max(10_000, parentLimits.finalizationReserveWallMs) : null;
-        if (parentDeadline !== null) check(now() < parentDeadline, 'child_delivery_window_closed');
+        const parentDeadline = parentDeliveryReserve && foreground
+          ? Math.min(request.childWorkDeadlineAt ?? Infinity, parentLimits.deadlineAt === undefined ? Infinity
+            : parentLimits.deadlineAt - Math.max(10_000, parentLimits.finalizationReserveWallMs)) : Infinity;
+        if (Number.isFinite(parentDeadline)) check(now() < parentDeadline, 'child_delivery_window_closed');
         const source = continuationSource(request);
         const childSessionId = source?.child.snapshot.sessionId ?? runId;
         if (source) {
@@ -397,7 +403,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const childConfiguration = { ...copy(bound.configuration), delegationDepth: request.budget.depth + 1,
           ...(inheritedPlan ? { planModePolicy: CHILD_PLAN_MODE_POLICY, planModeInitialActive: binding.planMode } : {}),
           limits: { ...bound.configuration.limits, maxModelCalls: binding.maxModelCalls, maxToolCalls: binding.maxToolCalls,
-            ...(parentDeadline === null ? {} : { deadlineAt: parentDeadline }) }, childOwnerBinding: binding };
+            ...(Number.isFinite(parentDeadline) ? { deadlineAt: Math.min(parentDeadline, bound.configuration.limits.deadlineAt ?? Infinity) } : {}) }, childOwnerBinding: binding };
         // This is a newly admitted child, not an upgrade of a stored run.
         // Inherited Plan mode adds a required strategy to its own frozen set.
         const modules = childConfiguration.policyModules ?? defaultPolicyBindings(childConfiguration);
@@ -479,8 +485,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const entry = await liveEntry(request, reservation, record);
         request.signal.throwIfAborted();
         if (!entry || terminal(record.snapshot.phase)) continue;
-        if (request.action === 'cancel') submit(entry, {
-          commandId: `parent-cancel-${hash({ parent: request.runId, operationKey: request.operationKey, child: entry.runId })}`, kind: 'cancel', payload: {} });
+        if (request.action === 'cancel') submitOwnedCancel(entry, record);
         else if (request.childApproval?.childRunId === entry.runId && request.interaction) {
           const expected = request.childApproval;
           check(request.interaction.interactionId === `native-child-${hash(expected)}`
@@ -653,12 +658,17 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         if (entry.configuration.childOwnerBinding.parent.runId !== request.runId) continue;
         const record = store.load(entry.scope, entry.runId);
         if (!terminal(record.snapshot.phase)) {
-          submit(entry, { commandId: `owner-release-${hash({ owner, runId: request.runId })}`, kind: 'cancel', payload: {} });
+          submitOwnedCancel(entry, record);
           jobs.push(drive(entry));
         }
       }
-      await Promise.all(jobs);
-      for (const [id, entry] of entries) if (entry.configuration.childOwnerBinding.parent.runId === request.runId) entries.delete(id);
+      const cleanup = AbortSignal.timeout(2000);
+      try { await observeWhileLive(Promise.all(jobs), cleanup); }
+      catch (error) { if (error !== cleanup.reason) throw error; }
+      for (const [id, entry] of entries) if (entry.configuration.childOwnerBinding.parent.runId === request.runId) {
+        if (entry.promise) void entry.promise.finally(() => { if (entries.get(id) === entry) entries.delete(id); });
+        else entries.delete(id);
+      }
     },
   });
 }

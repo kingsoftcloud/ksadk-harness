@@ -39,6 +39,11 @@ export function childUsageFacts(snapshot: RunSnapshot, operationKey: string, res
   });
 }
 
+export function isChildCleanup(snapshot: RunSnapshot, config: RunConfiguration, intent: EffectIntent): boolean {
+  return config.childLifecyclePolicy === 'owned-background/v2' && snapshot.phase === 'finalizing'
+    && intent.kind === 'child' && intent.payload.action === 'cancel';
+}
+
 export function prepareChildLifecycle(snapshot: RunSnapshot, config: RunConfiguration): CommitBatch | null {
   if (config.childLifecyclePolicy !== 'owned-background/v2' || snapshot.pendingIntent || !unsettledChildren(snapshot).length) return null;
   const foreground = unsettledChildren(snapshot).filter(item => item.deliveryMode === 'foreground'
@@ -158,7 +163,7 @@ export function reduceChildLifecycle(snapshot: RunSnapshot, config: RunConfigura
     // Preserve that original run until an explicit control resumes or cancels
     // it. Background polls do not block the parent's independent work.
     updated.resumePhase = updated.phase; updated.phase = 'paused'; updated.reason = 'child_paused'; updated.outcome = null;
-  } else if (result.errorCode || !observationOnly && request.action !== 'poll'
+  } else if (result.errorCode || (request.action === 'cancel' || !observationOnly) && request.action !== 'poll'
     && pending.some(id => !request.waitForChildRunIds || request.waitForChildRunIds.includes(id))) {
     updated.phase = 'finalizing'; updated.candidate = null; updated.verification = null;
     updated.childLifecycleFailure = request.action; updated.outcome = 'unverified';

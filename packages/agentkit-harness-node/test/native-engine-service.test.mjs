@@ -1379,3 +1379,82 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
   assert.ok(target > 4);
   assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });
+
+for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
+  skip: !['darwin', 'linux'].includes(process.platform),
+}, async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-lead-repair-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
+  const command = 'node --test smoke.test.cjs';
+  writeFileSync(join(workspace, 'smoke.test.cjs'),
+    "require('node:test')('uses repaired result', () => require('node:assert/strict').equal(require('./solution.cjs'), 42));");
+  writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 41;');
+  let models = 0, childCalls = 0, checks = 0;
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
+    model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
+      apiKey: async () => 'fixture-key' }, authorize: async () => assert.fail('Normal durable approvals must stay in the ledger'),
+    defaultChildRoles: true,
+    subAgents: [{ name: 'executor', instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
+      modelProfileId: 'routemind-role:executor|glm-5.3-flash', maxTurns: 4 }],
+    async fetchImpl(url, options) {
+      if (url.includes('%3Aexecutor/')) {
+        childCalls++;
+        return Response.json({ error: { message: 'Fixture provider HTTP 400' } }, { status: 400 });
+      }
+      const request = JSON.parse(options.body);
+      const step = ++models;
+      const [name, args] = step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
+        : step === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
+          : step === 3 ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
+          : ['run_command', { command }];
+      assert.ok(step <= 4);
+      if (step > 1) assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
+      const delta = { tool_calls: [{ index: 0, id: 'fixture-' + step, type: 'function',
+        function: { name, arguments: JSON.stringify(args) } }] };
+      const frame = { id: 'fixture-' + step, choices: [{ index: 0, delta, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+    async callHostVerification(input) {
+      const receipt = input.evidence.calls.find(observation => observation.call.arguments.command === command
+        && observation.content.evidence_incomplete === false && observation.content.exit_code === 0);
+      if (receipt) checks++;
+      return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+        status: receipt ? 'passed' : 'blocked', reason: receipt ? 'acceptance_command_passed' : 'acceptance_command_not_observed',
+        safeSummary: receipt ? 'Passed' : 'Missing receipt', evidenceRefs: receipt ? [receipt.eventId] : [] };
+    } });
+  t.after(async () => { await runtime.close(); store.close(); await rm(root, { recursive: true, force: true }); });
+  runtime.start({ runId: 'lead', objective: 'Fix the exported number.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+    durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
+      verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null },
+    executionPolicy: { contract: ENGINE_EXECUTION_POLICY, strategy: 'direct', maxWallMs: remaining,
+      maxModelCalls: null, maxToolCalls: null } });
+  let result = await runtime.run('lead');
+  if (remaining < 25_000) {
+    assert.equal(result.phase, 'paused');
+    assert.equal(result.reason, 'routemind_child_patch_unavailable');
+    assert.equal(models, 1);
+    assert.equal(checks, 0);
+  } else {
+    for (const expected of ['write_workspace_file', 'run_command']) {
+      assert.equal(result.phase, 'awaiting_interaction', result.reason);
+      assert.equal(result.pendingTools[0].name, expected);
+      runtime.submit('lead', { commandId: 'approve-' + expected, kind: 'submit_interaction', payload: {
+        interactionId: result.pendingInteraction.interactionId, decision: 'allow',
+      } });
+      result = await runtime.run('lead');
+    }
+    assert.equal(result.outcome, 'verified', result.verification?.reason ?? result.reason);
+    assert.equal(checks, 1);
+    assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
+  }
+  assert.equal(childCalls, 1);
+  const events = store.events(scope, 'lead');
+  assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
+  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command').length, Number(remaining >= 25_000));
+});

@@ -20,7 +20,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { reduceVerification, sealCandidate, candidateWorkspaceContinuity } from './verification.mjs';
+import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -53,7 +53,7 @@ import { commandObservations, commandProbe, stageCommandObservations, unavailabl
 import { assertGuidanceRetained, guidanceCanInterruptModel, guidanceReason } from './guidance.mjs';
 import { BACKGROUND_COMMAND_CONTRACT } from './background-contract.mjs';
 import { admittedToolBudget } from './child-budget.mjs';
-import { admitChildPromotion, childLifecycleRequest, childReadyProbe, childUsageFacts, reduceChildLifecycle, stageChildReady, stageUnavailableChildReadiness, unsettledChildren } from './child-runtime.mjs';
+import { admitChildPromotion, childLifecycleRequest, childReadyProbe, childUsageFacts, isChildCleanup, reduceChildLifecycle, stageChildReady, stageUnavailableChildReadiness, unsettledChildren } from './child-runtime.mjs';
 import type { ChildLifecycleResult, ChildTaskControlState } from './child-contract.mjs';
 import { childControlDelivery } from './child-control.mjs';
 import type { BackgroundCommandObservation, BackgroundCommandRequest } from './background-contract.mjs';
@@ -563,9 +563,9 @@ export class NativeKernel {
           } finally { stopTiming?.(); }
           continue;
         }
-        if (!wallExpired && (this.routingAdvisor || snapshot.executionRoutingAdvisor)
+        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && (this.routingAdvisor || snapshot.executionRoutingAdvisor)
           && await this.considerRoutingAdvisor(snapshot, config, () => lease, controller.signal)) continue;
-        if (!wallExpired && this.routingTakeover
+        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingTakeover
           && await this.considerRoutingTakeover(snapshot, config, () => lease, controller.signal)) continue;
         const backgroundIntent = record.pendingIntent;
         const childProbe = childReadyProbe(snapshot, config, backgroundIntent);
@@ -624,7 +624,8 @@ export class NativeKernel {
             this.commit(snapshot, lease, await this.recoverEffect(snapshot, config, intent));
             continue;
           }
-          if (config.limits.maxWallMs !== null && this.elapsed(snapshot) >= config.limits.maxWallMs) {
+          if (config.limits.maxWallMs !== null && this.elapsed(snapshot) >= config.limits.maxWallMs
+            && !isChildCleanup(snapshot, config, intent)) {
             this.commit(snapshot, lease, wallBudgetStop(snapshot, intent));
             continue;
           }
@@ -644,9 +645,12 @@ export class NativeKernel {
         const stopPlanTiming = this.startTiming(runId, 'plan');
         let next: CommitBatch | null;
         try {
-          next = plan({ ...snapshot, activeElapsedMs: this.elapsed(snapshot) }, config, { context: !!this.ports.context, workspace: !!this.ports.workspace,
+          const current = { ...snapshot, activeElapsedMs: this.elapsed(snapshot) };
+          const workspaceAcceptance = ['preparing_context', 'verifying'].includes(snapshot.phase)
+            ? this.ports.verification?.workspaceAcceptance?.(current, config) : undefined;
+          next = plan(current, config, { context: !!this.ports.context, workspace: !!this.ports.workspace,
             verification: !!this.ports.verification && this.ports.verification.available?.(config) !== false,
-            input: !!this.ports.input }, this.digest, this.policies);
+            input: !!this.ports.input, workspaceAcceptance }, this.digest, this.policies);
         } finally { stopPlanTiming?.(); }
         if (!next) return snapshot;
         try { this.commit(snapshot, lease, next); }
@@ -855,6 +859,9 @@ export class NativeKernel {
     }
     return recoverClaimed(snapshot, config, intent, this.now(), observedFacts);
   }
+  private canCheckWorkspace(config: RunConfiguration): boolean {
+    return !!this.ports.workspace && !!this.ports.verification && this.ports.verification.available?.(config) !== false;
+  }
   private async execute(snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent, signal: AbortSignal,
     executionFence: number, detachSignal?: AbortSignal): Promise<CommitBatch> {
     const started = this.monotonicNow(), abort = new AbortController();
@@ -871,8 +878,13 @@ export class NativeKernel {
     const modelProfile = intent.payload.purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
     const idleModel = intent.kind === 'model' && modelProfile.streaming !== false
       && modelProfile.streamTimeoutPolicy === 'idle/v1';
-    const portTimeout = intent.kind === 'model' && !idleModel ? modelProfile.requestTimeoutMs : configuration.limits.effectTimeoutMs;
-    const wallRemaining = configuration.limits.maxWallMs === null ? Infinity : Math.max(0, configuration.limits.maxWallMs - this.elapsed(snapshot));
+    const remaining = configuration.limits.maxWallMs === null ? Infinity : Math.max(0, configuration.limits.maxWallMs - this.elapsed(snapshot));
+    // An expired parent may close owned children through the existing fenced
+    // collector. This short cleanup cannot dispatch any parent work.
+    const childCleanup = remaining === 0 && isChildCleanup(snapshot, configuration, intent);
+    const portTimeout = intent.kind === 'model' && !idleModel ? modelProfile.requestTimeoutMs
+      : childCleanup ? Math.min(2000, configuration.limits.effectTimeoutMs) : configuration.limits.effectTimeoutMs;
+    const wallRemaining = childCleanup ? Infinity : remaining;
     const reserve = configuration.limits.finalizationReserveWallMs;
     const handoff = intent.kind === 'model' && configuration.modelRecoveryPolicy === 'pure-inference/v1'
       && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
@@ -1010,6 +1022,7 @@ export class NativeKernel {
           const settledAt = this.monotonicNow();
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
             { elapsedMs: this.elapsed(snapshot, settledAt) });
+          changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
@@ -1369,7 +1382,9 @@ export class NativeKernel {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',
           outcome: null, reason: code, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
-        facts.push({ kind: 'run.paused', payload: { reason: code } });
+        changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
+        facts.push(changes.phase === 'paused' ? { kind: 'run.paused', payload: { reason: code } }
+          : { kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey, reason: code } });
       } else if (handoff && abort.signal.aborted && error === abort.signal.reason && !signal.aborted
         && code === 'wall_finalization_reserved') {
         raw = { code }; status = 'failed';
@@ -1381,7 +1396,9 @@ export class NativeKernel {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',
           outcome: null, reason: code, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
-        facts.push({ kind: 'routing.takeover_paused', payload: { reason: 'execution_reserve_reached_without_action' } });
+        changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
+        facts.push(changes.phase === 'paused' ? { kind: 'routing.takeover_paused', payload: { reason: 'execution_reserve_reached_without_action' } }
+          : { kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey, reason: code } });
       } else if (code === 'wall_time_hard_limit' && intent.kind !== 'tool') {
         raw = { code }; status = 'uncertain';
         changes = { pendingIntent: null, phase: 'finalizing', outcome: 'budget_exhausted', reason: code,
@@ -1672,7 +1689,11 @@ export class NativeKernel {
             lifecycleAvailable: this.ports.tools.executionLifecycle === 'dispatch/v1', now: this.monotonicNow,
             execute: async (toolSignal, lifecycle) => {
             toolSignal.throwIfAborted();
+            const childWorkDeadlineAt = definition.childBudgetPolicy === 'delegate/v1' && configuration.limits.maxWallMs !== null
+              ? this.now() + Math.floor(configuration.limits.maxWallMs - this.elapsed(snapshot) - configuration.limits.finalizationReserveWallMs)
+              : undefined;
             const request = { ...context, signal: toolSignal,
+              ...(childWorkDeadlineAt === undefined ? {} : { childWorkDeadlineAt }),
               ...(this.policies.forRun(configuration).planning.activePlanMode(snapshot, configuration)
                 && definition.planModeCommandPolicy ? { planMode: 'session-plan/v1' as const } : {}),
               ...(configuration.artifactPolicy === RUNTIME_ARTIFACT_POLICY ? { resultGovernance: RUNTIME_ARTIFACT_POLICY } : {}),

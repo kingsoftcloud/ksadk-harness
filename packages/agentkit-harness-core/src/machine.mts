@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { checkpointCandidate, commandOnlyFinalText, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptRepairPending } from './verification.mjs';
+import { checkpointCandidate, commandOnlyFinalText, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, verifiedWorkspaceFinalText, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -93,7 +93,10 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const admitted = receiptRepair ? tools.filter(tool => tool.name !== 'run_command') : tools;
   return [...admitted, ...(submission ? [submission] : [])];
 }
-export interface PlanCapabilities { context: boolean; workspace: boolean; verification: boolean; input?: boolean }
+export interface PlanCapabilities {
+  context: boolean; workspace: boolean; verification: boolean; input?: boolean;
+  workspaceAcceptance?: import('./contracts.mjs').WorkspaceAcceptanceAdmission | undefined;
+}
 /** Stable declaration is distinct from the per-turn execution admission above. */
 export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
@@ -114,6 +117,19 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
   }
   const childLifecycle = prepareChildLifecycle(snapshot, config);
   if (childLifecycle) return childLifecycle;
+  if (capabilities.workspaceAcceptance === 'lead_repair') {
+    return transition(snapshot, { phase: 'preparing_context', candidate: null, verification: null,
+      reason: null, outcome: null, preparedContext: null, reasoningStallRetry: false,
+      context: { ...snapshot.context, routedLeadRepairGoal: snapshot.goalRevision, preparedCursor: null },
+      messages: [...snapshot.messages, { role: 'system', kind: 'host_request_guidance',
+        content: 'The host has reassigned the current implementation to you after the delegated executor failed and was settled. Repair the workspace using the available write tools under normal approvals. Run the required acceptance command. Handle this repair directly.' }] },
+      [{ kind: 'routing.lead_repair_admitted', payload: { goalRevision: snapshot.goalRevision } }]);
+  }
+  if (capabilities.workspaceAcceptance === 'child_patch_unavailable') {
+    const reason = 'routemind_child_patch_unavailable';
+    return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context', reason, outcome: null,
+      candidate: null, preparedContext: null }, [{ kind: 'run.paused', payload: { reason } }]);
+  }
   if (snapshot.phase === 'verifying' && config.childLifecyclePolicy !== 'owned-background/v2' && unsettledChildren(snapshot).length) {
     return finalizing(snapshot, 'unverified', 'child_owner_unavailable');
   }
@@ -189,12 +205,13 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     return prepareEffect(snapshot, 'workspace', snapshot.phase, { cursor });
   }
   if (snapshot.phase === 'preparing_context' || snapshot.phase === 'compacting') {
-    if (snapshot.phase === 'preparing_context' && !policies.forRun(config).review.reviewPending(snapshot) && modelRoom(snapshot, config) > 0) {
+    const deadlineAcceptance = deadlineAcceptanceReason(snapshot);
+    if (!deadlineAcceptance && snapshot.phase === 'preparing_context' && !policies.forRun(config).review.reviewPending(snapshot) && modelRoom(snapshot, config) > 0) {
       const reminder = policies.beforeModel(snapshot, config);
       if (reminder) return transition(snapshot, reminder, [{ kind: 'todo.reminder', payload: { modelCalls: snapshot.usage.modelCalls } }]);
     }
     const policyCursor = `${snapshot.goalRevision}:${snapshot.usage.modelCalls}:${snapshot.usage.toolCalls}`;
-    if (snapshot.phase === 'preparing_context' && modelRoom(snapshot, config) > 0 && snapshot.policyContextCursor !== policyCursor) {
+    if (!deadlineAcceptance && snapshot.phase === 'preparing_context' && modelRoom(snapshot, config) > 0 && snapshot.policyContextCursor !== policyCursor) {
       const contributions = policies.context(snapshot, config);
       if (contributions.length) return transition(snapshot, { policyContextCursor: policyCursor,
         messages: [...snapshot.messages, ...contributions], preparedContext: null,
@@ -205,7 +222,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     if (observation) return observation;
     const recovery = toolErrorRecoveryBoundary(snapshot, config, modelRoom(snapshot, config));
     if (recovery) return recovery;
-    if (config.profile.operatorGuidancePolicy === 'journaled-system/v1'
+    if (!deadlineAcceptance && config.profile.operatorGuidancePolicy === 'journaled-system/v1'
       && snapshot.phase === 'preparing_context' && !policies.forRun(config).review.reviewPending(snapshot) && modelRoom(snapshot, config) > 0) {
       const { fixed, current } = executionContinuityView(snapshot, config, policies);
       const controls = [{ role: 'system' as const, content: canonical({ ...fixed, ...current,
@@ -216,7 +233,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       if (messages) return transition(snapshot, { messages, preparedContext: null }, [{ kind: 'model.guidance_staged', payload: {
         modelCall: snapshot.usage.modelCalls, goalRevision: snapshot.goalRevision } }]);
     }
-    if (config.contextPolicy && !capabilities.context) return finalizing(snapshot, 'blocked', 'context_port_missing');
+    if (!deadlineAcceptance && config.contextPolicy && !capabilities.context) return finalizing(snapshot, 'blocked', 'context_port_missing');
     if (snapshot.phase === 'compacting' && !capabilities.context) return finalizing(snapshot, 'blocked', 'context_compaction_unavailable');
     const compaction = config.contextPolicy ? snapshot.contextState?.compaction : null;
     if (snapshot.phase === 'compacting' && compaction) {
@@ -231,23 +248,30 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       return prepareEffect(snapshot, 'model', 'compacting', { purpose: 'compaction', finalizationOnly: false });
     }
     if (snapshot.phase === 'preparing_context' && capabilities.workspace && capabilities.verification
-      && (!toolErrorStreakExhausted(snapshot) || snapshot.toolErrorRecovery)
+      && (deadlineAcceptance || !toolErrorStreakExhausted(snapshot) || snapshot.toolErrorRecovery)
       && !policies.forRun(config).review.reviewPending(snapshot)) {
       const remainingModelCalls = modelRoom(snapshot, config);
-      const reserved = remainingModelCalls <= config.limits.finalizationReserveModelCalls || wallDeliveryOnly(snapshot, config);
+      const reserved = deadlineAcceptance !== null || remainingModelCalls <= config.limits.finalizationReserveModelCalls || wallDeliveryOnly(snapshot, config);
       const candidate = checkpointCandidate(snapshot, config, digest, reserved);
       if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
         [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
-      const check = (reserved || remainingModelCalls <= config.limits.verificationReserveModelCalls)
+      const check = capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
+        && (reserved || remainingModelCalls <= config.limits.verificationReserveModelCalls)
         && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
       if (check) return transition(snapshot, { phase: 'executing_tools', pendingTools: [check], preparedContext: null,
         messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [check] }] },
       [{ kind: 'verification.command_scheduled', payload: { callId: check.callId, workspaceRevision: snapshot.workspaceRevision } }]);
-      if (remainingModelCalls <= 0 && workspaceReceiptRepairPending(snapshot, config)) {
+      if (!deadlineAcceptance && remainingModelCalls <= 0 && workspaceReceiptRepairPending(snapshot, config)) {
         const reason = 'delivery_repair_budget_exhausted';
         return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context', reason, outcome: null },
           [{ kind: 'run.paused', payload: { reason } }]);
       }
+    }
+    if (deadlineAcceptance && snapshot.phase === 'preparing_context') {
+      const { deadlineAcceptance: _handoff, ...context } = snapshot.context;
+      return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context',
+        reason: deadlineAcceptance, outcome: null, context },
+        [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
     }
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {
       // Adopt the new view at a fresh context boundary. Prepared model effects

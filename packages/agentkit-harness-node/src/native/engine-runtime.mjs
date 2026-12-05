@@ -362,20 +362,45 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     }
     return dispatch();
   };
+  const leadsRepair = run => run.context.routedLeadRepairGoal === run.goalRevision;
+  const leadPatchPublished = event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge'
+    && event.payload.status === 'ok';
+  const declaredAcceptance = run => run.goal.trimEnd().split(/\r?\n/).at(-1)
+    .match(/^(?:验收命令|Acceptance command)\s*[:：]\s*\x60([^\x60]+)\x60[。.]?$/i)?.[1];
+  function workspaceAcceptance(run, configuration) {
+    if (leadsRepair(run)) return 'ready';
+    const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
+    const executionTime = maxWallMs === null ? Infinity
+      : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
+    if (!run.childRunIds.length && executionTime > 0) return 'waiting_for_child_patch';
+    const events = store.events(run.scope, run.runId);
+    if (events.some(leadPatchPublished)) return 'ready';
+    const delegate = events.findLast(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
+    const child = run.children.find(item => item.runId === delegate?.payload.content?.child_run_id);
+    const failed = child?.state === 'failed' || delegate?.payload.status === 'error'
+      && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string';
+    if (failed && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
+      const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
+        && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));
+      if (writeAdmitted && executionTime >= 25_000) return 'lead_repair';
+      return 'child_patch_unavailable';
+    }
+    return executionTime <= 0 ? 'child_patch_unavailable' : 'waiting_for_child_patch';
+  }
   const tools = {
     approvalPolicy: DURABLE_APPROVAL,
     execute(request, lifecycle) {
       const owner = ownerOf(request);
       if (leadership && (owner === workspace || owner === commands) && !request.definition.readOnly) {
-        const acceptance = store.authority(request.scope, request.runId).snapshot.goal.trimEnd().split(/\r?\n/).at(-1)
-          .match(/^(?:验收命令|Acceptance command)\s*[:：]\s*\x60([^\x60]+)\x60[。.]?$/i)?.[1];
+        const run = store.authority(request.scope, request.runId).snapshot;
+        const leadRepair = leadsRepair(run);
         const args = request.call.arguments;
-        const verifiesPatch = request.call.name === 'run_command' && args.command === acceptance && !args.background
+        const verifiesPatch = request.call.name === 'run_command' && args.command === declaredAcceptance(run) && !args.background
           && (!args.cwd || args.cwd === '.' || typeof args.cwd === 'string' && isAbsolute(args.cwd) && resolve(args.cwd) === root)
           && (!args.env || !Object.keys(args.env).length)
-          && store.events(request.scope, request.runId).some(event =>
-            event.kind === 'tool.completed' && event.payload.name === 'native_child_merge' && event.payload.status === 'ok');
-        if (!verifiesPatch) return { status: 'error', content: { code: 'routemind_delegate_implementation', executed: false,
+          && (leadRepair || store.events(request.scope, request.runId).some(leadPatchPublished));
+        const repairsPatch = leadRepair && owner === workspace && ['write_workspace_file', 'edit_workspace_file'].includes(request.call.name);
+        if (!verifiesPatch && !repairsPatch) return { status: 'error', content: { code: 'routemind_delegate_implementation', executed: false,
             message: 'Delegate implementation to the authorized executor and publish the reviewed patch before acceptance.' } };
       }
       const dispatch = () => owner.execute(request, lifecycle);
@@ -474,6 +499,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly
       || !request.tools.some(tool => tool.name === 'native_delegate')) return request;
     const run = store.authority(request.scope, request.runId).snapshot;
+    if (leadsRepair(run)) return request;
     const turn = run.messages.filter(message => !message.history);
     if (turn.some(message => message.toolCalls?.some(call => call.name === 'native_delegate'))) return request;
     if (turn.some(message => message.role === 'tool' || message.kind === 'output_limit_reasoning_observation'
@@ -605,8 +631,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   }
   const ports = { model: runModelPort, tools, workspace,
     context: engineContextPort(contextPort, callHostContext),
-    verification: engineVerificationPort(store, callHostVerification, digest,
-      request => workspace.capture(request).revision),
+    verification: { ...engineVerificationPort(store, callHostVerification, digest,
+      request => workspace.capture(request).revision), ...(leadership ? { workspaceAcceptance } : {}) },
     hooks: engineHookPort(callHostHook, request => {
       const { snapshot } = store.authority(request.scope, request.runId);
       const indexes = new Set(request.input.compaction.messageRefs.map(ref => Number(ref.split(':', 3)[1])));

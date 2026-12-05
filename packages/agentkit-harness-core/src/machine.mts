@@ -766,6 +766,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const discovered = discovery ? { ...snapshot, toolDiscovery: discovery.state } : snapshot;
       if (discovery || result.toolCalls.some(call => !tools.some(tool => tool.name === call.name)
         || !discoveredCallExposed(snapshot, config, call))) {
+        const scopedRepairCommandUnavailable = !!scopedRepairPath && !tools.some(tool => tool.name === 'run_command');
         const unbound = result.toolCalls.some(call => !(config.toolAdmissionPolicy ? tools : config.tools).some(tool => tool.name === call.name)
           || !discoveredCallExposed(discovered, config, call));
         const errors = snapshot.modelErrors + Number(unbound), exhausted = errors > config.profile.maxRetries;
@@ -775,7 +776,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           { ...message, toolCalls: result.toolCalls }, ...result.toolCalls.map(call => ({ role: 'tool' as const,
             callId: call.callId, name: call.name, content: canonical({ ...toolAdmissionRejection(discovered, config, call, tools),
               ...(discovery ? { loaded_tool_names: discovery.names,
-                instruction: 'The whole batch was not executed. Complete definitions for the listed tools are loaded in the next request. Resubmit valid calls by their exact names; normal permissions and approvals still apply.' } : {}) }) }))] };
+                instruction: 'The whole batch was not executed. Complete definitions for the listed tools are loaded in the next request. Resubmit valid calls by their exact names; normal permissions and approvals still apply.' }
+                : scopedRepairCommandUnavailable && call.name === 'run_command' ? {
+                  instruction: 'The current repair step has no shell tool. The host already observed the required check on this revision and schedules it again after a committed edit. Use the reported failure and the available file tools to repair the implementation.',
+                } : {}) }) }))] };
       }
       const routeRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
         && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;

@@ -893,6 +893,13 @@ test('after a stalled repair reads the named source, only its next inference foc
     { ...call('edit_workspace_file'), toolCalls: [{ name: 'edit_workspace_file', callId: 'off-scope', arguments: { path: 'tests.js' } }] }, scoped, 0, 0, digest);
   assert.deepEqual(wrongFile.pendingTools, []);
   assert.equal(JSON.parse(wrongFile.messages.at(-1).content).reason, 'repair_edit_outside_target');
+  const rejectedCommand = reduceModel({ ...unchanged, usage: { ...unchanged.usage, modelCalls: 3 } },
+    { ...call('run_command'), toolCalls: [{ name: 'run_command', callId: 'shell-diagnostic', arguments: { command: 'npm test' } }] },
+    { ...scoped, toolAdmissionPolicy: 'discover-before-retry/v1' }, 0, 0, digest);
+  assert.deepEqual(rejectedCommand.pendingTools, []);
+  const rejectedCommandReceipt = JSON.parse(rejectedCommand.messages.at(-1).content);
+  assert.equal(rejectedCommandReceipt.executed, false);
+  assert.match(rejectedCommandReceipt.instruction, /schedules it again after a committed edit/);
   const tookRead = reduceModel(unchanged, read('module.js'), scoped, 0, 0, digest);
   const nextTakeover = { ...unchanged, ...tookRead, pendingTools: [], messages: [...tookRead.messages, receipt] };
   assert.deepEqual(modelToolCatalog(nextTakeover, scoped).map(tool => tool.name), ['edit_workspace_file']);

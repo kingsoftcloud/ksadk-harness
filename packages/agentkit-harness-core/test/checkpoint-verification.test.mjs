@@ -760,6 +760,11 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (prematureDraft && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);
+        const state = store.load(scope, 'run').snapshot;
+        const checked = { ...state, workspaceDirtySinceCheckpoint: true };
+        assert.equal(reduceModel(checked, finish(), config, 0, 0, digest).phase, 'preparing_context');
+        const unchecked = { ...checked, lastWorkspaceMutationToolCall: state.verificationToolCalls + 1 };
+        assert.equal(reduceModel(unchecked, finish(), config, 0, 0, digest).phase, 'verifying');
         return { ...finish(), text: 'I could not finish the repair.' };
       }
       if (needsFollowup && requests === repairRequest + 1 + Number(prematureDraft)) {

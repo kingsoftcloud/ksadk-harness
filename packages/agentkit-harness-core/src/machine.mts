@@ -827,8 +827,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const repairPath = currentScopedRepairPath(beforeCall, config);
-      if (repairPath && snapshot.context.repairDraftRetryGoalRevision !== snapshot.goalRevision
-        && !responseContinuationPending(snapshot, config) && !snapshot.workspaceDirtySinceCheckpoint
+      // The dirty flag is cleared by a checkpoint, but a sealed final verifier
+      // can observe the same revision after a tool has marked it dirty.
+      const checkedSinceMutation = snapshot.workspaceObservationStatus === 'captured' && snapshot.verificationToolCalls !== null
+        && snapshot.verificationToolCalls >= (snapshot.lastWorkspaceMutationToolCall ?? 0);
+      if (repairPath && checkedSinceMutation && snapshot.context.repairDraftRetryGoalRevision !== snapshot.goalRevision
+        && !responseContinuationPending(snapshot, config)
         && modelRoom(snapshot, config) > 0 && toolRoom(snapshot, config) > 0
         && advertisedTools(beforeCall, config, policies).some(tool => !tool.readOnly && workspaceFileMutation(tool.name))) {
         // A prose draft on a known failing revision cannot supply new evidence.

@@ -632,10 +632,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
     || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff);
+  const toolFragmentOnly = config.outputRecoveryPolicy === 'response-boundary/v9' && result.outputBoundary === 'tool-call/v1'
+    && !result.text.trim() && result.toolCalls.length === 0;
   // Keep the stall marker through transport errors and context preparation.
-  // Visible output or an admitted tool batch ends the stall streak.
+  // A truncated tool fragment without committed output is not progress.
   if (snapshot.reasoningStallRetry && (result.kind === 'tool_calls' || result.kind === 'final_candidate'
-    || result.kind === 'output_limit' && !stalled)) base.reasoningStallRetry = false;
+    || result.kind === 'output_limit' && !stalled && !toolFragmentOnly)) base.reasoningStallRetry = false;
   const message: Message = { role: 'assistant', content: result.text,
     ...(config.contextPolicy?.pruneIdleThresholdMinutes !== undefined && Number.isSafeInteger(now) && now >= 0
       && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind) ? { completedAtMs: now } : {}),
@@ -783,7 +785,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               : result.text ? 'The last response hit its output limit. Return only the exact missing suffix of that response. '
                 + (responseBoundaryRecovery(config) ? 'You may replay the final incomplete line verbatim before continuing; the Host joins this exact overlap. Do not replay any complete line. ' : '')
                 + 'Incomplete tool calls were not executed.'
-                : 'The last response hit its output limit without visible content or a committed tool call. Continue from the last committed state in smaller steps; answer only if the task is complete.' }];
+                : toolFragmentOnly
+                  ? 'The last tool call was cut off. Incomplete tool calls were not executed. Keep all committed work and request one smaller, complete action from the current state.'
+                  : 'The last response hit its output limit without visible content or a committed tool call. Continue from the last committed state in smaller steps; answer only if the task is complete.' }];
         return { mode, messages };
       };
       const exhausted = (): Partial<RunSnapshot> => resumable

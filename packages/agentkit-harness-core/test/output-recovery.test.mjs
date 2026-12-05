@@ -871,7 +871,8 @@ for (const retryAfterMs of [5_000, 25_000]) test(`a ${retryAfterMs}ms Retry-Afte
   assert.equal(resumed.finalText, 'Recovered after the provider wait.');
 });
 
-for (const longRead of [true, false]) test(`a third reasoning recovery requires a measured reduction in reusable source reads (long=${longRead})`, async () => {
+for (const [longRead, partialTool] of [[true, false], [false, false], [true, true], [false, true]])
+test(`a third reasoning recovery requires a measured reduction in reusable source reads (long=${longRead}, fragment=${partialTool})`, async () => {
   const { config, snapshot } = fixture({
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
@@ -885,8 +886,20 @@ for (const longRead of [true, false]) test(`a third reasoning recovery requires 
     snapshot.messages.push({ role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: {} }] },
       { role: 'tool', name, callId, toolOutcome: 'ok', content: text });
   }
-  snapshot.continuations = 2;
   snapshot.reasoningStallRetry = true;
+  snapshot.continuations = partialTool ? 1 : 2;
+  if (partialTool) {
+    const fragment = response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'tool-call/v1',
+      usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8145 } });
+    const afterFragment = reduceModel(snapshot, fragment, config, 95_000, 0, digest, undefined, undefined, { elapsedMs: 95_000 });
+    assert.equal(afterFragment.phase, 'preparing_context');
+    assert.ok(!afterFragment.pendingTools?.length);
+    assert.equal(afterFragment.messages.at(-1).role, 'user');
+    assert.match(afterFragment.messages.at(-1).content, /Incomplete tool calls were not executed/);
+    Object.assign(snapshot, afterFragment);
+    assert.equal(snapshot.continuations, 2);
+    assert.equal(snapshot.reasoningStallRetry, true);
+  }
   const result = response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
     usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } });
   const change = reduceModel(snapshot, result, config, 120_000, 0, digest, undefined, undefined, { elapsedMs: 120_000 });

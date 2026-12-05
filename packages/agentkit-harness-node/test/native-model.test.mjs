@@ -351,6 +351,19 @@ test('HTTP throttling preserves the reported token quota unit without copying th
   }
 });
 
+test('HTTP throttling records the allowlisted gateway type without assuming a quota unit', async () => {
+  const { result, requests } = await collect(0, 'openai-chat', () => ({
+    status: 429, headers: { ...JSON_HEADERS, 'Retry-After': '7' },
+    body: JSON.stringify({ error: { type: 'IPM Ratelimit', message: 'Endpoint throttle PRIVATE_PROVIDER_BYTES' } }),
+  }), makeRequest());
+  assert.equal(requests.length, 1);
+  assert.equal(result.kind, 'provider_retryable_error');
+  assert.equal(result.failureKind, 'rate_limit');
+  assert.equal(result.retryAfterMs, 7000);
+  assert.deepEqual(result.failureDiagnostic.gateway, { type: 'IPM Ratelimit' });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROVIDER_BYTES/);
+});
+
 test('provider diagnostic HTTP: SQLite cold reopen preserves safe provenance after retries exhaust', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'native-provider-diagnostic-'));
   const filename = join(directory, 'runs.sqlite'); let store;

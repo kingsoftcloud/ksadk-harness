@@ -26,7 +26,9 @@ export const MODEL_PROVIDER_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR
   'NotFoundError', 'AuthenticationError', 'PermissionDeniedError', 'RateLimitError',
 ] as const);
 export const MODEL_GATEWAY_ERROR_CODES = Object.freeze([...MODEL_PROVIDER_ERROR_CODES, 'context_length_exceeded'] as const);
-export const MODEL_GATEWAY_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR_TYPES, 'context_length_exceeded'] as const);
+export const MODEL_GATEWAY_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR_TYPES,
+  'context_length_exceeded', 'IPM Ratelimit',
+] as const);
 // Only structured correlation identifiers from the gateway are retained.
 export function isModelGatewayRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);

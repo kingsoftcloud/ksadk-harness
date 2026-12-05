@@ -32,7 +32,7 @@ import { canonical, currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDe
   validateModelFailure } from '@kingsoftcloud/agentkit-harness-core';
 import { publicErrorMessage } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { createEngineRuntime, engineApprovalSubject, ENGINE_APPROVAL_CONTRACT, ENGINE_EXECUTION_POLICY,
-  ENGINE_INPUT_IMAGES, studioRouteMindAuto } from './engine-runtime.mjs';
+  ENGINE_INPUT_IMAGES, studioRouteMindAuto, studioRouteMindBalanced } from './engine-runtime.mjs';
 import { ENGINE_VIEW_CONTRACT } from './engine-view-store.mjs';
 import { ENGINE_TOOL_POLICY } from './engine-tool-policy.mjs';
 import { ENGINE_CONTEXT } from './engine-context.mjs';
@@ -477,6 +477,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
         },
         routingTakeover: {
           returnsToDefault: () => host?.services?.routingAdvisor === true && studioRouteMindAuto(startup.model),
+          returnsAfterCutoff: () => host?.services?.routingAdvisor === true && studioRouteMindBalanced(startup.model),
           enabled: () => host?.services?.routingAdvisor === true,
           select: (runId, evidence, signal, envelope) => callHost('host/routingAdvisor', { runId, phase: 'takeover',
             envelope: { ...envelope, explicitOutputTokens: startup.model.requestOutputTokens ?? null },

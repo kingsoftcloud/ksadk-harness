@@ -26,7 +26,7 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
@@ -497,14 +497,18 @@ export class NativeKernel {
           && !snapshot.pendingTools.length && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
           && snapshot.workspaceRevision && config.contextPolicy?.enabled && modelRoom(snapshot, config) >= 2
           && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length) {
-          const previous = snapshot.parentRunId ? this.store.load(scope, snapshot.parentRunId) : null;
-          const receiptKeys = previous && takeoverReceiptKeys(previous);
+          const sourceRun = route.cutoffReturnAttempted ? runId : snapshot.parentRunId;
+          const returnAvailable = !route.cutoffReturnAttempted
+            || this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(runId) !== false;
+          const receiptKeys = returnAvailable && sourceRun ? takeoverReceiptKeys(this.store.load(scope, sourceRun)) : null;
           const pending = receiptKeys ? { ...route.active, returnToDefault: true as const, receiptKeys,
+            ...(route.cutoffReturnAttempted ? { startedModelCalls: snapshot.usage.modelCalls } : {}),
             workspaceRevision: snapshot.workspaceRevision, goalRevision: snapshot.goalRevision,
             previousCompactions: snapshot.contextState?.compactions ?? 0, previousContext: snapshot.contextState,
             previousPhase: 'preparing_context' as const } : null;
+          const { returnRequested: _request, ...retainedRoute } = route;
           const batch = transition(snapshot, {
-            executionRoutingTakeover: { evaluated: route.evaluated, active: route.active, ...(pending ? { pending } : {}) },
+            executionRoutingTakeover: { ...retainedRoute, ...(pending ? { pending } : {}) },
             ...(pending ? { phase: 'compacting', preparedContext: null,
               context: { ...snapshot.context, preparedCursor: null } } : {}),
           }, pending ? [{ kind: 'routing.return_compaction_started', payload: { previousModelId: route.active.modelId } }] : [],
@@ -914,7 +918,11 @@ export class NativeKernel {
     const handoff = intent.kind === 'model' && configuration.modelRecoveryPolicy === 'pure-inference/v1'
       && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
       && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
-    const routing = snapshot.executionRoutingTakeover?.active;
+    const takeover = snapshot.executionRoutingTakeover, routing = takeover?.active;
+    const returnLimits = intent.kind === 'model' && intent.payload.purpose === 'compaction'
+      && takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault ? takeover.pending.limits : undefined;
+    const returnReserve = returnLimits?.firstActionMs
+      ? returnLimits.firstActionMs + Math.max(returnLimits.deliveryReserveMs ?? 0, reserve) : 0;
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
@@ -924,8 +932,9 @@ export class NativeKernel {
     const allowWorkspaceRepair = taskRecovery ? workspaceRepairCanUseReserve(snapshot, configuration)
       : workspaceRepairInDeliveryWindow(snapshot, configuration);
     const normalReserve = (handoff || taskRecovery) && !allowWorkspaceRepair ? reserve : 0;
-    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve));
-    const boundaryCode = () => routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
+    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve, returnReserve));
+    const boundaryCode = () => returnReserve > 0 ? 'routing_return_summary_time_unavailable'
+      : routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
       : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'
         : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
     const timeoutMs = Math.min(portTimeout, wallBoundary() - started);
@@ -1074,6 +1083,17 @@ export class NativeKernel {
           if (intent.payload.purpose !== 'initial_plan') {
             const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey, configuration);
             if (evidence) changes.executionRoutingEvidence = evidence;
+            if (this.routingTakeover?.returnsAfterCutoff?.() && this.routingTakeover.enabled?.(snapshot.runId) !== false
+              && modelRoom(snapshot, configuration) >= 2) {
+              const remaining = configuration.limits.maxWallMs === null ? Infinity
+                : configuration.limits.maxWallMs - this.elapsed(snapshot, settledAt);
+              const returning = requestCutoffReturn({ ...snapshot, ...changes }, configuration, result, remaining);
+              if (returning) {
+                changes.executionRoutingTakeover = returning;
+                facts.push({ kind: 'routing.return_requested', payload: { reason: 'slow_reasoning_cutoff',
+                  remainingMs: Math.floor(remaining), previousModelId: returning.active!.modelId } });
+              }
+            }
           }
           if (changes.outputRestarts === snapshot.outputRestarts + 1)
             facts.push({ kind: 'output.restarted', payload: outputRestartPayload(snapshot, { ...snapshot, ...changes }) });
@@ -1428,6 +1448,10 @@ export class NativeKernel {
           phase: intent.payload.purpose === 'compaction' ? 'compacting' : 'preparing_context',
           diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
         facts.push({ kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey } });
+      } else if (code === 'routing_return_summary_time_unavailable' && intent.kind === 'model') {
+        raw = { code }; status = 'failed';
+        changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
+        facts.push({ kind: 'routing.return_deferred', payload: { reason: code } });
       } else if (code === 'routing_delivery_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',
@@ -1716,13 +1740,15 @@ export class NativeKernel {
         }
         if (compaction) {
           const chunk = snapshot.contextState?.compaction?.chunk;
+          const takeover = snapshot.executionRoutingTakeover;
+          const summarizeOnDefault = takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault;
           invariant(chunk && chunk.projectionDigest === this.digest(chunk.messages), 'context_summary_quote_changed');
           return this.ports.model.generate({ ...context, profile: { ...copy(contextSummaryProfile(configuration)), maxOutputTokens: chunk.maxOutputTokens },
             purpose: 'compaction', messages: copy(chunk.messages), tools: [], finalizationOnly: false,
             ...(snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking
               ? { disableRoutingSummaryThinking: true as const } : {}),
-            ...(snapshot.executionRoutingTakeover?.active ? { routingModel: {
-              profileId: snapshot.executionRoutingTakeover.active.profileId, modelId: snapshot.executionRoutingTakeover.active.modelId,
+            ...(takeover?.active && !summarizeOnDefault ? { routingModel: {
+              profileId: takeover.active.profileId, modelId: takeover.active.modelId,
             } } : {}), maxInlineImageBytes: configuration.limits.maxInlineImageBytes }, emit);
         }
         assertGuidanceRetained(snapshot, modelContextMessages(snapshot, this.digest));
@@ -1854,6 +1880,7 @@ export class NativeKernel {
           invariant(counter, 'context_tokenizer_binding_mismatch');
           const tools = modelToolCatalog(snapshot, configuration, this.policies);
           const takeover = snapshot.executionRoutingTakeover;
+          const summarizeOnDefault = takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault;
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
             ...(this.ports.workspace?.confirmReadViews && (takeover?.pending?.limits || takeover?.active?.limits)
@@ -1878,7 +1905,7 @@ export class NativeKernel {
               const profile = purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
               const count = await counter.countRequest({ ...context, profile: { ...copy(profile), maxOutputTokens },
                 messages: purpose === 'task' ? initialPlanMessages(snapshot, configuration, projected) : projected, tools, purpose, maxOutputTokens,
-                ...(snapshot.executionRoutingTakeover?.active ? { routingModel: snapshot.executionRoutingTakeover.active } : {}),
+                ...(takeover?.active && (purpose !== 'compaction' || !summarizeOnDefault) ? { routingModel: takeover.active } : {}),
                 ...(purpose === 'compaction' && snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking
                   ? { disableRoutingSummaryThinking: true as const } : {}),
                 maxInlineImageBytes: configuration.limits.maxInlineImageBytes });

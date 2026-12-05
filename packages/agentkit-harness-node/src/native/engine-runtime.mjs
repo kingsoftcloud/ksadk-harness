@@ -117,11 +117,15 @@ export function studioRouteMindAuto(model) {
     && studioRouteMindGateway(model.baseUrl);
 }
 
+export function studioRouteMindBalanced(model) {
+  return studioRouteMindAuto(model)
+    && new URL(model.baseUrl).pathname.toLowerCase().startsWith('/agentkit/models/routemind-balanced%3a');
+}
+
 /** The StarFlow balanced endpoint implements this switch before routing. */
 export function projectBalancedActionRecovery(request, model) {
   if (!request.reasoningActionRecovery || request.routingModel || request.finalizationOnly
-    || request.profile.thinkingMode !== undefined || !studioRouteMindAuto(model)
-    || !new URL(model.baseUrl).pathname.toLowerCase().startsWith('/agentkit/models/routemind-balanced%3a')) return request;
+    || request.profile.thinkingMode !== undefined || !studioRouteMindBalanced(model)) return request;
   const { reasoningEffort: _effort, ...profile } = request.profile;
   return { ...request, profile: { ...profile, thinkingMode: 'disabled' } };
 }
@@ -516,14 +520,19 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const providerCompatibilityPolicy = admitProviderCompatibilityPolicy('kspmas-gateway', {
       protocol: 'openai-chat', model: request.routingModel.modelId, baseUrl: description.baseUrl,
     });
+    return { ...withoutPriorRouteReplay(request), profile: { ...request.profile, providerCompatibilityPolicy } };
+  }
+  function withoutPriorRouteReplay(request) {
     const handoff = request.messages.findLastIndex(message => message.kind === 'routing_handoff');
-    const messages = handoff < 0 ? request.messages : request.messages.map((message, index) => {
+    if (handoff < 0) return request;
+    const messages = request.messages.map((message, index) => {
       if (index >= handoff) return message;
       const { providerReplay, replayToolIds, providerReplayProjection, ...portable } = message;
       return portable;
     });
-    return { ...request, profile: { ...request.profile, providerCompatibilityPolicy }, messages };
+    return { ...request, messages };
   }
+  const projectDefaultWire = request => studioRouteMindAuto(model) ? withoutPriorRouteReplay(request) : request;
   function projectLeadership(request) {
     if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly) return request;
     const delegation = request.tools.find(tool => tool.name === 'native_delegate');
@@ -564,7 +573,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     countRequest: request => request.routingModel
       ? takeoverCounter.countRequest(projectRoutedRequest(request))
       : useSummary(request) ? summaryCounter.countRequest(projectBoundSummary(request))
-        : context.port.tokens.countRequest(request) } };
+        : context.port.tokens.countRequest(projectDefaultWire(request)) } };
   const contextPolicy = { ...context.policy, taskOutputBudget: 'remaining-context/v1',
     summaryRequestBudget: 'remaining-context/v1', summaryInputPolicy: 'tool-result-preview/v1', summaryProfile,
     summaryOutputCeiling: summaryProfile.maxOutputTokens };
@@ -583,7 +592,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   } });
   const runModelPort = { ...modelPort, generate(request, emit) {
     if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request)
-      : projectBalancedActionRecovery(projectLeadership(request), model), emit);
+      : projectBalancedActionRecovery(projectLeadership(projectDefaultWire(request)), model), emit);
     return takeoverPort.generate(projectRoutedRequest(request), emit);
   } };
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });

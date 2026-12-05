@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel } from '../dist/index.mjs';
+import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
+import { requestCutoffReturn } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
@@ -25,6 +26,120 @@ test('only a sealed pure-thinking cutoff increments the streak and faults do not
     'sealed-thinking').pureCutoffsWithoutProgress, 2);
   assert.equal(overreported.usage.reasoningTokens, 8193);
   assert.equal(modelRoutingEvidence(snapshot, { ...cutoff, outputBoundary: 'tool-call/v1' }, 'partial-tool').pureCutoffsWithoutProgress, 0);
+});
+
+test('a slow cascade cutoff returns to the admitted default once and verifies the repair in the same run', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+    evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' };
+  const { config, snapshot } = fixture({ hostVerification: verifier,
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
+      triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
+      maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 1, maxSummaryRetries: 1 },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, maxModelCalls: 15, maxRepairs: 3 },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+  });
+  const checks = (status, evidenceRefs = ['original-check']) => [{ id: config.contract.acceptance[0].id,
+    verifierId: verifierRef, verifierVersion: '1', status, verificationMethod: 'deterministic', repairable: status !== 'passed',
+    safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
+  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: 1,
+    limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
+      firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
+    compactionDigest: 'earlier-handoff', receiptKeys: [] };
+  const start = { ...snapshot, activeElapsedMs: 82_000, phase: 'preparing_context', verificationToolCalls: 0,
+    workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1', workspaceObservationStatus: 'captured',
+    usage: { ...snapshot.usage, modelCalls: 2 }, executionRoutingTakeover: { evaluated: 'earlier-failure', active },
+    messages: [...snapshot.messages, { role: 'assistant', content: 'Old tentative draft. '.repeat(160) }],
+    verification: { status: 'failed', contractRevision: config.contract.revision,
+      workspaceDependency: 'required', workspaceRevision: 'v1', checks: checks('failed') } };
+  const cutoff = { kind: 'output_limit', text: '', toolCalls: [], usageReported: true,
+    outputBoundary: 'no-visible-output/v1', textCommitVersion: 'provider-finished-text/v1',
+    usage: { ...emptyUsage(), inputTokens: 10000, outputTokens: 8192, reasoningTokens: 8192 },
+    transportObservation: { contract: 'model-transport-observation/v1', elapsedMs: 73_000, phase: 'stream', headersMs: 100,
+      bodyChunks: 16, bodyBytes: 2048, lastByteMs: 73_000, lastFrameMs: 73_000,
+      lastOutputMs: 73_000, lastToolDeltaMs: null } };
+  const afterCutoff = { ...start, reasoningStallRetry: true };
+  assert.ok(requestCutoffReturn(afterCutoff, config, cutoff, 85_000).returnRequested);
+  assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 54_999), undefined);
+  assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 103_000), undefined);
+  assert.equal(requestCutoffReturn({ ...afterCutoff, verification: null }, config, cutoff, 85_000), undefined);
+  assert.equal(requestCutoffReturn(afterCutoff, config, { ...cutoff, outputBoundary: 'tool-call/v1' }, 85_000), undefined);
+
+  let clock = 0, revision = 'v1', routes = 0, summaries = 0, cutoffs = 0, defaultCalls = 0;
+  const effects = [], checked = ['v1'];
+  const store = new MemoryRunStore();
+  const kernel = new NativeKernel({ store, digest, owner: 'cutoff-return', monotonicNow: () => clock,
+    routingTakeover: { enabled: () => true, returnsAfterCutoff: () => true,
+      async select() { routes++; return null; } },
+    ports: {
+      context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
+        async countText({ text }) { return Math.ceil(text.length / 4); },
+        async countRequest({ messages }) { return 100 + Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4); } } },
+      workspace: { async observe() { return { status: 'ok', revision, changedPaths: [] }; } },
+      model: { async generate(request) {
+        if (request.purpose === 'compaction') {
+          summaries++; assert.equal(request.routingModel, undefined);
+          assert.equal(request.disableRoutingSummaryThinking, true);
+          return { kind: 'final_candidate', text: 'The bound check failed on v1. Repair and recheck.', toolCalls: [], usage: emptyUsage() };
+        }
+        if (request.routingModel) {
+          assert.equal(request.routingModel.modelId, 'slow-model');
+          if (cutoffs++ === 0) {
+            return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+              toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
+          }
+          clock += 73_000;
+          return cutoff;
+        }
+        defaultCalls++;
+        assert.ok(request.messages.some(m => m.kind === 'routing_handoff'));
+        assert.ok(request.reasoningActionRecovery);
+        return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+          toolCalls: [{ name: 'edit_workspace_file', callId: 'default-edit', arguments: { path: 'module.js' } }] };
+      } },
+      tools: { async execute({ call }) {
+        effects.push(call.name);
+        if (call.name === 'read_workspace_file') return { status: 'ok', content:
+          { ok: true, path: 'module.js', content: 'return 4;', partial: false, truncated: false } };
+        if (call.name === 'edit_workspace_file') {
+          revision = 'v2';
+          return { status: 'ok', content: 'Changed', workspaceChangedPaths: ['module.js'] };
+        }
+        assert.ok(!checked.includes(revision));
+        checked.push(revision);
+        return { status: 'ok', content: { exit_code: revision === 'v2' ? 0 : 1,
+          backend: 'sandbox/local_process', evidence_incomplete: false } };
+      } },
+      verification: { async verify(request) {
+        const status = !checked.includes(revision) ? 'not_run' : revision === 'v2' ? 'passed' : 'failed';
+        return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+          checks: checks(status, ['current-receipt']) });
+      } },
+    } });
+  store.create(config, snapshot);
+  const fixtureLease = store.acquire(scope, 'run', 'earlier-worker', 0, 1000);
+  store.commit(scope, 'run', fixtureLease, 1, snapshot.revision, transition(snapshot, start, []));
+  store.release(scope, 'run', fixtureLease);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, summaries, cutoffs, defaultCalls, effects,
+    elapsed: result.activeElapsedMs,
+    events: store.events(scope, 'run').filter(event => /^(routing\.|context\.|run\.|budget\.|effect.failure)/.test(event.kind))
+      .map(event => [event.kind, event.payload.reason, event.payload.wallMsRemaining, event.payload.cause]) }));
+  assert.equal(result.verification.workspaceRevision, 'v2');
+  assert.deepEqual(effects, ['read_workspace_file', 'edit_workspace_file', 'run_command']);
+  assert.deepEqual(checked, ['v1', 'v2']);
+  assert.equal(summaries, 1);
+  assert.equal(cutoffs, 2);
+  assert.equal(defaultCalls, 1);
+  assert.equal(routes, 0);
+  assert.equal(result.executionRoutingTakeover.active, undefined);
+  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, true);
+  const events = store.events(scope, 'run');
+  assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, 1);
 });
 
 test('a failed workspace receipt keeps the cutoff incident until verified progress', () => {

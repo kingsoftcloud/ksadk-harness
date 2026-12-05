@@ -499,7 +499,10 @@ export class NativeKernel {
           && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length) {
           const sourceRun = route.cutoffReturnAttempted ? runId : snapshot.parentRunId;
           const returnAvailable = !route.cutoffReturnAttempted
-            || this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(runId) !== false;
+            || this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(runId) !== false
+              && canRequestReasoningRepair(snapshot, config, config.tools)
+              && hasRoutingDeliveryTime(route.active.limits, config.limits.maxWallMs === null
+                ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot));
           const receiptKeys = returnAvailable && sourceRun ? takeoverReceiptKeys(this.store.load(scope, sourceRun)) : null;
           const pending = receiptKeys ? { ...route.active, returnToDefault: true as const, receiptKeys,
             ...(route.cutoffReturnAttempted ? { startedModelCalls: snapshot.usage.modelCalls } : {}),

@@ -50,7 +50,7 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
-  const start = { ...snapshot, activeElapsedMs: 82_000, phase: 'preparing_context', verificationToolCalls: 0,
+  const start = { ...snapshot, activeElapsedMs: 75_000, phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1', workspaceObservationStatus: 'captured',
     usage: { ...snapshot.usage, modelCalls: 2 }, executionRoutingTakeover: { evaluated: 'earlier-failure', active },
     messages: [...snapshot.messages, { role: 'assistant', content: 'Old tentative draft. '.repeat(160) }],
@@ -59,13 +59,13 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
   const cutoff = { kind: 'output_limit', text: '', toolCalls: [], usageReported: true,
     outputBoundary: 'no-visible-output/v1', textCommitVersion: 'provider-finished-text/v1',
     usage: { ...emptyUsage(), inputTokens: 10000, outputTokens: 8192, reasoningTokens: 8192 },
-    transportObservation: { contract: 'model-transport-observation/v1', elapsedMs: 73_000, phase: 'stream', headersMs: 100,
-      bodyChunks: 16, bodyBytes: 2048, lastByteMs: 73_000, lastFrameMs: 73_000,
-      lastOutputMs: 73_000, lastToolDeltaMs: null } };
+    transportObservation: { contract: 'model-transport-observation/v1', elapsedMs: 63_000, phase: 'stream', headersMs: 100,
+      bodyChunks: 16, bodyBytes: 2048, lastByteMs: 63_000, lastFrameMs: 63_000,
+      lastOutputMs: 63_000, lastToolDeltaMs: null } };
   const afterCutoff = { ...start, reasoningStallRetry: true };
-  assert.ok(requestCutoffReturn(afterCutoff, config, cutoff, 85_000).returnRequested);
+  assert.ok(requestCutoffReturn(afterCutoff, config, cutoff, 102_000).returnRequested);
   assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 54_999), undefined);
-  assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 103_000), undefined);
+  assert.equal(requestCutoffReturn(afterCutoff, config, cutoff, 118_000), undefined);
   assert.equal(requestCutoffReturn({ ...afterCutoff, verification: null }, config, cutoff, 85_000), undefined);
   assert.equal(requestCutoffReturn(afterCutoff, config, { ...cutoff, outputBoundary: 'tool-call/v1' }, 85_000), undefined);
 
@@ -92,7 +92,7 @@ test('a slow cascade cutoff returns to the admitted default once and verifies th
             return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
           }
-          clock += 73_000;
+          clock += 63_000;
           return cutoff;
         }
         defaultCalls++;

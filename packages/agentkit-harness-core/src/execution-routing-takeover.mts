@@ -56,8 +56,8 @@ export function routingRateLimit(snapshot: RunSnapshot, result: ModelResult): Ro
   return { ...state, active: { ...active, rateLimitedAttempts: (active.rateLimitedAttempts ?? 0) + 1 } };
 }
 
-/** Keep the remaining repair window on the original Auto endpoint when
- * another attempt as slow as this pure-thinking response would consume it. */
+/** Keep enough time to act and verify if another takeover attempt spends
+ * the same time on reasoning and returns without a usable action. */
 export function requestCutoffReturn(snapshot: RunSnapshot, config: RunConfiguration, result: ModelResult,
   remainingMs: number): RoutingTakeoverState | undefined {
   const state = snapshot.executionRoutingTakeover, active = state?.active;
@@ -67,7 +67,8 @@ export function requestCutoffReturn(snapshot: RunSnapshot, config: RunConfigurat
     || !limits?.firstActionMs || !limits.deliveryReserveMs || duration === undefined
     || !reasoningOnlyCutoff(result, true) || !canRequestReasoningRepair(snapshot, config, config.tools)) return;
   const reserve = Math.max(limits.deliveryReserveMs, config.limits.finalizationReserveWallMs);
-  if (remainingMs <= reserve + limits.firstActionMs || duration <= remainingMs - reserve) return;
+  const repairWindow = reserve + limits.firstActionMs;
+  if (remainingMs <= repairWindow || remainingMs >= duration + repairWindow) return;
   return { ...state, returnRequested: true, cutoffReturnAttempted: true };
 }
 

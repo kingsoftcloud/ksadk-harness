@@ -79,6 +79,18 @@ export function initialPlanMessages(snapshot: RunSnapshot, config: RunConfigurat
     : 'First give a concise step-by-step execution plan for the current user request. Tools are unavailable in this step. The next step will execute the plan.';
   return [{ role: 'system', content: instruction }, ...messages];
 }
+// A file mentioned only as evidence (e.g. in the acceptance command) is
+// not an edit target. Ambiguous prose keeps the normal tool admission.
+function namedRepairTarget(snapshot: RunSnapshot, path: unknown): path is string {
+  if (typeof path !== 'string' || !path || path.startsWith('/') || path.includes('\\')
+    || path.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  const targets = [];
+  for (const line of snapshot.goal.split(/\r?\n/)) {
+    const match = /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+|fix\s+)\s*[`"]?([^\s`"，。,;；]+?)[`"]?(?:[。.]?$|[，；;])/i.exec(line.trim());
+    if (match?.[1]) targets.push(match[1]);
+  }
+  return targets.length ? targets.includes(path) : snapshot.workspaceModifiedPaths.includes(path);
+}
 /** One repair inference after the recovery view fetched a source named in the goal.
  * Bind it to the same failed checkpoint and the actual read receipts. */
 function recoveryEditPaths(snapshot: RunSnapshot): string[] {
@@ -98,8 +110,7 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
   if (!receipts.every(receipt => receipt.name === 'read_workspace_file' && receipt.toolOutcome === 'ok')) return [];
   return [...new Set(turn.toolCalls.flatMap(call => {
     const path = call.arguments.path;
-    return typeof path === 'string' && path && !path.startsWith('/') && !path.includes('\\')
-      && path.split('/').every(part => part && part !== '.' && part !== '..') && snapshot.goal.includes(path) ? [path] : [];
+    return namedRepairTarget(snapshot, path) ? [path] : [];
   }))];
 }
 
@@ -617,10 +628,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               ...(discovery ? { loaded_tool_names: discovery.names,
                 instruction: 'The whole batch was not executed. Complete definitions for the listed tools are loaded in the next request. Resubmit valid calls by their exact names; normal permissions and approvals still apply.' } : {}) }) }))] };
       }
-      if (recoveryViewPending(snapshot, config) && workspaceReceiptRepairPending(snapshot, config)
+      const routeRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
+        && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
+        && result.toolCalls.some(call => typeof call.arguments.path === 'string' && snapshot.workspaceModifiedPaths.includes(call.arguments.path));
+      if ((recoveryViewPending(snapshot, config) || routeRepair) && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
         && result.toolCalls.length && result.toolCalls.every(call => call.name === 'read_workspace_file')
-        && result.toolCalls.some(call => typeof call.arguments.path === 'string' && call.arguments.path.length
-          && snapshot.goal.includes(call.arguments.path))) {
+        && result.toolCalls.some(call => namedRepairTarget(snapshot, call.arguments.path))) {
         base.context = { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
           callIds: result.toolCalls.map(call => call.callId) } };

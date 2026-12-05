@@ -435,6 +435,12 @@ test('after a stalled repair reads the named source, only its next inference foc
   const admitted = reduceModel(failed, read('module.js'), config, 0, 0, digest);
   assert.equal(admitted.phase, 'executing_tools');
   assert.equal(reduceModel(failed, read('other.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
+  const ambiguous = { ...failed, goal: 'Inspect module.js and leave it unchanged.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`' };
+  assert.equal(reduceModel(ambiguous, read('module.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
+  const takeover = { ...failed, continuations: 0, reasoningStallRetry: false, workspaceModifiedPaths: ['module.js'],
+    executionRoutingTakeover: { active: { budgetRunId: failed.runId } } };
+  assert.ok(reduceModel(takeover, read('module.js'), config, 0, 0, digest).context?.recoveryRepairRead);
+  assert.equal(reduceModel(takeover, read('tests.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
   const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const [edit] = advertisedTools(ready, config);

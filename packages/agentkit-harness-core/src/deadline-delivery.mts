@@ -57,15 +57,18 @@ export function rememberDeliveryWrite(snapshot: RunSnapshot, call: ToolCall, res
   if (!path || path.startsWith('/') || path.includes('\\') || path.split('/').some(part => !part || ['.', '..'].includes(part))) return {};
   return { deliveryArtifacts: { goalRevision: snapshot.goalRevision, paths: [...new Set([...writtenDeliveryPaths(snapshot), path])].slice(0, 2048) } };
 }
-export function scopedDeliveryReader(tool: ToolDefinition, snapshot: RunSnapshot): ToolDefinition | null {
-  const paths = writtenDeliveryPaths(snapshot);
-  if (tool.deliveryArtifactRole !== 'read' || !tool.readOnly || tool.contextRole !== 'workspace_read' || !paths.length) return null;
+export function workspacePathParameters(tool: ToolDefinition, paths: string[]) {
   const parameters = copy(tool.parameters), properties = parameters.properties && typeof parameters.properties === 'object'
     && !Array.isArray(parameters.properties) ? parameters.properties : {};
   const path = properties.path && typeof properties.path === 'object' && !Array.isArray(properties.path) ? properties.path : {};
   parameters.properties = { ...properties, path: { ...path, enum: paths } };
   parameters.allOf = [...Array.isArray(parameters.allOf) ? parameters.allOf : [], { properties: { path: { enum: paths } }, required: ['path'] }];
-  return { ...copy(tool), parameters, description: tool.description
+  return parameters;
+}
+export function scopedDeliveryReader(tool: ToolDefinition, snapshot: RunSnapshot): ToolDefinition | null {
+  const paths = writtenDeliveryPaths(snapshot);
+  if (tool.deliveryArtifactRole !== 'read' || !tool.readOnly || tool.contextRole !== 'workspace_read' || !paths.length) return null;
+  return { ...copy(tool), parameters: workspacePathParameters(tool, paths), description: tool.description
     + ' In the deadline delivery window, inspect only these paths already successfully written by this Run for its current goal. '
     + 'This permits checking exact text before an edit; it grants no further exploration or acceptance.' };
 }

@@ -437,6 +437,15 @@ test('after a stalled repair reads the named source, only its next inference foc
   assert.equal(reduceModel(failed, read('other.js'), config, 0, 0, digest).context?.recoveryRepairRead, undefined);
   const receipt = { role: 'tool', name: 'read_workspace_file', callId: 'focus', toolOutcome: 'ok', content: 'export default 1;' };
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
+  const [edit] = advertisedTools(ready, config);
+  assert.deepEqual(edit.parameters.properties.path.enum, ['module.js']);
+  const mixed = ['module.js', 'grade.js'].map((path, i) => ({ callId: String(i), name: 'edit_workspace_file', arguments: { path } }));
+  const beforeResponse = { ...ready, usage: { ...ready.usage, modelCalls: 3 } };
+  const rejected = reduceModel(beforeResponse, { ...call('edit_workspace_file'), toolCalls: mixed }, config, 0, 0, digest);
+  assert.deepEqual(rejected.pendingTools, []);
+  assert.ok(rejected.messages.slice(-2).every(message => JSON.parse(message.content).reason === 'repair_edit_outside_target'));
+  assert.deepEqual(advertisedTools({ ...beforeResponse, ...rejected }, config)[0].parameters.properties.path.enum, ['module.js']);
+  assert.equal(reduceModel(beforeResponse, { ...call('edit_workspace_file'), toolCalls: [mixed[0]] }, config, 0, 0, digest).phase, 'executing_tools');
   for (const catalog of [advertisedTools, modelToolCatalog]) {
     const names = state => catalog(state, config).map(tool => tool.name);
     assert.deepEqual(names(structuredClone(ready)), ['edit_workspace_file']);

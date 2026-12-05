@@ -21,7 +21,7 @@ import { fullBudgetOutputRecovery, recoveryViewPending, responseBoundaryRecovery
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
-import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, wallDeliveryOnly } from './deadline-delivery.mjs';
+import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly } from './deadline-delivery.mjs';
 import { executionContinuityView, nextContinuityState } from './context-planning.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -81,23 +81,33 @@ export function initialPlanMessages(snapshot: RunSnapshot, config: RunConfigurat
 }
 /** One repair inference after the recovery view fetched a source named in the goal.
  * Bind it to the same failed checkpoint and the actual read receipts. */
-function completedRepairRead(snapshot: RunSnapshot): boolean {
+function recoveryEditPaths(snapshot: RunSnapshot): string[] {
   const read = snapshot.context.recoveryRepairRead;
   if (!read || typeof read !== 'object' || Array.isArray(read) || read.goalRevision !== snapshot.goalRevision
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
-    || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return false;
+    || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return [];
   const ids = read.callIds;
   const receipts = snapshot.messages.slice(-ids.length);
-  return receipts.length === ids.length && receipts.every((receipt, index) => !receipt.history
-    && receipt.role === 'tool' && receipt.name === 'read_workspace_file' && receipt.toolOutcome === 'ok'
-    && receipt.callId === ids[index]);
+  const turn = snapshot.messages.at(-ids.length - 1);
+  if (turn?.role !== 'assistant' || turn.history || turn.toolCalls?.length !== ids.length
+    || !receipts.every((receipt, i) => !receipt.history && receipt.role === 'tool'
+      && receipt.callId === ids[i] && turn.toolCalls![i]!.callId === ids[i])) return [];
+  if (Array.isArray(read.retryPaths) && receipts.every(receipt => receipt.kind === 'repair_edit_rejected')) {
+    return read.retryPaths.filter((path): path is string => typeof path === 'string');
+  }
+  if (!receipts.every(receipt => receipt.name === 'read_workspace_file' && receipt.toolOutcome === 'ok')) return [];
+  return [...new Set(turn.toolCalls.flatMap(call => {
+    const path = call.arguments.path;
+    return typeof path === 'string' && path && !path.startsWith('/') && !path.includes('\\')
+      && path.split('/').every(part => part && part !== '.' && part !== '..') && snapshot.goal.includes(path) ? [path] : [];
+  }))];
 }
 
 export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
   return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
     && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
-      || completedRepairRead(snapshot)) && workspaceReceiptRepairPending(snapshot, config);
+      || recoveryEditPaths(snapshot).length > 0) && workspaceReceiptRepairPending(snapshot, config);
 }
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
@@ -114,9 +124,10 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
   if (focusedReceiptRepair(snapshot, config)) {
-    if (completedRepairRead(snapshot)) {
+    const paths = recoveryEditPaths(snapshot);
+    if (paths.length) {
       const edit = admitted.find(tool => tool.name === 'edit_workspace_file');
-      if (edit) return [edit];
+      if (edit) return [{ ...edit, parameters: workspacePathParameters(edit, paths) }];
       return [...admitted, ...(submission ? [submission] : [])];
     }
     const hasSource = snapshot.messages.some(message => !message.history && message.role === 'tool'
@@ -576,8 +587,21 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (finalizationOnly({ ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } }, config)) {
         return { ...base, phase: 'finalizing', outcome: 'budget_exhausted', reason: 'tool_call_after_finalization_reserve' };
       }
-      const tools = advertisedTools({ ...snapshot,
-        usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } }, config, policies);
+      const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
+      const tools = advertisedTools(beforeCall, config, policies);
+      const paths = config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
+        ? recoveryEditPaths(beforeCall) : [];
+      if (paths.length && result.toolCalls.some(call => call.name === 'edit_workspace_file' && !paths.includes(String(call.arguments.path)))) {
+        const errors = snapshot.modelErrors + 1;
+        return { ...base, pendingTools: [], modelErrors: errors, phase: errors > config.profile.maxRetries ? 'paused' : 'preparing_context',
+          context: { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
+            workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
+            callIds: result.toolCalls.map(call => call.callId), retryPaths: paths } },
+          ...(errors > config.profile.maxRetries ? { resumePhase: 'preparing_context', reason: 'repair_edit_outside_target' } : {}),
+          messages: [...snapshot.messages, { ...message, toolCalls: result.toolCalls }, ...result.toolCalls.map(call => ({
+            role: 'tool' as const, kind: 'repair_edit_rejected', callId: call.callId, name: call.name, content: canonical({ status: 'not_dispatched',
+              reason: 'repair_edit_outside_target', targetPaths: paths, instruction: 'No edits ran. Reissue only the repair for the named target.' }) }))] };
+      }
       const discovery = discoverRejectedCalls(snapshot, config, result.toolCalls, tools);
       const discovered = discovery ? { ...snapshot, toolDiscovery: discovery.state } : snapshot;
       if (discovery || result.toolCalls.some(call => !tools.some(tool => tool.name === call.name)

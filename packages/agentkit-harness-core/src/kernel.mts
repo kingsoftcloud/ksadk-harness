@@ -23,7 +23,7 @@ import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from 
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
-import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
+import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
@@ -1544,11 +1544,12 @@ export class NativeKernel {
     const decisionSignal = AbortSignal.any([signal, AbortSignal.timeout(4500)]);
     let unavailable = false;
     const remainingCalls = modelRoom(snapshot, config);
+    const evidence = routingTakeoverEvidence(snapshot.executionRoutingEvidence);
     const envelope = { inputTokens: snapshot.preparedContext?.admission?.countedInputTokens
-      ?? snapshot.executionRoutingEvidence.inputTokens ?? 0,
+      ?? evidence.inputTokens ?? 0,
       sourceOutputTokens: config.profile.maxOutputTokens, remainingMs: Number.isFinite(remaining) ? Math.floor(remaining) : null,
       remainingModelCalls: Number.isFinite(remainingCalls) ? remainingCalls : null };
-    const selection = await port.select(snapshot.runId, snapshot.executionRoutingEvidence, decisionSignal, envelope).catch(() => {
+    const selection = await port.select(snapshot.runId, evidence, decisionSignal, envelope).catch(() => {
       unavailable = true;
       return null;
     });
@@ -1557,7 +1558,7 @@ export class NativeKernel {
     const valid = !decisionSignal.aborted && selection && admitRoutingLimits(selection.limits)
       && hasRoutingDeliveryTime(selection.limits, timeAfterDecision) && [selection.modelId, selection.profileId]
       .every(value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(value));
-    const evaluated = routingTakeoverIncident(snapshot.executionRoutingEvidence);
+    const evaluated = routingTakeoverIncident(evidence);
     const pending = valid ? { ...selection, startedModelCalls: snapshot.usage.modelCalls,
       workspaceRevision: snapshot.workspaceRevision, goalRevision: snapshot.goalRevision,
       previousCompactions: snapshot.contextState?.compactions ?? 0, previousContext: snapshot.contextState,

@@ -79,3 +79,9 @@ export function verificationRoutingEvidence(snapshot: RunSnapshot, config: RunCo
     passedChecks, failure: { fingerprint, workspaceRevision, failedEdits: priorFailure ? priorFailure.failedEdits + 1 : 0,
       advisorDiagnostic: { digest: diagnostic, repeated: priorFailure?.advisorDiagnostic?.digest === diagnostic } } };
 }
+
+/** Project the persisted verifier diagnostic into the RouteMind policy request. */
+export function routingTakeoverEvidence(evidence: ExecutionRoutingEvidence): ExecutionRoutingEvidence {
+  return evidence.boundary === 'verification-failure' && evidence.failure?.advisorDiagnostic?.repeated === true
+    ? { ...evidence, repeatedVerificationFailure: true } : evidence;
+}

@@ -3,7 +3,7 @@ import { canonical } from './values.mjs';
 import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextPlanningResult, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
-import type { ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
+import { routingTakeoverEvidence, type ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
 
 export interface RoutingTakeoverSelection {
   modelId: string;
@@ -137,11 +137,12 @@ export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): str
 export function canRouteTakeover(snapshot: RunSnapshot): snapshot is RunSnapshot & {
   phase: 'preparing_context' | 'paused' | 'finalizing'; executionRoutingEvidence: ExecutionRoutingEvidence; workspaceRevision: string;
 } {
-  const evidence = snapshot.executionRoutingEvidence;
+  const evidence = snapshot.executionRoutingEvidence && routingTakeoverEvidence(snapshot.executionRoutingEvidence);
   const repeated = snapshot.phase === 'finalizing' && snapshot.reason === 'repeated_verification_failure'
     && evidence?.repeatedVerificationFailure === true && (evidence.failure?.failedEdits ?? 0) >= 1;
   return Boolean(evidence && evidence.goalRevision === snapshot.goalRevision
-    && (evidence.boundary === 'reasoning-cutoff' || evidence.boundary === 'verification-failure' && !!evidence.failure)
+    && (evidence.boundary === 'reasoning-cutoff'
+      || evidence.boundary === 'verification-failure' && evidence.failure?.workspaceRevision === snapshot.workspaceRevision)
     && (snapshot.phase === 'preparing_context' || snapshot.phase === 'paused' && snapshot.reason === 'output_budget_exhausted' || repeated)
     && snapshot.workspaceRevision && !snapshot.pendingIntent && !snapshot.pendingTools.length
     && !snapshot.pendingInteraction && !snapshot.toolReconciliation && !snapshot.contextState?.compaction

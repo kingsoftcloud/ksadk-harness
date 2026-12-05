@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
-import { modelRoutingEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
+import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
 import { requestCutoffReturn } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
@@ -179,7 +179,7 @@ test('a failed workspace receipt keeps the cutoff incident until verified progre
   assert.equal(modelRoutingEvidence(snapshot, cutoff, 'new-cutoff', config).cutoffIncident, 'new-cutoff');
 });
 
-test('scoped advice waits for the same diagnostic on distinct revisions or repeated reasoning cutoffs', () => {
+test('routing evidence distinguishes repeated diagnostics on distinct revisions from progress or rechecks', () => {
   const { snapshot, config } = fixture({ contract: { objective: 'Repair the declared workspace.', acceptance: [acceptance()] } });
   const changes = { verificationToolCalls: snapshot.usage.toolCalls };
   function observe(workspaceRevision, safeSummary) {
@@ -191,11 +191,18 @@ test('scoped advice waits for the same diagnostic on distinct revisions or repea
     return digest(routingAdvisorChecks(report));
   }
   assert.equal(routingAdvisorHasStalled(snapshot, observe('preflight', '4 !== 14')), false);
+  assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, undefined);
   assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
+  const improved = snapshot.executionRoutingEvidence;
   assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
+  assert.equal(snapshot.executionRoutingEvidence, improved);
+  assert.equal(routingTakeoverEvidence(improved).repeatedVerificationFailure, undefined);
   const repeated = observe('stalled', '8 !== 14');
   assert.equal(routingAdvisorHasStalled(snapshot, repeated), true);
+  assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, true);
+  assert.equal(snapshot.executionRoutingEvidence.failure.workspaceRevision, 'stalled');
   assert.equal(routingAdvisorHasStalled(snapshot, observe('progress', '12 !== 14')), false);
+  assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, undefined);
   assert.equal(routingAdvisorHasStalled(snapshot, repeated), false);
   snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress = 2;
   assert.equal(routingAdvisorHasStalled(snapshot, 'current-check'), true);
@@ -223,8 +230,9 @@ test('takeover can evaluate a repeated sealed failure before finalizing, while d
   const terminal = { ...snapshot, phase: 'finalizing', outcome: 'partial', reason: 'repeated_verification_failure',
     workspaceRevision: 'edited-workspace', executionRoutingEvidence: {
       boundary: 'verification-failure', operationKey: 'verified-op', goalRevision: snapshot.goalRevision,
-      pureCutoffsWithoutProgress: 0, repeatedVerificationFailure: true, passedChecks: [],
-      failure: { failedEdits: 1, workspaceRevision: 'edited-workspace', fingerprint: 'same-failure' },
+      pureCutoffsWithoutProgress: 0, passedChecks: [],
+      failure: { failedEdits: 1, workspaceRevision: 'edited-workspace', fingerprint: 'same-failure',
+        advisorDiagnostic: { digest: 'same-diagnostic', repeated: true } },
     } };
   const first = { ...terminal, phase: 'preparing_context', executionRoutingEvidence: {
     ...terminal.executionRoutingEvidence, boundary: 'reasoning-cutoff', cutoffIncident: 'incident',
@@ -237,6 +245,11 @@ test('takeover can evaluate a repeated sealed failure before finalizing, while d
     ...first.executionRoutingEvidence, pureCutoffsWithoutProgress: 2,
   } }), true);
   assert.equal(canRouteTakeover(terminal), true);
+  assert.equal(canRouteTakeover({ ...terminal, workspaceRevision: 'unverified-workspace' }), false);
+  const oldEvaluated = routingTakeoverIncident(terminal.executionRoutingEvidence);
+  const evaluatedRepeat = routingTakeoverIncident(routingTakeoverEvidence(terminal.executionRoutingEvidence));
+  assert.equal(canRouteTakeover({ ...terminal, executionRoutingTakeover: { evaluated: oldEvaluated } }), true);
+  assert.equal(canRouteTakeover({ ...terminal, executionRoutingTakeover: { evaluated: evaluatedRepeat } }), false);
   assert.equal(canRouteTakeover({ ...terminal, reason: 'required_acceptance_blocked' }), false);
   assert.equal(canRouteTakeover({ ...terminal, executionRoutingEvidence: { ...terminal.executionRoutingEvidence,
     failure: { ...terminal.executionRoutingEvidence.failure, failedEdits: 0 } } }), false);

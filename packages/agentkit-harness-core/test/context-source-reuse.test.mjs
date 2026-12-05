@@ -116,8 +116,10 @@ test('a current required workspace check supersedes old acceptance logs in the m
     { role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: args }] },
     { role: 'tool', callId, name, toolOutcome: 'ok', content: canonical(content) },
   ];
-  const completed = (id, task, cmd = command) => pair(id, 'run_command', { command: cmd }, { command: cmd,
-    task_id: task, backend: 'sandbox/local_process', status: 'failed', exit_code: 1, evidence_incomplete: false });
+  const completed = (id, task, cmd = command, flags = {}) => pair(id, 'run_command', { command: cmd }, { command: cmd,
+    task_id: task, backend: 'sandbox/local_process', status: 'failed', exit_code: 1, evidence_incomplete: false,
+    ok: true, output_may_be_truncated: false, stdout: 'First assertion\n' + id.repeat(400),
+    stderr: 'diagnostic tail', stdout_cursor: id.length * 400 + 16, stderr_cursor: 15, ...flags });
   const page = (id, task, flags = {}) => pair(id, 'read_command_output', { task_id: task }, {
     ok: true, task_id: task, status: 'failed', exit_code: 1, evidence_incomplete: false, output_may_be_truncated: false,
     stdout: id.repeat(400), stderr: 'diagnostic tail', stdout_cursor: id.length * 400, stderr_cursor: 15, ...flags,
@@ -126,9 +128,12 @@ test('a current required workspace check supersedes old acceptance logs in the m
   const extra = page('unrelated-output', 'other-task'), reread = page('fresh-older-output', 'old-task');
   const recent = page('current-output', 'current-task');
   const check = { role: 'user', kind: 'verification_observation', content: 'The current workspace check failed at line 42.' };
-  snapshot.messages.push(...completed('old-acceptance', 'old-task'), ...historical, ...pending,
+  const oldCommand = completed('old-acceptance', 'old-task');
+  const incompleteCommand = completed('incomplete-inline', 'incomplete-task', command, { output_may_be_truncated: true });
+  const currentCommand = completed(current, 'current-task');
+  snapshot.messages.push(...oldCommand, ...incompleteCommand, ...historical, ...pending,
     ...completed('unrelated-command', 'other-task', 'npm run lint'), ...extra,
-    ...completed(current, 'current-task'), check, ...recent, ...reread);
+    ...currentCommand, check, ...recent, ...reread);
   const before = structuredClone(snapshot);
   const project = sourceReuseProjector(snapshot, config, digest);
   const view = project(snapshot.messages);
@@ -147,6 +152,23 @@ test('a current required workspace check supersedes old acceptance logs in the m
   assert.deepEqual(project(withoutCurrent), withoutCurrent);
   const stale = { ...snapshot, workspaceRevision: 'unverified' };
   assert.deepEqual(sourceReuseProjector(stale, config, digest)(snapshot.messages), snapshot.messages);
+  assert.deepEqual(get(view, 'old-acceptance'), oldCommand[1]);
+
+  const takeover = { ...snapshot, executionRoutingTakeover: { active: { budgetRunId: snapshot.runId } } };
+  const cascadeProject = sourceReuseProjector(takeover, config, digest);
+  const cascade = cascadeProject(snapshot.messages);
+  const earlier = JSON.parse(get(cascade, 'old-acceptance').content);
+  assert.equal(earlier.type, 'earlier_acceptance_output');
+  assert.equal(earlier.task_id, 'old-task');
+  assert.match(earlier.head, /^First assertion/);
+  assert.match(earlier.tail, /diagnostic tail$/);
+  for (const [_, message] of [incompleteCommand, currentCommand, recent, reread])
+    assert.deepEqual(get(cascade, message.callId), message);
+  assert.ok(cascade.includes(check));
+  assert.deepEqual(cascadeProject(withoutCheck), withoutCheck);
+  assert.deepEqual(cascadeProject(withoutCurrent), withoutCurrent);
+  assert.deepEqual(snapshot, before);
+  validateContextMessages(cascade);
 });
 test('omitted historical bodies are not inspected by the per-view source index',()=>{
   const f=setup(),message=f.pairs[1][1],body=message.content;let visits=0;

@@ -67,11 +67,12 @@ function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration
   };
 }
 
-function terminalCommandOutput(message: Message, call: ToolCall): ObjectValue | null {
+function terminalCommandOutput(message: Message, taskId: string): ObjectValue | null {
   if (message.history || message.content.length < 384 || message.content.length > 128_000) return null;
   try {
-    const output = parseNativeJson(message.content);
-    if (!object(output) || output.ok !== true || typeof output.task_id !== 'string' || output.task_id !== call.arguments.task_id
+    const raw = parseNativeJson(message.content);
+    const output = object(raw) && raw.status === 'ok' ? raw.content : raw;
+    if (!object(output) || output.ok !== true || output.task_id !== taskId
       || !(output.status === 'completed' || output.status === 'failed')
       || output.evidence_incomplete !== false || output.output_may_be_truncated !== false
       || !Number.isSafeInteger(output.exit_code) || typeof output.stdout_cursor !== 'number' || output.stdout_cursor < 0
@@ -116,18 +117,26 @@ function supersededAcceptanceOutputs(snapshot: RunSnapshot, config: RunConfigura
   const oldTasks = new Set(older.map(message => acceptanceTaskId(message, calls.get(message.callId ?? ''), command))
     .filter(id => id !== null && id !== task));
   if (!oldTasks.size) return keep;
+  const takeover = snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;
   const replacements = new Map<string, { original: string; content: string }>();
   for (const message of older) {
-    if (message.role !== 'tool' || message.name !== 'read_command_output' || message.toolOutcome !== 'ok'
+    if (message.role !== 'tool' || message.toolOutcome !== 'ok'
       || !message.callId || message.media?.length || message.persistent) continue;
     const call = calls.get(message.callId);
-    if (call?.name !== message.name || typeof call.arguments.task_id !== 'string' || !oldTasks.has(call.arguments.task_id)) continue;
-    const output = terminalCommandOutput(message, call);
+    if (!call || call.name !== message.name) continue;
+    const inline = takeover && message.name === 'run_command';
+    const id = inline ? acceptanceTaskId(message, call, command)
+      : message.name === 'read_command_output' ? call.arguments.task_id : undefined;
+    if (typeof id !== 'string' || !oldTasks.has(id)) continue;
+    const output = terminalCommandOutput(message, id);
     if (!output) continue;
     const { task_id, exit_code, status, stdout_cursor, stderr_cursor } = output;
-    const tail = [output.stdout, output.stderr].filter(Boolean).join('\n').slice(-480).replace(/^[\uDC00-\uDFFF]/u, '');
+    const log = [output.stdout, output.stderr].filter(Boolean).join('\n');
+    const head = inline && log.length > 720 ? log.slice(0, 240).replace(/[\uD800-\uDBFF]$/u, '') : undefined;
+    const tail = log.slice(-480).replace(/^[\uDC00-\uDFFF]/u, '');
     const content = canonical({ type: 'earlier_acceptance_output', ok: true, task_id, status, exit_code, stdout_cursor, stderr_cursor,
-      tail, notice: 'Earlier output of the same acceptance command. Use the current workspace check for the next repair. The original output remains available by task ID.' });
+      ...(head ? { head } : {}), tail,
+      notice: 'Earlier output of the same acceptance command. Use the current workspace check for the next repair. The original output remains available by task ID.' });
     if (content.length < message.content.length) replacements.set(message.callId, { original: message.content, content });
   }
   return messages => {
@@ -266,8 +275,8 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
         || message.persistent || message.media?.length) return message;
       if (reuseCommandOutput && message.name === 'read_command_output' && message.callId) {
         const call = calls.get(message.callId);
-        if (call?.name !== message.name) return message;
-        if (!commandOutputs.has(message.callId)) commandOutputs.set(message.callId, terminalCommandOutput(original, call));
+        if (call?.name !== message.name || typeof call.arguments.task_id !== 'string') return message;
+        if (!commandOutputs.has(message.callId)) commandOutputs.set(message.callId, terminalCommandOutput(original, call.arguments.task_id));
         const output = commandOutputs.get(message.callId);
         if (!output) return message;
         const anchor = commandAnchors.get(message.content);

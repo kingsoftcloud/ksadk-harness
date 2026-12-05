@@ -19,6 +19,16 @@ export function transition(snapshot: RunSnapshot, changes: Partial<RunSnapshot>,
       kind: 'input.guidance_discarded', payload: { inputId, reason: changes.reason ?? changes.phase ?? snapshot.phase },
     })), ...facts.filter(fact => fact.kind === 'run.terminal')];
   }
+  const advisory = changes.executionRoutingAdvisor ?? snapshot.executionRoutingAdvisor;
+  const consultation = advisory?.consultations.at(-1);
+  if (terminal(changes.phase ?? snapshot.phase) && advisory && consultation?.status === 'dispatched') {
+    changes = { ...changes, executionRoutingAdvisor: { ...advisory,
+      consultations: [...advisory.consultations.slice(0, -1), { ...consultation, status: 'unconfirmed' }] },
+      diagnostics: { ...(changes.diagnostics ?? snapshot.diagnostics), providerUsageIncomplete: true } };
+    facts = [...facts.filter(fact => fact.kind !== 'run.terminal'),
+      { kind: 'routing.advisor_unconfirmed', payload: { modelId: consultation.modelId, reason: 'run_ended' } },
+      ...facts.filter(fact => fact.kind === 'run.terminal')];
+  }
   const diagnostics = changes.diagnostics ?? snapshot.diagnostics;
   facts = facts.map(fact => fact.kind === 'run.terminal' ? { ...fact, payload: { ...fact.payload,
     usageComplete: diagnostics.providerUsageIncomplete !== true && diagnostics.descendantUsageIncomplete !== true,

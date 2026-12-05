@@ -25,7 +25,7 @@ import { canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerificat
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
-import type { RoutingAdvisorPort } from './execution-routing-advisor.mjs';
+import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -81,6 +81,13 @@ export interface KernelOptions {
   routingTakeover?: RoutingTakeoverPort;
   yieldToHost?: () => Promise<void>;
 }
+type PendingRoutingConsultation = {
+  id: string;
+  evidence: RoutingAdvisorEvidence;
+  controller: AbortController;
+  result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
+};
+
 /** Durable, single-owner driver. Host ports receive no writable ledger capability. */
 export class NativeKernel {
   readonly store: RunStore;
@@ -367,6 +374,7 @@ export class NativeKernel {
       } catch (error) { leaseError = error; controller.abort(new NativeError('lease_lost')); }
     }, Math.max(10, Math.floor(initial.configuration.limits.leaseMs / 3)));
     let deliveredRevision = -1;
+    const advisory: { pending?: PendingRoutingConsultation } = {};
     let recoveredChildControls = false;
     const wokenChildControls = new Set<string>();
     let browserChecked = !(initial.snapshot.browserSessionRefs?.length || initial.snapshot.lastBrowserObservation);
@@ -432,6 +440,7 @@ export class NativeKernel {
           }
           continue;
         }
+        if (this.settleRoutingAdvisor(snapshot, lease, advisory)) continue;
         if (!recoveredChildControls) {
           recoveredChildControls = true;
           // The pair transaction may have committed immediately before a
@@ -567,8 +576,8 @@ export class NativeKernel {
           } finally { stopTiming?.(); }
           continue;
         }
-        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && (this.routingAdvisor || snapshot.executionRoutingAdvisor)
-          && await this.considerRoutingAdvisor(snapshot, config, () => lease, controller.signal)) continue;
+        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingAdvisor
+          && await this.considerRoutingAdvisor(snapshot, config, () => lease, controller.signal, advisory)) continue;
         if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingTakeover
           && await this.considerRoutingTakeover(snapshot, config, () => lease, controller.signal)) continue;
         const backgroundIntent = record.pendingIntent;
@@ -582,7 +591,7 @@ export class NativeKernel {
               try {
                 const timeout = AbortSignal.timeout(Math.min(1000, config.limits.effectTimeoutMs, Math.ceil(remainingBeforeProbe / 2)));
                 const signal = AbortSignal.any([controller.signal, timeout]);
-                ready = await probeChildReadiness(signal, () => readyChildren.call(this.ports.children, { ...childProbe, signal }));
+                ready = await withinSignal(signal, () => readyChildren.call(this.ports.children, { ...childProbe, signal }));
                 break;
               } catch (error) {
                 if (controller.signal.aborted || !transientChildReadinessError(error)) throw error;
@@ -661,6 +670,7 @@ export class NativeKernel {
         catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
       }
     } finally {
+      advisory.pending?.controller.abort();
       clearInterval(heartbeat); this.active.delete(key); this.clockAnchors.delete(key);
       signal?.removeEventListener('abort', externalAbort);
       detachSignal?.removeEventListener('abort', detach);
@@ -1512,22 +1522,58 @@ export class NativeKernel {
     return true;
   }
 
-  private async considerRoutingAdvisor(snapshot: RunSnapshot, config: RunConfiguration, currentLease: () => Lease,
-    signal: AbortSignal): Promise<boolean> {
-    const ledger = snapshot.executionRoutingAdvisor ?? { evaluated: '', consultations: [] };
+  private settleRoutingAdvisor(snapshot: RunSnapshot, lease: Lease,
+    advisory: { pending?: PendingRoutingConsultation }): boolean {
+    const ledger = snapshot.executionRoutingAdvisor;
+    if (!ledger) return false;
     const outstanding = ledger.consultations.at(-1);
-    if (outstanding?.status === 'dispatched') {
-      // The provider may have charged for a previously dispatched request.
-      // Preserve the reservation and never submit the same consultation again.
-      const consultations = [...ledger.consultations.slice(0, -1), { ...outstanding, status: 'unconfirmed' as const }];
-      this.commit(snapshot, currentLease(), transition(snapshot, {
-        executionRoutingAdvisor: { ...ledger, consultations },
-        diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
-      }, [{ kind: 'routing.advisor_unconfirmed', payload: { modelId: outstanding.modelId } }]));
-      return true;
+    if (outstanding?.status !== 'dispatched') return false;
+    const pending = advisory.pending?.id === outstanding.id ? advisory.pending : undefined;
+    const halted = ['paused', 'awaiting_interaction', 'awaiting_reconciliation'].includes(snapshot.phase);
+    const sameSubject = pending && pending.evidence.goalRevision === snapshot.goalRevision
+      && pending.evidence.workspaceRevision === snapshot.workspaceRevision;
+    const current = sameSubject
+      && pending.evidence.fingerprint === snapshot.verification?.failureFingerprint
+      && !snapshot.workspaceDirtySinceCheckpoint;
+    if (pending && sameSubject && !halted && pending.result === undefined) return false;
+    const result = pending?.result;
+    const advice = current && !halted && typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
+    if (advice && (snapshot.phase !== 'preparing_context' || snapshot.pendingIntent)) return false;
+    // Settle under the driver's lease. An orphaned reservation may already
+    // have been billed, so only the original in-flight observer can supply usage.
+    const status = advice ? 'completed' as const : 'unconfirmed' as const;
+    const consultations = [...ledger.consultations.slice(0, -1), { ...outstanding, status }];
+    const batch = transition(snapshot, {
+      executionRoutingAdvisor: { ...ledger, consultations },
+      ...(result?.usage ? { usage: addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }) }
+        : { diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } }),
+      ...(advice ? { preparedContext: null, messages: [...snapshot.messages, {
+        role: 'user', kind: 'routing_advisor_observation', content: canonical({
+          type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
+        }),
+      }] } : {}),
+    }, [{ kind: advice ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: {
+      modelId: outstanding.modelId,
+      ...(!advice ? { reason: halted ? 'run_held' : pending && !sameSubject ? 'evidence_changed'
+        : !result ? 'response_unavailable' : !current ? 'evidence_changed' : 'no_diagnosis' } : {}),
+    } }],
+    { requireNoPendingCommands: !!advice });
+    try { this.commit(snapshot, lease, batch); }
+    catch (error) {
+      if (isNativeError(error) && error.code === 'pending_command_conflict') return true;
+      throw error;
     }
+    pending?.controller.abort();
+    delete advisory.pending;
+    return true;
+  }
+
+  private async considerRoutingAdvisor(snapshot: RunSnapshot, config: RunConfiguration, currentLease: () => Lease,
+    signal: AbortSignal, advisory: { pending?: PendingRoutingConsultation }): Promise<boolean> {
+    const ledger = snapshot.executionRoutingAdvisor ?? { evaluated: '', consultations: [] };
     const advisor = this.routingAdvisor;
-    if (!advisor || advisor.enabled?.(snapshot.runId) === false || modelRoom(snapshot, config) < 2 || ledger.consultations.length >= 8) return false;
+    if (!advisor || advisory.pending || advisor.enabled?.(snapshot.runId) === false
+      || modelRoom(snapshot, config) < 2 || ledger.consultations.length >= 8) return false;
     const evidence = routingConsultationEvidence(snapshot);
     if (!evidence) return false;
     const cursor = snapshot.executionRoutingEvidence!.operationKey;
@@ -1537,43 +1583,31 @@ export class NativeKernel {
     const remainingMs = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
     if (remainingMs <= 1000) return false;
     const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, Math.floor(remainingMs)))]);
-    const selection = await advisor.select(snapshot.runId, evidence, operationSignal).catch(() => null);
+    const selectionSignal = AbortSignal.any([operationSignal, AbortSignal.timeout(1500)]);
+    const selection = await withinSignal(selectionSignal, () => advisor.select(snapshot.runId, evidence, selectionSignal)).catch(() => null);
     if (signal.aborted) return true;
     const validSelection = selection && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(selection.modelId)
-      && !operationSignal.aborted;
+      && !selectionSignal.aborted;
     const entry = validSelection ? { id: consultationId, modelId: selection.modelId, status: 'dispatched' as const } : null;
     const evaluated = { evaluated: cursor, consultations: entry ? [...ledger.consultations, entry] : ledger.consultations };
     const batch = transition(snapshot, { executionRoutingAdvisor: evaluated,
       ...(entry ? { usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls + 1 } } : {}) },
       entry ? [{ kind: 'routing.advisor_started', payload: { modelId: entry.modelId } }] : [],
       { requireNoPendingCommands: true });
-    let reserved: RunSnapshot;
-    try { reserved = this.commit(snapshot, currentLease(), batch); }
+    try { this.commit(snapshot, currentLease(), batch); }
     catch (error) {
       if (isNativeError(error) && error.code === 'pending_command_conflict') return true;
       throw error;
     }
     if (!entry) return true;
-    let feedback: Message | null = null, usage = reserved.usage;
-    let usageComplete = false;
-    try {
-      const result = await advisor.consult({ runId: reserved.runId, modelId: entry.modelId, consultationId, evidence, signal: operationSignal });
-      if (result.usage) {
-        usage = addUsage(usage, { ...result.usage, modelCalls: 0, toolCalls: 0 });
-        usageComplete = true;
-      }
-      if (!operationSignal.aborted && typeof result.diagnosis === 'string' && result.diagnosis.trim()) feedback = {
-        role: 'user', kind: 'routing_advisor_observation', content: canonical({
-          type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: result.diagnosis.trim().slice(0, 4000),
-        }),
-      };
-    } catch { /* A failed read-only diagnosis never stops the executor. */ }
-    const consultations = [...ledger.consultations, { ...entry, status: feedback ? 'completed' as const : 'unconfirmed' as const }];
-    this.commit(reserved, currentLease(), transition(reserved, {
-      executionRoutingAdvisor: { evaluated: cursor, consultations }, usage,
-      ...(!usageComplete ? { diagnostics: { ...reserved.diagnostics, providerUsageIncomplete: true } } : {}),
-      ...(feedback ? { preparedContext: null, messages: [...reserved.messages, feedback] } : {}),
-    }, [{ kind: feedback ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: { modelId: entry.modelId } }]));
+    const pending: PendingRoutingConsultation = { id: consultationId, evidence, controller: new AbortController() };
+    advisory.pending = pending;
+    const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
+    // Start after the reservation commits. Read-only advice can arrive at a
+    // later planning boundary while the executor continues on its own.
+    void withinSignal(consultSignal, () => advisor.consult({
+      runId: snapshot.runId, modelId: entry.modelId, consultationId, evidence, signal: consultSignal,
+    })).then(result => { pending.result = result; }, () => { pending.result = null; });
     return true;
   }
 
@@ -1869,13 +1903,18 @@ function transientChildReadinessError(error: unknown): boolean {
     || code === 'ERR_SQLITE_ERROR' && typeof errcode === 'number' && [5, 6].includes(errcode & 255);
 }
 
-async function probeChildReadiness(signal: AbortSignal, probe: () => Promise<{ childRunIds: string[] }>) {
+async function withinSignal<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   let abort!: () => void;
   const stopped = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
   });
-  try { return await Promise.race([Promise.resolve().then(probe), stopped]); }
+  try {
+    return await Promise.race([Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }), stopped]);
+  }
   finally { signal.removeEventListener('abort', abort); }
 }

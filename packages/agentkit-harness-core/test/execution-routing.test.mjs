@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { advertisedTools, emptyUsage, NativeKernel } from '../dist/index.mjs';
+import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
@@ -171,6 +171,69 @@ test('the same verification failure receives one durable read-only consultation 
   assert.ok(incoming.some(message => message.kind === 'routing_advisor_observation'));
   assert.deepEqual(completed.messages.slice(0, previousPrefix.length), previousPrefix);
 });
+
+for (const response of ['pending', 'after-read', 'after-edit']) {
+  test(`the executor advances independently of the advisor (${response})`, { timeout: 3000 }, async () => {
+    const { config, snapshot } = fixture({ limits: { maxRepairs: 3 },
+      contract: { objective: 'Repair the fixture', acceptance: [acceptance()] },
+      tools: [tool({ name: 'inspect' }), tool({ name: 'write', readOnly: false, concurrentSafe: false })] });
+    const store = new MemoryRunStore();
+    let calls = 0, dispatches = 0, tools = 0, failed = true, revision = 'v1';
+    let answer, advisorSignal;
+    const diagnosis = 'Check the carried byte.';
+    const candidate = { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
+    const kernel = new NativeKernel({ store, owner: 'advisor-overlap', digest, ports: {
+      model: { async generate(request) {
+        calls++;
+        const advice = request.messages.filter(message => message.kind === 'routing_advisor_observation');
+        if (calls === 1) return candidate;
+        assert.equal(dispatches, 1);
+        if (calls === 2 && response !== 'pending') {
+          assert.deepEqual(advice, []);
+          return { ...candidate, kind: 'tool_calls', text: '',
+            toolCalls: [{ callId: 'advance', name: response === 'after-read' ? 'inspect' : 'write', arguments: {} }] };
+        }
+        assert.equal(advice.length, response === 'after-read' ? 1 : 0);
+        failed = false;
+        return candidate;
+      } },
+      tools: { async execute({ call }) {
+        tools++;
+        if (call.name === 'write') revision = 'v2';
+        answer({ diagnosis, usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
+        return { status: 'ok', content: 'advanced', ...(call.name === 'write' ? { workspaceChangedPaths: ['fixture.js'] } : {}) };
+      } },
+      workspace: { observe: async () => ({ status: 'ok', revision, changedPaths: [] }) },
+      verification: { async verify(request) {
+        return verificationReport(request, failed ? { status: 'failed', failureFingerprint: 'failed-check',
+          checks: [{ id: 'test', status: 'failed', verifierId: 'fixture', verifierVersion: '1',
+            verificationMethod: 'deterministic', evidenceRefs: ['fixture://receipt'], safeSummary: 'expected 2, got 1', repairable: true }] } : {});
+      } },
+    }, routingAdvisor: {
+      async select() { return { modelId: 'advisor' }; },
+      consult({ signal }) {
+        dispatches++;
+        advisorSignal = signal;
+        return new Promise(resolve => { answer = resolve; });
+      },
+    } });
+    kernel.start(snapshot, config);
+    const final = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(final.outcome, 'verified');
+    assert.equal(dispatches, 1);
+    assert.equal(tools, response === 'pending' ? 0 : 1);
+    assert.equal(final.executionRoutingAdvisor.consultations[0].status, response === 'after-read' ? 'completed' : 'unconfirmed');
+    assert.equal(final.usage.inputTokens, response === 'pending' ? 0 : 32);
+    assert.equal(final.diagnostics.providerUsageIncomplete === true, response === 'pending');
+    assert.ok(advisorSignal.aborted);
+    assert.equal(store.events(scope, 'run').filter(event => event.kind === 'routing.advisor_started').length, 1);
+    if (response === 'pending') {
+      assert.equal(store.events(scope, 'run').at(-1).payload.usageComplete, false);
+      answer({ diagnosis, usage: null });
+      assert.ok(!store.load(scope, 'run').snapshot.messages.some(message => message.kind === 'routing_advisor_observation'));
+    }
+  });
+}
 
 test('a confirmed HTTP 429 spends a provider retry but does not shrink the takeover execution allowance', async () => {
   const { routingConfiguration, routingRateLimit } = await import('../dist/execution-routing-takeover.mjs');

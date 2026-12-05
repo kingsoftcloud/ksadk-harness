@@ -36,7 +36,16 @@ function failedTestNames(output) {
   return [...names].sort();
 }
 
-function verificationEvidence(record, definition, goal) {
+function capturedCommandRevision(entry) {
+  const observation = entry?.workspaceChangeObservation;
+  const content = entry?.content;
+  return entry?.status === 'ok' && content?.evidence_incomplete === false
+    && Number.isSafeInteger(content.exit_code)
+    && (content.status === 'completed' || content.status === 'failed' && content.exit_code !== 0)
+    && observation?.status === 'captured' ? observation.revision ?? null : null;
+}
+
+function verificationEvidence(record, definition, goal, workspaceRevision) {
   const { configuration, events, intents, receipts } = record;
   const commandVerifier = definition.verifierRef === ENGINE_COMMAND_VERIFIER;
   const tools = new Set(definition.evidenceTools);
@@ -103,12 +112,18 @@ function verificationEvidence(record, definition, goal) {
         ...(boundCommand ? { workspaceChangeObservation: result.workspaceChangeObservation ?? null } : {}) };
       if (named) {
         const key = canonical(entry.call.arguments);
-        if (!declaredCalls.has(key) && declaredCalls.size < 64) {
-          declaredCalls.set(key, entry);
-          const observed = result.content;
-          unknownDeclaredCommand ||= observed?.executed !== false
-            && (result.status !== 'ok' || observed?.evidence_incomplete !== false || !Number.isSafeInteger(observed?.exit_code)
-              || !['completed', 'failed'].includes(observed?.status));
+        const prior = declaredCalls.get(key);
+        const priorRevision = capturedCommandRevision(prior?.entry);
+        const observed = result.content;
+        const unknown = observed?.executed !== false
+          && (result.status !== 'ok' || observed?.evidence_incomplete !== false || !Number.isSafeInteger(observed?.exit_code)
+            || !['completed', 'failed'].includes(observed?.status));
+        // A restored file state may match an earlier command receipt. Only
+        // bypass a newer, fully confirmed receipt from a different revision.
+        if ((!prior && declaredCalls.size < 64) || (workspaceRevision && priorRevision && priorRevision !== workspaceRevision
+          && (unknown || capturedCommandRevision(entry) === workspaceRevision))) {
+          declaredCalls.set(key, { entry, index });
+          unknownDeclaredCommand ||= unknown;
         }
       } else append(calls, entry);
     }
@@ -117,7 +132,8 @@ function verificationEvidence(record, definition, goal) {
   const ordered = [];
   available = EVIDENCE_BYTES;
   for (const item of context) available -= Buffer.byteLength(canonical(item));
-  for (const item of [...declaredCalls.values(), ...calls]) {
+  const declared = [...declaredCalls.values()].sort((left, right) => right.index - left.index).map(row => row.entry);
+  for (const item of [...declared, ...calls]) {
     if (ordered.length >= 64) break;
     append(ordered, item);
   }
@@ -172,7 +188,7 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         return { ...checkpoint, candidateId: candidate.candidateId, binding: candidate.binding };
       }
       const { unknownDeclaredCommand, ...evidence } = verificationEvidence(authority ? store.load(scope, runId) : record,
-        definition, request.snapshot.goal);
+        definition, request.snapshot.goal, workspaceRevision);
       const input = { contract: ENGINE_VERIFICATION, runId: request.runId,
         operationKey: request.operationKey, definition, candidateId: candidate.candidateId,
         contractRevision: request.contract.revision, candidateBinding: candidate.binding,

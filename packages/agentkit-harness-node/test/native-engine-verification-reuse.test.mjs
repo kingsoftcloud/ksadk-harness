@@ -99,3 +99,47 @@ test('an unconfirmed acceptance command remains blocked after the host reports m
   assert.equal(safe.checks[0].status, 'not_run');
   assert.equal(safe.checks[0].repairable, true);
 });
+
+test('returning to a previous workspace revision reuses its exact receipt', async () => {
+  const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
+  const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
+  const record = { configuration: { hostVerification: definition, contextSources: [] }, events: [], intents: [], receipts: [] };
+  const add = (operationKey, revision, exitCode, cwd = '.') => {
+    record.intents.push({ operationKey, payload: { calls: [{ name: 'run_command', arguments: { command: 'npm test', cwd } }] } });
+    record.events.push({ eventId: operationKey, kind: 'effect.settled', payload: { kind: 'tool', status: 'committed', operationKey } });
+    record.receipts.push({ operationKey, status: 'committed', result: { results: [{ status: 'ok', content: {
+      status: exitCode === null ? 'unknown' : exitCode ? 'failed' : 'completed',
+      exit_code: exitCode, evidence_incomplete: exitCode === null,
+    }, workspaceChangeObservation: revision && { status: 'captured', revision } }] } });
+  };
+  add('initial-workspace-failed', 'original', 1);
+  add('repaired-workspace-passed', 'edited', 0);
+  const port = engineVerificationPort({ load: () => record }, async input => {
+    const match = input.evidence.calls.find(c => ['.', '/workspace'].includes(c.call.arguments.cwd));
+    const exact = match?.workspaceChangeObservation?.revision === input.workspaceRevision;
+    return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+      status: !exact ? 'blocked' : match.content.exit_code === 0 ? 'passed' : 'failed',
+      reason: !exact ? 'acceptance_command_not_observed' : match.content.exit_code === 0 ? 'acceptance_command_passed' : 'acceptance_command_failed',
+      safeSummary: 'Check the current file state', evidenceRefs: exact ? [match.eventId] : [] };
+  }, JSON.stringify, () => 'original');
+  const request = { scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
+    snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
+    candidate: { candidateId: 'final', workspaceRevision: 'original', binding: { environmentDigest: 'environment' } } };
+  add('wrong-directory', 'original', 0, 'other');
+  const restored = await port.verify(request);
+  assert.equal(restored.checks[0].status, 'failed');
+  assert.deepEqual(restored.checks[0].evidenceRefs, ['initial-workspace-failed']);
+  add('unknown-after-restore', null, null);
+  const unknown = await port.verify(request);
+  assert.equal(unknown.reason, 'acceptance_command_outcome_unconfirmed');
+  assert.equal(unknown.checks[0].status, 'blocked');
+
+  record.events.pop();
+  record.intents.pop();
+  record.receipts.pop();
+  add('unknown-root-alias', null, null, '/workspace');
+  add('even-newer-elsewhere', 'edited-twice', 0);
+  const alias = await port.verify(request);
+  assert.equal(alias.reason, 'acceptance_command_outcome_unconfirmed');
+  assert.equal(alias.checks[0].status, 'blocked');
+});

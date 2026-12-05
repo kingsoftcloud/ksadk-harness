@@ -67,18 +67,24 @@ function historicalEntry(message: Message, index: number, digest: (value: unknow
   }));
   return { ref: contextMessageRef(message, index, digest), payloadDigest: digest(message), message: projected as unknown as ObjectValue };
 }
-function routingReceiptSummary(source: { message: Message; ref: string }[], tools: ToolDefinition[]): string | null {
+function routingReceiptSummary(source: { message: Message; ref: string }[], tools: ToolDefinition[],
+  scope?: { path: string; latestContinuityRetained: boolean }): string | null {
   const names = new Set(tools.filter(tool => tool.readOnly && (tool.contextRole === 'workspace_read'
     || ['workspace_status', 'list_workspace_files'].includes(tool.name))).map(tool => tool.name));
   const evidence: string[] = [], failures: string[] = [];
   const calls = new Map<string, NonNullable<Message['toolCalls']>[number]>();
   let cutoffs = 0;
   for (const { message, ref } of source) {
+    if (scope?.latestContinuityRetained && message.role === 'user' && message.kind === CONTINUITY_STATE && !message.media?.length) continue;
     if (message.kind === 'output_limit_reasoning_observation' && message.role === 'user' && !message.media?.length) {
       cutoffs++; continue;
     }
-    if (message.role === 'assistant' && !message.content && !message.media?.length && message.toolCalls?.length
+    if (message.role === 'assistant' && !message.media?.length && message.toolCalls?.length
       && message.toolCalls.every(call => names.has(call.name) || call.name === 'run_command')) {
+      if (message.content) {
+        if (!scope || message.content.length > 200 || message.toolCalls.some(call => !names.has(call.name))) return null;
+        evidence.push(canonical({ ref, historicalAssistantNote: message.content }));
+      }
       for (const call of message.toolCalls) calls.set(call.callId, call);
       continue;
     }
@@ -102,8 +108,10 @@ function routingReceiptSummary(source: { message: Message; ref: string }[], tool
       if (call.name === 'read_workspace_file') {
         if (result.path !== call.arguments.path || typeof result.path !== 'string' || result.path.length > 240
           || typeof result.content !== 'string') return null;
+        const preview = !scope ? 480 : result.path === scope.path ? 200 : 0;
         evidence.push(canonical({ ref, path: result.path, range: result.read_range ?? null,
-          contentPreview: result.content.slice(0, 480), partial: result.content.length > 480 || !!result.partial || !!result.truncated,
+          ...(preview ? { contentPreview: result.content.slice(0, preview) } : {}),
+          partial: result.content.length > preview || !!result.partial || !!result.truncated,
           rereadIfNeeded: true }));
         continue;
       }
@@ -933,7 +941,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   await quoteChunk(snapshot, state.compaction, config, counters, digest, policies);
   if (handoff?.limits && !state.compaction.summary && state.compaction.hooksComplete
     && state.compaction.chunk?.stop === sourceText.length) {
-    const local = routingReceiptSummary(removed.map(index => ({ message: snapshot.messages[index]!, ref: refs[index]! })), config.tools);
+    const path = config.hostVerification?.workspaceScopePath;
+    const latest = path ? latestContinuityState(snapshot.messages) : undefined;
+    const scope = path && boundWorkspaceReceiptDelivery(snapshot, config)
+      ? { path, latestContinuityRetained: !!latest && retained.some(index => snapshot.messages[index] === latest) } : undefined;
+    const local = routingReceiptSummary(removed.map(index => ({ message: snapshot.messages[index]!, ref: refs[index]! })), config.tools, scope);
     if (local) {
       state.compaction.proposal = local;
       return result('compact', 'routing_workspace_receipts_compacted');

@@ -733,6 +733,60 @@ test('a sealed handoff summary is fitted against the actual limit without droppi
   assert.equal(snapshot.messages.filter(message => message.role === 'tool').length, 5);
 });
 
+test('scoped takeover compacts observed reads locally even with an old continuity frame and a read-batch note', async t => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = setup(t, {
+    contract: { objective: ['Fix target.js.', 'Delivery: workspace and acceptance receipt', 'Acceptance command: `npm test`'].join('\n'),
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
+    tools: [tool({ name: 'workspace_status' }), tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    contextPolicy: { keepRecentTokens: 1, summaryMaxTokens: 512 },
+  });
+  const paths = ['target.js', 'harness.js', 'test.js', 'fixtures.js', 'public.json', 'adapter.js'];
+  const observe = { callId: 'status', name: 'workspace_status', arguments: {} };
+  const reads = paths.map((path, index) => ({ callId: 'read-' + index, name: 'read_workspace_file', arguments: { path } }));
+  const summaryOf = (call, content) => ({ role: 'tool', name: call.name, callId: call.callId, toolOutcome: 'ok',
+    content: canonical({ status: 'ok', content }) });
+  const old = { role: 'user', kind: 'execution_continuity_state', content: canonical({ workspace: 'old' }) };
+  const current = { ...old, content: canonical({ workspace: 'current' }) };
+  const messages = [...snapshot.messages, old, { role: 'assistant', content: 'Read the fixture before editing.', toolCalls: [observe] },
+    summaryOf(observe, { ok: true, workspace_root: '/omitted/example', files: paths.map(path => ({ path })) }),
+    { role: 'assistant', content: '', toolCalls: reads },
+    ...reads.map(({ arguments: { path } }, index) => summaryOf(reads[index], { ok: true, path,
+      content: ('source code from ' + path + '\n').repeat(25), read_range: { start: 1, end: 25 }, partial: false })),
+    current];
+  const start = { ...snapshot, phase: 'compacting', workspaceRevision: 'current', messages,
+    executionRoutingTakeover: { evaluated: 'on-failure', pending: { modelId: 'candidate', profileId: 'candidate',
+      workspaceRevision: 'current', goalRevision: snapshot.goalRevision, previousCompactions: 0,
+      previousContext: null, previousPhase: 'preparing_context', receiptKeys: [],
+      limits: { contextWindow: 2400, maxInputTokens: 1000, maxOutputTokens: 128, maxModelCalls: 6 } } } };
+  const counters = { countRequest: async messages => 150
+    + Math.ceil(messages.reduce((total, message) => total + message.content.length, 0) / 6),
+    countText: async text => Math.ceil(text.length / 6) };
+  const planned = await planNativeContext(start, config, config.tools, counters, digest, true, true);
+  assert.equal(planned.reason, 'routing_workspace_receipts_compacted');
+  const summary = JSON.parse(planned.state.compaction.proposal);
+  const evidence = summary.evidence.map(item => JSON.parse(item));
+  assert.ok(evidence.some(item => item.historicalAssistantNote === 'Read the fixture before editing.'));
+  assert.deepEqual(evidence.find(item => item.observedPaths).observedPaths, paths);
+  assert.deepEqual(evidence.filter(item => item.path).map(item => item.path), paths);
+  assert.ok(evidence.find(item => item.path === 'target.js').contentPreview);
+  assert.equal(evidence.find(item => item.path === 'adapter.js').contentPreview, undefined);
+  assert.doesNotMatch(planned.state.compaction.proposal, /omitted\/example/);
+  assert.equal(start.messages, messages);
+
+  const settled = await planNativeContext({ ...start, contextState: planned.state }, config, config.tools, counters, digest, false, true);
+  assert.equal(settled.action, 'ready', settled.reason);
+  assert.ok(settled.messages.some(message => message.kind === current.kind && message.content === current.content));
+  assert.ok(!settled.messages.some(message => message.kind === old.kind && message.content === old.content));
+  assert.ok(settled.admission.countedInputTokens <= start.executionRoutingTakeover.pending.limits.maxInputTokens);
+  const unscoped = { ...config, hostVerification: { ...config.hostVerification, workspaceScopePath: undefined } };
+  const ordinary = await planNativeContext(start, unscoped, config.tools, counters, digest, true, true);
+  assert.equal(ordinary.reason, 'context_summary_required');
+});
+
 test('scoped takeover retains only budgeted complete support reads rechecked on this workspace', async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const { config, snapshot } = setup(t, {

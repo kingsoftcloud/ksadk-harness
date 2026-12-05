@@ -744,9 +744,15 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   assertHookFeedbackRetained(snapshot, messages);
   const handoff = snapshot.executionRoutingTakeover?.pending;
   const preserveHandoffReads = Boolean(handoff?.limits);
+  // After takeover, the new model can read or edit the target before the next
+  // bounded request. Recheck the retained support reads when they compete for
+  // space, so those receipts don't fall out of the working set after activation.
+  const activeRoute = snapshot.executionRoutingTakeover?.active;
+  const retainScopedSupport = preserveHandoffReads && !handoff?.returnToDefault
+    || !fits && Boolean(state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId);
   const workingSet = forceCompaction && !preserveHandoffReads ? []
     : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
-      preserveHandoffReads && !handoff?.returnToDefault ? counters.confirmReadViews : undefined);
+      retainScopedSupport ? counters.confirmReadViews : undefined);
   const firstRecoveryView = recoveryViewPending(snapshot, config);
   const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
   const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision

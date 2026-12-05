@@ -781,6 +781,41 @@ test('scoped takeover retains only budgeted complete support reads rechecked on 
   for (const omitted of ['changed.js', 'oversize.js', 'target.js', 'fragment.js'])
     assert.ok(refs(omitted).every(ref => !retained.includes(ref)), omitted);
   assert.equal(state.messages, messages);
+
+  const compacted = plan.state.compaction;
+  const active = { modelId: state.executionRoutingTakeover.pending.modelId, profileId: 'trial',
+    limits: state.executionRoutingTakeover.pending.limits, compactionDigest: digest(compacted), receiptKeys: [] };
+  const optional = { role: 'assistant', content: 'Unrelated earlier observation.' };
+  const recentEdit = [
+    { role: 'assistant', content: '', toolCalls: [{ callId: 'next-edit', name: 'edit_workspace_file', arguments: { path: 'target.js' } }] },
+    { role: 'tool', name: 'edit_workspace_file', callId: 'next-edit', toolOutcome: 'ok', content: 'Edited again' },
+  ];
+  const history = { prefixCount: compacted.prefixCount, prefixDigest: compacted.prefixDigest,
+    contractDigest: compacted.contractDigest, tokenizerDigest: config.contextPolicy.tokenizerDigest,
+    retainedRefs: messages.flatMap((message, index) => index === 0 || refs('kept.js').includes(contextMessageRef(message, index, digest))
+      ? [contextMessageRef(message, index, digest)] : []), summary: 'Previous repair summary', workspaceRevision: 'edited' };
+  for (const scenario of ['current', 'support-changed', 'prior-run']) {
+    const resumed = { ...state, phase: 'preparing_context', workspaceRevision: 'edited-again',
+      messages: [...messages, optional, ...recentEdit], contextState: { ...plan.state, compaction: null, history },
+      executionRoutingTakeover: { evaluated: 'trial', active: { ...active,
+        budgetRunId: scenario === 'prior-run' ? 'old-run' : state.runId } } };
+    const checkedAgain = [];
+    const fitted = await planNativeContext(resumed, config, config.tools, {
+      ...counters,
+      countRequest: async messages => 500 + (messages.some(message => message.callId === 'kept.js') ? 300 : 0)
+        + (messages.some(message => message.content === optional.content) ? 500 : 0),
+      async confirmReadViews(views) {
+        checkedAgain.push(...views.map(view => view.path));
+        return scenario !== 'support-changed';
+      },
+    }, digest, false, false);
+    assert.equal(fitted.reason, 'context_retained_history_fitted');
+    assert.ok(fitted.admission.countedInputTokens <= active.limits.maxInputTokens);
+    assert.ok(fitted.messages.some(message => message.callId === 'next-edit'));
+    assert.deepEqual(checkedAgain, scenario === 'prior-run' ? [] : ['kept.js']);
+    assert.equal(fitted.messages.some(message => message.callId === 'kept.js'), scenario === 'current', scenario);
+    validateContextMessages(fitted.messages);
+  }
 });
 
 for (const scenario of ['workspace-repair', 'suffix', 'unbound', 'uncertified']) {

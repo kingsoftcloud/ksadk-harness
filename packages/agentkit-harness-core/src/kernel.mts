@@ -1853,9 +1853,10 @@ export class NativeKernel {
           assertBinding();
           invariant(counter, 'context_tokenizer_binding_mismatch');
           const tools = modelToolCatalog(snapshot, configuration, this.policies);
+          const takeover = snapshot.executionRoutingTakeover;
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
-            ...(this.ports.workspace?.confirmReadViews && snapshot.executionRoutingTakeover?.pending?.limits
+            ...(this.ports.workspace?.confirmReadViews && (takeover?.pending?.limits || takeover?.active?.limits)
               ? { confirmReadViews: async views => {
                 try { return await this.ports.workspace!.confirmReadViews!({ ...context, views: copy(views) }); }
                 catch { context.signal.throwIfAborted(); return false; }

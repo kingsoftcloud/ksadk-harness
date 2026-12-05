@@ -6,6 +6,11 @@ import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceipt
 
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
 
+function returnedToDefault(snapshot: RunSnapshot): boolean {
+  const route = snapshot.executionRoutingTakeover;
+  return !!route && !route.active && !route.pending && !!(route.repairBudgetReturnAttempted || route.cutoffReturnAttempted);
+}
+
 function sourcePage(message: Message, call: ToolCall | undefined, path: string) {
   if (message.role !== 'tool' || message.history || message.name !== 'read_workspace_file' || message.toolOutcome !== 'ok'
     || message.persistent || message.media?.length || call?.name !== message.name || call.arguments.path !== path
@@ -34,12 +39,14 @@ function sourcePage(message: Message, call: ToolCall | undefined, path: string) 
 function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>,
   digest: (value: unknown) => string): (messages: Message[]) => Message[] {
   const active = snapshot.executionRoutingTakeover?.active;
+  const compactionDigest = snapshot.context.takeoverSourceRead;
   const path = config.hostVerification?.workspaceScopePath;
   const keep = (messages: Message[]) => messages;
-  if (!path || active?.budgetRunId !== snapshot.runId || snapshot.context.takeoverSourceRead !== active.compactionDigest
+  if (!path || typeof compactionDigest !== 'string' || !compactionDigest
+    || !(active?.budgetRunId === snapshot.runId && active.compactionDigest === compactionDigest || returnedToDefault(snapshot))
     || !config.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read'
       && tool.contextRetention !== 'persistent')) return keep;
-  const anchorId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+  const anchorId = 'takeover-source-' + digest([snapshot.runId, compactionDigest, path]).slice(0, 24);
   const anchorIndex = snapshot.messages.findIndex(message => message.callId === anchorId);
   if (anchorIndex < 0) return keep;
   const anchor = snapshot.messages[anchorIndex]!, complete = sourcePage(anchor, calls.get(anchorId), path);
@@ -117,14 +124,14 @@ function supersededAcceptanceOutputs(snapshot: RunSnapshot, config: RunConfigura
   const oldTasks = new Set(older.map(message => acceptanceTaskId(message, calls.get(message.callId ?? ''), command))
     .filter(id => id !== null && id !== task));
   if (!oldTasks.size) return keep;
-  const takeover = snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;
+  const previewInline = snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId || returnedToDefault(snapshot);
   const replacements = new Map<string, { original: string; content: string }>();
   for (const message of older) {
     if (message.role !== 'tool' || message.toolOutcome !== 'ok'
       || !message.callId || message.media?.length || message.persistent) continue;
     const call = calls.get(message.callId);
     if (!call || call.name !== message.name) continue;
-    const inline = takeover && message.name === 'run_command';
+    const inline = previewInline && message.name === 'run_command';
     const id = inline ? acceptanceTaskId(message, call, command)
       : message.name === 'read_command_output' ? call.arguments.task_id : undefined;
     if (typeof id !== 'string' || !oldTasks.has(id)) continue;
@@ -183,6 +190,47 @@ function scopedVerifiedRepair(snapshot: RunSnapshot, config: RunConfiguration, n
     if (message.role === 'user' && !message.history && message.content === snapshot.goal) break;
   }
   return goal < 0 ? null : { path, goal };
+}
+
+/** Drop obsolete source bodies only while the view contains the exact later
+ * whole-file write. A later edit can still make that write's contents stale. */
+function readsBeforeReturnedWrite(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>):
+  (messages: Message[]) => Message[] {
+  const keep = (messages: Message[]) => messages;
+  if (!returnedToDefault(snapshot) || !config.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly
+    && tool.contextRole === 'workspace_read' && tool.contextRetention !== 'persistent')) return keep;
+  const scope = scopedVerifiedRepair(snapshot, config, 'write_workspace_file');
+  if (!scope) return keep;
+  const { path, goal } = scope;
+  let write: RecordedWrite | undefined, writeIndex = -1;
+  for (let index = snapshot.messages.length - 2; index > goal; index--) {
+    write = confirmedWholeFileWrite(snapshot.messages[index]!, snapshot.messages[index + 1], path);
+    if (write) { writeIndex = index; break; }
+  }
+  if (!write) return keep;
+  const anchor = write;
+  const obsolete = new Map<string, { original: string; preview: string }>();
+  for (const message of snapshot.messages.slice(goal + 1, writeIndex)) {
+    if (!message.callId || message.content.length < 1024) continue;
+    const page = sourcePage(message, calls.get(message.callId), path);
+    if (!page) continue;
+    const preview = canonical({ type: 'historical_workspace_read', status: 'ok', path,
+      read_range: { start: page.start, end: page.end }, superseded_by: anchor.call.callId,
+      notice: 'This read predates a committed whole-file write. Use the write and later observations, or read the current file when exact text is needed.' });
+    obsolete.set(message.callId, { original: message.content, preview });
+  }
+  return messages => {
+    if (!obsolete.size || !messages.some((message, index) => message.role === 'assistant' && message.toolCalls?.length === 1
+      && message.toolCalls[0]?.callId === anchor.call.callId && canonical(message.toolCalls[0]) === canonical(anchor.call)
+      && messages[index + 1]?.role === 'tool'
+      && messages[index + 1]?.callId === anchor.call.callId && messages[index + 1]?.content === anchor.receipt.content)) return messages;
+    return messages.map(message => {
+      const previous = message.callId ? obsolete.get(message.callId) : undefined;
+      if (!previous || previous.original !== message.content) return message;
+      const { presentation: _presentation, providerReplay: _replay, replayToolIds: _ids, ...view } = message;
+      return { ...view, content: previous.preview };
+    });
+  };
 }
 
 /** Keep recent source and every independent check in the request. Older full
@@ -296,6 +344,7 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
   const commandOutputs = new Map<string, ObjectValue | null>();
   const calls = new Map(snapshot.messages.flatMap(message => message.toolCalls ?? []).map(call => [call.callId, call]));
   const replaceSupersededPages = supersededTakeoverPages(snapshot, config, calls, digest);
+  const previewObsoleteReads = readsBeforeReturnedWrite(snapshot, config, calls);
   const replaceSupersededWrites = supersededWorkspaceWrites(snapshot, config);
   const previewEdits = historicalEditDiffs(snapshot, config, calls);
   const replaceSupersededOutputs = reuseCommandOutput ? supersededAcceptanceOutputs(snapshot, config, calls, digest)
@@ -363,6 +412,8 @@ export function sourceReuseProjector(snapshot: RunSnapshot, config: RunConfigura
       const view = { ...copy(message), content }; delete view.presentation; delete view.providerReplay; delete view.replayToolIds;
       return view;
     });
-    return previewEdits(replaceSupersededWrites(replaceSupersededPages(replaceSupersededOutputs(projected))));
+    const commandView = replaceSupersededOutputs(projected);
+    const sourceView = replaceSupersededPages(previewObsoleteReads(commandView));
+    return previewEdits(replaceSupersededWrites(sourceView));
   };
 }

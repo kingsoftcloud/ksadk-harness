@@ -167,6 +167,8 @@ test('a current required workspace check supersedes old acceptance logs in the m
   assert.ok(cascade.includes(check));
   assert.deepEqual(cascadeProject(withoutCheck), withoutCheck);
   assert.deepEqual(cascadeProject(withoutCurrent), withoutCurrent);
+  const returned = { ...snapshot, executionRoutingTakeover: { repairBudgetReturnAttempted: true } };
+  assert.deepEqual(sourceReuseProjector(returned, config, digest)(snapshot.messages), cascade);
   assert.deepEqual(snapshot, before);
   validateContextMessages(cascade);
 });
@@ -190,7 +192,7 @@ test('superseded scoped full-file writes keep their receipts in the journal and 
       contextSourceId: null, evidenceTools: ['run_command'], workspaceScopePath: 'module.js' },
     tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
       tool({ name, readOnly: false, concurrentSafe: false, hostApprovalRequired: true, approvalPolicy: 'durable-preflight/v1' }),
-      ...artifactToolDefinitions()],
+      tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), ...artifactToolDefinitions()],
   });
   Object.assign(snapshot, { goal: objective, workspaceRevision: 'checked', checkpointWorkspaceRevision: 'checked',
     workspaceObservationStatus: 'captured', workspaceDirtySinceCheckpoint: false,
@@ -204,12 +206,18 @@ test('superseded scoped full-file writes keep their receipts in the journal and 
   };
   const first = write('superseded-1'), second = write('superseded-2'), recent = write('recent-version'), current = write('current-version');
   const rejected = write('rejected-write', 'module.js', 'error'), outside = write('different-file', 'other.js');
+  const read = (callId, path = 'module.js') => [{ role: 'assistant', content: '', toolCalls: [
+    { callId, name: 'read_workspace_file', arguments: { path, include_line_numbers: false } },
+  ] }, { role: 'tool', name: 'read_workspace_file', callId, toolOutcome: 'ok', content: canonical({
+    ok: true, path, content: callId.repeat(130), total_lines: 1, read_range: { start: 1, end: 1 }, partial: false, truncated: false,
+  }) }];
+  const oldSource = read('source-before-write'), currentSource = read('source-after-write'), support = read('support-source', 'other.js');
   const check = { role: 'user', kind: 'verification_observation', content: 'The current required check failed.' };
   const commandId = workspaceAcceptanceCallId(snapshot, 'npm test', digest);
   const receipt = { role: 'tool', name: 'run_command', callId: commandId, toolOutcome: 'ok', content: canonical({
     backend: 'sandbox/local_process', command: 'npm test', status: 'failed', task_id: 'current-check', exit_code: 1, evidence_incomplete: false,
   }) };
-  snapshot.messages.push(...first, ...second, ...outside, ...rejected, ...recent, ...current,
+  snapshot.messages.push(...oldSource, ...support, ...first, ...second, ...outside, ...rejected, ...recent, ...current, ...currentSource,
     { role: 'assistant', content: '', toolCalls: [{ callId: commandId, name: 'run_command', arguments: { command: 'npm test' } }] }, receipt, check);
   const before = structuredClone(snapshot);
   const project = sourceReuseProjector(snapshot, config, digest);
@@ -224,6 +232,17 @@ test('superseded scoped full-file writes keep their receipts in the journal and 
   assert.deepEqual(snapshot, before);
   const withoutAnchor = snapshot.messages.filter(message => !current.includes(message));
   assert.deepEqual(project(withoutAnchor), withoutAnchor);
+  const returned = { ...snapshot, executionRoutingTakeover: { repairBudgetReturnAttempted: true } };
+  const projectReturned = sourceReuseProjector(returned, config, digest);
+  const returnedView = projectReturned(snapshot.messages);
+  assert.equal(JSON.parse(returnedView.find(message => message.callId === oldSource[1].callId).content).superseded_by,
+    'current-version');
+  for (const message of [...current, ...currentSource, ...support, receipt, check]) assert.ok(returnedView.includes(message));
+  assert.ok(projectReturned(withoutAnchor).includes(oldSource[1]));
+  const mutatedAnchor = snapshot.messages.map(message => message === current[1] ? { ...message, content: '{}' } : message);
+  assert.ok(projectReturned(mutatedAnchor).includes(oldSource[1]));
+  validateContextMessages(returnedView);
+  assert.deepEqual(snapshot, before);
   for (const state of [{ workspaceDirtySinceCheckpoint: true }, { workspaceRevision: 'unverified' }, { pendingGuidanceIds: ['new'] }]) {
     assert.deepEqual(sourceReuseProjector({ ...snapshot, ...state }, config, digest)(snapshot.messages), snapshot.messages);
   }
@@ -338,6 +357,8 @@ test('a scoped takeover fits the original support batch beside its complete targ
   assert.equal(view[3].content, supportReceipt.content);
   assert.equal(view[5].content, anchorReceipt.content);
   assert.equal(project(snapshot.messages.slice(0, -2))[2].content, earlierReceipt.content);
+  const returned = { ...snapshot, executionRoutingTakeover: { repairBudgetReturnAttempted: true } };
+  assert.deepEqual(sourceReuseProjector(returned, config, digest)(snapshot.messages), view);
   assert.deepEqual(snapshot, before);
   validateContextMessages(view);
 

@@ -71,23 +71,44 @@ test('v3 cold reopen retains unfinished work, tools and the original single-effe
   assert.equal(result.finalText, 'The implementation was written after recovery.');
 });
 
-for (const wire of ['streamed', 'buffered'])
-test(`sealed unmetered Chat thinking focuses local continuation without spending a takeover or replaying a tool (${wire})`, async t => {
-  const cutoff = [
-    { choices: [{ index: 0, delta: { reasoning_content: 'Reviewing the state.' }, finish_reason: null }] },
-    { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
-  ].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
-  const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: 'openai-chat',
+const chatCutoffFrames = [
+  { choices: [{ index: 0, delta: { reasoning_content: 'Reviewing the state.' }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
+];
+const redactedThinking = { type: 'redacted_thinking', data: 'opaque-reasoning-bytes' };
+const encryptedReasoning = { type: 'reasoning', id: 'reasoning-1', summary: [], encrypted_content: 'opaque-reasoning-bytes' };
+const responsesCutoff = { id: 'resp-1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+for (const [provider, payload, streamed] of [
+  ['openai-chat', { choices: [{ index: 0, finish_reason: 'length',
+    message: { role: 'assistant', content: null, reasoning_content: 'Reviewing the state.' } }] }],
+  ['openai-chat', chatCutoffFrames, true],
+  ['anthropic-messages', { type: 'message', content: [redactedThinking], stop_reason: 'max_tokens' }],
+  ['anthropic-messages', [
+    { type: 'message_start', message: { id: 'msg-1', role: 'assistant', content: [] } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'opaque-thinking-signature' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }, { type: 'message_stop' },
+  ], true],
+  ['openai-responses', { ...responsesCutoff, output: [encryptedReasoning] }],
+  ['openai-responses', [
+    { type: 'response.created', response: { id: 'resp-1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'reasoning-1', summary: [] } },
+    { type: 'response.output_item.done', output_index: 0, item: encryptedReasoning },
+    { type: 'response.incomplete', response: responsesCutoff },
+  ], true],
+]) test(`sealed unmetered thinking focuses local continuation without a takeover or a tool replay (${provider} ${streamed ? 'streamed' : 'buffered'})`, async t => {
+  const cutoff = streamed ? payload.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n' : null;
+  const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: provider,
     baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'external-reasoner' }),
-  fetchImpl: async () => wire === 'streamed'
+  fetchImpl: async () => streamed
     ? new Response(cutoff, { headers: { 'content-type': 'text/event-stream' } })
-    : Response.json({ choices: [{ index: 0, finish_reason: 'length',
-      message: { role: 'assistant', content: null, reasoning_content: 'Reviewing the state.' } }] }) });
+    : Response.json(payload) });
   let calls = 0, executed = 0, observed, continuation;
   const run = setup(t, { sqlite: true, options: {
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
-    profile: { ...fixture().config.profile, providerFamily: 'openai-chat', providerReplayMode: 'none',
+    profile: { ...fixture().config.profile, providerFamily: provider, providerReplayMode: 'none',
       providerThinkingDisplay: false, maxOutputTokens: 8192 },
   }, async model(request) {
     if (++calls === 1) return response('', 'tool_calls', { toolCalls: [{ callId: 'write-once', name: 'write', arguments: {} }] });
@@ -111,6 +132,8 @@ test(`sealed unmetered Chat thinking focuses local continuation without spending
   assert.equal(observed.reasoningOutputObserved, 'provider-thinking/v1');
   assert.equal(observed.usageReported, false);
   assert.equal(observed.providerReplay, undefined);
+  assert.doesNotMatch(JSON.stringify(observed), /opaque-(?:thinking|reasoning)/);
+  assert.doesNotMatch(JSON.stringify(result.messages), /opaque-(?:thinking|reasoning)/);
   assert.equal(result.diagnostics.providerUsageIncomplete, true);
   assert.equal(reasoningOnlyCutoff(observed, true), false, 'No metered evidence of a full reasoning budget');
   assert.equal(result.executionRoutingEvidence?.pureCutoffsWithoutProgress ?? 0, 0);

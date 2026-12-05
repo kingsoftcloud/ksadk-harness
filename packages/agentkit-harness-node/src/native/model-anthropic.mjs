@@ -277,6 +277,11 @@ function validateAssistantToolIds(calls) {
   if (new Set(ids).size !== ids.length) throw new ProtocolError('duplicate assistant tool IDs');
 }
 
+function hasOpaqueThinking(block) {
+  const opaque = block.type === 'redacted_thinking' ? block.data : block.type === 'thinking' ? block.signature : undefined;
+  return typeof opaque === 'string' && opaque.trim().length > 0;
+}
+
 // Parse a buffered 2xx Anthropic Messages body into a sealed result.
 export function parseAnthropicBuffered(bodyText, request, { captureReplay = false, onThinking } = {}) {
   let payload;
@@ -336,7 +341,7 @@ export function parseAnthropicBuffered(bodyText, request, { captureReplay = fals
   const counters = payload.usage == null ? {} : parseAnthropicUsageFragment(payload.usage);
   const reasoning = reasoningBlocks.map(block => block.thinking).join('');
   const normalized = normalizeResponse({ text, toolCalls: calls, finishReason: finish,
-    hasReasoning: Boolean(reasoning.trim()) });
+    hasReasoning: Boolean(reasoning.trim()) || replayBlocks.some(hasOpaqueThinking) });
   const result = { ...normalized, usage: buildAnthropicUsage(counters), usageReported: hasCompleteUsage(counters) };
   const sealed = captureReplay ? sealAnthropicReplay(result, request.profile, replayBlocks) : result;
   onThinking?.(reasoning);
@@ -690,7 +695,7 @@ export function createAnthropicStreamState(profile, budget) {
       }
       if (this.refused) { finish = 'content_filter'; calls = []; }
       const normalized = normalizeResponse({ text: this.text, toolCalls: malformed ? [{}] : calls, finishReason: finish,
-        hasReasoning: Boolean(this.reasoning.trim()) });
+        hasReasoning: Boolean(this.reasoning.trim()) || [...this.originals.values()].some(hasOpaqueThinking) });
       return this.seal({ ...normalized, usage, usageReported });
     },
 

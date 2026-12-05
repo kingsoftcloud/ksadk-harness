@@ -155,6 +155,62 @@ test('omitted historical bodies are not inspected by the per-view source index',
   const selected=[f.snapshot.messages[0],...f.pairs[0],...f.pairs[2]];
   project(selected);project(selected);assert.equal(visits,0);
 });
+test('superseded scoped full-file writes keep their receipts in the journal and recent source in the request', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
+  const name = 'write_workspace_file';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9', artifactPolicy: 'runtime-artifacts/v1',
+    sourceReadPolicy: 'studio-source-read/v1', contextPolicy: policy,
+    profile: { profileId: 'test', profileVersion: '1', providerFamily: 'openai-chat', compatibilityDigest: 'reuse/v1' },
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      contextSourceId: null, evidenceTools: ['run_command'], workspaceScopePath: 'module.js' },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+      tool({ name, readOnly: false, concurrentSafe: false, hostApprovalRequired: true, approvalPolicy: 'durable-preflight/v1' }),
+      ...artifactToolDefinitions()],
+  });
+  Object.assign(snapshot, { goal: objective, workspaceRevision: 'checked', checkpointWorkspaceRevision: 'checked',
+    workspaceObservationStatus: 'captured', workspaceDirtySinceCheckpoint: false,
+    verification: { status: 'failed', workspaceDependency: 'required', contractRevision: config.contract.revision,
+      workspaceRevision: 'checked', checks: [{ status: 'failed', repairable: true, verificationMethod: 'deterministic',
+        verifierId: verifierRef, evidenceRefs: ['required-check'] }] } });
+  const write = (callId, path = 'module.js', outcome = 'ok') => {
+    const content = (callId + '\n').repeat(240);
+    return [{ role: 'assistant', content: 'Decision ' + callId, toolCalls: [{ callId, name, arguments: { path, content } }] },
+      { role: 'tool', name, callId, toolOutcome: outcome, content: canonical({ ok: outcome === 'ok', path, size: content.length }) }];
+  };
+  const first = write('superseded-1'), second = write('superseded-2'), recent = write('recent-version'), current = write('current-version');
+  const rejected = write('rejected-write', 'module.js', 'error'), outside = write('different-file', 'other.js');
+  const check = { role: 'user', kind: 'verification_observation', content: 'The current required check failed.' };
+  const commandId = workspaceAcceptanceCallId(snapshot, 'npm test', digest);
+  const receipt = { role: 'tool', name: 'run_command', callId: commandId, toolOutcome: 'ok', content: canonical({
+    backend: 'sandbox/local_process', command: 'npm test', status: 'failed', task_id: 'current-check', exit_code: 1, evidence_incomplete: false,
+  }) };
+  snapshot.messages.push(...first, ...second, ...outside, ...rejected, ...recent, ...current,
+    { role: 'assistant', content: '', toolCalls: [{ callId: commandId, name: 'run_command', arguments: { command: 'npm test' } }] }, receipt, check);
+  const before = structuredClone(snapshot);
+  const project = sourceReuseProjector(snapshot, config, digest);
+  const view = project(snapshot.messages);
+  const retired = view.filter(message => message.kind === 'historical_workspace_write').map(message => JSON.parse(message.content));
+  assert.deepEqual(retired.map(record => record.call_id), ['superseded-1', 'superseded-2']);
+  assert.equal(retired[0].previous_assistant_note, first[0].content);
+  assert.equal(retired[0].superseded_by, 'current-version');
+  for (const message of [...recent, ...current, ...rejected, ...outside, receipt, check]) assert.ok(view.includes(message));
+  assert.ok(canonical(view).length < canonical(snapshot.messages).length - 3000);
+  validateContextMessages(view);
+  assert.deepEqual(snapshot, before);
+  const withoutAnchor = snapshot.messages.filter(message => !current.includes(message));
+  assert.deepEqual(project(withoutAnchor), withoutAnchor);
+  for (const state of [{ workspaceDirtySinceCheckpoint: true }, { workspaceRevision: 'unverified' }, { pendingGuidanceIds: ['new'] }]) {
+    assert.deepEqual(sourceReuseProjector({ ...snapshot, ...state }, config, digest)(snapshot.messages), snapshot.messages);
+  }
+  const counters = { countRequest: async messages => Math.ceil(canonical(messages).length / 4), countText: async text => text.length };
+  const planned = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(planned.action, 'ready');
+  assert.equal(planned.messages.filter(message => message.kind === 'historical_workspace_write').length, 2);
+  assert.equal(planned.admission.countedInputTokens, await counters.countRequest(planned.messages));
+});
 test('all calls in the most recent parallel batch remain full observations',()=>{
   const f=setup(),parallel=[...f.snapshot.messages.slice(0,3),{role:'assistant',content:'',toolCalls:[...f.pairs[1][0].toolCalls,...f.pairs[2][0].toolCalls]},f.pairs[1][1],f.pairs[2][1]];
   assert.equal(reused(sourceReuseProjector(f.snapshot,f.config,digest)(parallel)).length,0);validateContextMessages(parallel);

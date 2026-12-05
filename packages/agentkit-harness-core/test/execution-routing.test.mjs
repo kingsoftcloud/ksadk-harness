@@ -172,17 +172,19 @@ test('the same verification failure receives one durable read-only consultation 
   assert.deepEqual(completed.messages.slice(0, previousPrefix.length), previousPrefix);
 });
 
-for (const response of ['pending', 'after-read', 'after-edit']) {
+for (const response of ['pending', 'after-read', 'after-edit', 'during-approval', 'orphaned-approval']) {
   test(`the executor advances independently of the advisor (${response})`, { timeout: 3000 }, async () => {
+    const approval = response === 'during-approval' || response === 'orphaned-approval';
+    const applies = response === 'after-read' || response === 'during-approval';
     const { config, snapshot } = fixture({ limits: { maxRepairs: 3 },
       contract: { objective: 'Repair the fixture', acceptance: [acceptance()] },
       tools: [tool({ name: 'inspect' }), tool({ name: 'write', readOnly: false, concurrentSafe: false })] });
     const store = new MemoryRunStore();
-    let calls = 0, dispatches = 0, tools = 0, failed = true, revision = 'v1';
+    let calls = 0, dispatches = 0, tools = 0, approvals = 0, failed = true, revision = 'v1';
     let answer, advisorSignal;
     const diagnosis = 'Check the carried byte.';
     const candidate = { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
-    const kernel = new NativeKernel({ store, owner: 'advisor-overlap', digest, ports: {
+    const options = { store, owner: 'advisor-overlap', digest, ports: {
       model: { async generate(request) {
         calls++;
         const advice = request.messages.filter(message => message.kind === 'routing_advisor_observation');
@@ -191,16 +193,20 @@ for (const response of ['pending', 'after-read', 'after-edit']) {
         if (calls === 2 && response !== 'pending') {
           assert.deepEqual(advice, []);
           return { ...candidate, kind: 'tool_calls', text: '',
-            toolCalls: [{ callId: 'advance', name: response === 'after-read' ? 'inspect' : 'write', arguments: {} }] };
+            toolCalls: [{ callId: 'advance', name: response === 'after-edit' ? 'write' : 'inspect', arguments: {} }] };
         }
-        assert.equal(advice.length, response === 'after-read' ? 1 : 0);
+        assert.equal(advice.length, Number(applies));
         failed = false;
         return candidate;
       } },
-      tools: { async execute({ call }) {
+      tools: { async execute({ call, interaction }) {
+        if (approval && !interaction) {
+          approvals++;
+          return { status: 'approval_required', interactionId: 'test-approval', content: 'Authorize the inspection' };
+        }
         tools++;
         if (call.name === 'write') revision = 'v2';
-        answer({ diagnosis, usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
+        if (!approval) answer({ diagnosis, usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
         return { status: 'ok', content: 'advanced', ...(call.name === 'write' ? { workspaceChangedPaths: ['fixture.js'] } : {}) };
       } },
       workspace: { observe: async () => ({ status: 'ok', revision, changedPaths: [] }) },
@@ -216,16 +222,30 @@ for (const response of ['pending', 'after-read', 'after-edit']) {
         advisorSignal = signal;
         return new Promise(resolve => { answer = resolve; });
       },
-    } });
+    } };
+    let kernel = new NativeKernel(options);
     kernel.start(snapshot, config);
+    if (approval) {
+      const held = await kernel.runUntilIdle(scope, 'run');
+      assert.equal(held.phase, 'awaiting_interaction');
+      assert.equal(held.executionRoutingAdvisor.consultations[0].status, 'dispatched');
+      assert.equal(tools, 0);
+      assert.equal(advisorSignal.aborted, false);
+      if (response === 'orphaned-approval') kernel = new NativeKernel({ ...options, owner: 'replacement-worker' });
+      answer({ diagnosis, usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
+      kernel.submit(scope, 'run', { commandId: 'allow-inspection', kind: 'submit_interaction',
+        payload: { interactionId: held.pendingInteraction.interactionId, decision: 'allow' } });
+    }
     const final = await kernel.runUntilIdle(scope, 'run');
     assert.equal(final.outcome, 'verified');
     assert.equal(dispatches, 1);
     assert.equal(tools, response === 'pending' ? 0 : 1);
-    assert.equal(final.executionRoutingAdvisor.consultations[0].status, response === 'after-read' ? 'completed' : 'unconfirmed');
-    assert.equal(final.usage.inputTokens, response === 'pending' ? 0 : 32);
-    assert.equal(final.diagnostics.providerUsageIncomplete === true, response === 'pending');
-    assert.ok(advisorSignal.aborted);
+    const unmetered = response === 'pending' || response === 'orphaned-approval';
+    assert.equal(approvals, Number(approval));
+    assert.equal(final.executionRoutingAdvisor.consultations[0].status, applies ? 'completed' : 'unconfirmed');
+    assert.equal(final.usage.inputTokens, unmetered ? 0 : 32);
+    assert.equal(final.diagnostics.providerUsageIncomplete === true, unmetered);
+    if (response !== 'orphaned-approval') assert.ok(advisorSignal.aborted);
     assert.equal(store.events(scope, 'run').filter(event => event.kind === 'routing.advisor_started').length, 1);
     if (response === 'pending') {
       assert.equal(store.events(scope, 'run').at(-1).payload.usageComplete, false);

@@ -83,7 +83,7 @@ export interface KernelOptions {
 }
 type PendingRoutingConsultation = {
   id: string;
-  evidence: RoutingAdvisorEvidence;
+  evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
   controller: AbortController;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
@@ -109,6 +109,7 @@ export class NativeKernel {
   private readonly retryWaiters = new Map<string, () => void>();
   private readonly clockAnchors = new Map<string, number>();
   private readonly childObservers = new Map<string, { controller: AbortController; canPause: boolean }>();
+  private readonly approvalConsultations = new Map<string, PendingRoutingConsultation>();
   constructor(options: KernelOptions) {
     invariant(options.owner.trim(), 'worker_identity_missing');
     this.policies = new NativePolicyRegistry(options.policyModules);
@@ -374,7 +375,10 @@ export class NativeKernel {
       } catch (error) { leaseError = error; controller.abort(new NativeError('lease_lost')); }
     }, Math.max(10, Math.floor(initial.configuration.limits.leaseMs / 3)));
     let deliveredRevision = -1;
-    const advisory: { pending?: PendingRoutingConsultation } = {};
+    const heldConsultation = this.approvalConsultations.get(key);
+    const advisory: { pending?: PendingRoutingConsultation } = heldConsultation ? { pending: heldConsultation } : {};
+    this.approvalConsultations.delete(key);
+    let awaitingApproval = false;
     let recoveredChildControls = false;
     const wokenChildControls = new Set<string>();
     let browserChecked = !(initial.snapshot.browserSessionRefs?.length || initial.snapshot.lastBrowserObservation);
@@ -519,7 +523,10 @@ export class NativeKernel {
         }
         if (snapshot.phase === 'paused' && snapshot.reason === 'output_budget_exhausted'
           && this.routingTakeover && await this.considerRoutingTakeover(snapshot, config, () => lease, controller.signal)) continue;
-        if (snapshot.phase === 'paused' || snapshot.phase === 'awaiting_interaction' || snapshot.phase === 'awaiting_reconciliation') return snapshot;
+        if (snapshot.phase === 'paused' || snapshot.phase === 'awaiting_interaction' || snapshot.phase === 'awaiting_reconciliation') {
+          awaitingApproval = snapshot.phase === 'awaiting_interaction';
+          return snapshot;
+        }
         const wallExpired = config.limits.maxWallMs !== null && this.elapsed(snapshot) >= config.limits.maxWallMs;
         if (wallExpired && snapshot.pendingIntent === null && snapshot.phase !== 'finalizing') {
           this.commit(snapshot, lease, transition(snapshot, { phase: 'finalizing', outcome: 'budget_exhausted', reason: 'execution_budget_exhausted' },
@@ -670,7 +677,10 @@ export class NativeKernel {
         catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
       }
     } finally {
-      advisory.pending?.controller.abort();
+      // An approval yields the driver without ending the run. Retain the
+      // existing host request for the next lease on this worker.
+      if (awaitingApproval && advisory.pending) this.approvalConsultations.set(key, advisory.pending);
+      else advisory.pending?.controller.abort();
       clearInterval(heartbeat); this.active.delete(key); this.clockAnchors.delete(key);
       signal?.removeEventListener('abort', externalAbort);
       detachSignal?.removeEventListener('abort', detach);
@@ -1529,7 +1539,7 @@ export class NativeKernel {
     const outstanding = ledger.consultations.at(-1);
     if (outstanding?.status !== 'dispatched') return false;
     const pending = advisory.pending?.id === outstanding.id ? advisory.pending : undefined;
-    const halted = ['paused', 'awaiting_interaction', 'awaiting_reconciliation'].includes(snapshot.phase);
+    const halted = snapshot.phase === 'paused' || snapshot.phase === 'awaiting_reconciliation';
     const sameSubject = pending && pending.evidence.goalRevision === snapshot.goalRevision
       && pending.evidence.workspaceRevision === snapshot.workspaceRevision;
     const current = sameSubject
@@ -1602,7 +1612,9 @@ export class NativeKernel {
       throw error;
     }
     if (!entry) return true;
-    const pending: PendingRoutingConsultation = { id: consultationId, evidence, controller: new AbortController() };
+    const { goalRevision, workspaceRevision, fingerprint } = evidence;
+    const pending: PendingRoutingConsultation = { id: consultationId,
+      evidence: { goalRevision, workspaceRevision, fingerprint }, controller: new AbortController() };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
     // Start after the reservation commits. Read-only advice can arrive at a

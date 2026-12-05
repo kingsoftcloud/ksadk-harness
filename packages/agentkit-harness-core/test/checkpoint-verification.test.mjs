@@ -412,6 +412,7 @@ test('reasoning-only cutoff obtains the missing receipt before repair with ample
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
   assert.deepEqual(receipts, [0, 1]);
   assert.equal(requests[2].toolChoice, 'required');
+  assert.deepEqual(requests.map(request => request.reasoningActionRecovery), [undefined, undefined, true]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

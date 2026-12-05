@@ -117,6 +117,15 @@ export function studioRouteMindAuto(model) {
     && studioRouteMindGateway(model.baseUrl);
 }
 
+/** The StarFlow balanced endpoint implements this switch before routing. */
+export function projectBalancedActionRecovery(request, model) {
+  if (!request.reasoningActionRecovery || request.routingModel || request.finalizationOnly
+    || request.profile.thinkingMode !== undefined || !studioRouteMindAuto(model)
+    || !new URL(model.baseUrl).pathname.toLowerCase().startsWith('/agentkit/models/routemind-balanced%3a')) return request;
+  const { reasoningEffort: _effort, ...profile } = request.profile;
+  return { ...request, profile: { ...profile, thinkingMode: 'disabled' } };
+}
+
 /** Keep visual estimation separate from encoded payload size. Pi uses an
  * estimated 4,800 characters at 3.5 characters per token for each image. */
 function engineImageBudget(description) {
@@ -549,7 +558,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     return { protocol: 'openai-chat', baseUrl: url.href, apiKey: await model.apiKey(), model: request.routingModel.modelId };
   } });
   const runModelPort = { ...modelPort, generate(request, emit) {
-    if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request) : projectLeadership(request), emit);
+    if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request)
+      : projectBalancedActionRecovery(projectLeadership(request), model), emit);
     return takeoverPort.generate(projectRoutedRequest(request), emit);
   } };
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });

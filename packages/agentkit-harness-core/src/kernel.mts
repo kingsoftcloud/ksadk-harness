@@ -21,7 +21,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, workspaceReceiptRepairPending } from './verification.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -1586,7 +1586,14 @@ export class NativeKernel {
     const tools = modelToolCatalog(beforeCall, configuration, this.policies);
     const actionRequired = !review && !intent.payload.finalizationOnly && focusedReceiptRepair(beforeCall, configuration)
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
-    return { ...context, profile, ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
+    const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
+      && configuration.outputRecoveryPolicy === 'response-boundary/v9'
+      && beforeCall.reasoningStallRetry && beforeCall.continuations === 1
+      && workspaceReceiptRepairPending(beforeCall, configuration)
+      && !beforeCall.planMode?.active
+      && tools.some(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+    return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
+      ...(actionRequired ? { toolChoice: 'required' as const } : {}), ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,
       tools: copy(tools), finalizationOnly: intent.payload.finalizationOnly === true,

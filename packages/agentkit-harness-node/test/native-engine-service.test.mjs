@@ -1492,6 +1492,22 @@ for (const remaining of [20_000, 100_000, 120_000]) test(`RouteMind executor fai
   assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command' && event.payload.status === 'ok').length, Number(remaining >= 25_000));
 });
 
+test('only an eligible repair retry on the RouteMind balanced endpoint turns off thinking', async () => {
+  const { projectBalancedActionRecovery } = await import('../src/native/engine-runtime.mjs');
+  const base = 'http://127.0.0.1:1234/agentkit/models/';
+  const model = { name: 'auto', baseUrl: base + 'routemind-balanced%3Afirst%7Cep-first/v1' };
+  const request = { reasoningActionRecovery: true, profile: { reasoningEffort: 'low', maxOutputTokens: 8192 } };
+  assert.deepEqual(projectBalancedActionRecovery(request, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
+  for (const destination of [{ ...model, name: 'glm-5.4' }, { ...model, baseUrl: base + 'bound/v1' }]) {
+    assert.equal(projectBalancedActionRecovery(request, destination), request);
+  }
+  for (const other of [{ ...request, reasoningActionRecovery: undefined },
+    { ...request, routingModel: { modelId: 'glm-5.4', profileId: 'glm' } },
+    { ...request, profile: { ...request.profile, thinkingMode: 'enabled' } }]) {
+    assert.equal(projectBalancedActionRecovery(other, model), other);
+  }
+});
+
 test('only an Auto binding on the Studio RouteMind gateway admits routing callbacks', async () => {
   const { studioRouteMindAuto } = await import('../src/native/engine-runtime.mjs');
   const bound = 'http://127.0.0.1:1234/agentkit/models/bound/v1';

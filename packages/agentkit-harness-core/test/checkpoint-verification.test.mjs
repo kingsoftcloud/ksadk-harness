@@ -397,10 +397,11 @@ test('the first fixed-model retry can use the complete named source before any c
   assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
 });
 
-for (const [providerFamily, checkOriginal, requiredEdits] of [
+for (const [providerFamily, checkOriginal, requiredEdits, offScopeWrite] of [
   ['openai-chat', true, 1], ['anthropic-messages', true, 1], ['openai-chat', false, 1], ['openai-chat', true, 2],
+  ['openai-chat', true, 2, true],
 ])
-test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits})`, async () => {
+test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits}, offScopeWrite=${!!offScopeWrite})`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -409,7 +410,8 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       evidenceTools: ['run_command'], contextSourceId: null, ...(requiredEdits === 2 ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, providerFamily },
-    tools: ['read_workspace_file', 'edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
+    tools: ['read_workspace_file', 'edit_workspace_file', 'run_command', ...(offScopeWrite ? ['write_workspace_file'] : [])]
+      .map(name => tool({ name, readOnly: name === 'read_workspace_file', concurrentSafe: false })),
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
       triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
       maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2 },
@@ -442,14 +444,20 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
       if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
         textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
         usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
-      if (requests.length <= 2 + requiredEdits) {
-        if (requests.length === 4) {
+      if (requests.length <= 2 + requiredEdits + Number(!!offScopeWrite)) {
+        if (requests.length > 3) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.reasoningStallRetry, false);
           assert.equal(state.verification.status, 'failed');
           assert.equal(request.reasoningActionRecovery, true);
-          assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file', 'read_workspace_file']);
+          assert.deepEqual(request.tools.map(tool => tool.name),
+            ['edit_workspace_file', ...(offScopeWrite ? ['write_workspace_file'] : []), 'read_workspace_file']);
           assert.deepEqual(request.tools[0].parameters.properties.path.enum, ['module.js']);
+        }
+        if (offScopeWrite && requests.length === 4) return { ...call('write_workspace_file'),
+          toolCalls: [{ callId: 'scratch-outside-task', name: 'write_workspace_file', arguments: { path: 'diagnostic.cjs' } }] };
+        if (offScopeWrite && requests.length === 5) {
+          assert.ok(request.messages.some(message => message.kind === 'repair_edit_rejected'));
         }
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'repair-' + requests.length, name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
@@ -482,7 +490,7 @@ test(`reasoning-only cutoff verifies a workspace repair with ample model time ($
     assert.equal(requests[2].toolChoice, 'required');
   }
   assert.deepEqual(requests.map(request => request.reasoningActionRecovery),
-    [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : [])]);
+    [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : []), ...(offScopeWrite ? [true] : [])]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

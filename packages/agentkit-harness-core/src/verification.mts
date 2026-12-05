@@ -1,4 +1,4 @@
-import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, VerificationReport, WorkspaceObservation } from './contracts.mjs';
 import { fullBudgetOutputRecovery } from './response-continuation.mjs';
 import { canonical, invariant } from './values.mjs';
 import { outstandingChildCalls } from './child-budget.mjs';
@@ -110,6 +110,12 @@ export function workspaceReceiptRepairPending(snapshot: RunSnapshot, config: Run
   return workspaceReceiptDeliveryRequested(snapshot, config) && currentWorkspaceCheckNeedsRepair(snapshot, config);
 }
 
+export function canRequestReasoningRepair(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+    && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length && workspaceReceiptRepairPending(snapshot, config)
+    && tools.some(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+}
+
 export function currentWorkspaceCheckNeedsRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const report = snapshot.verification;
   return !!workspaceAcceptanceCommand(snapshot, config)
@@ -218,7 +224,10 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
   const verified = required.length > 0 && snapshot.verification.status === 'passed'
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
+  const context = { ...snapshot.context };
+  if (verified) delete context.reasoningRepairGoalRevision;
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
+    ...(verified && snapshot.context.reasoningRepairGoalRevision !== undefined ? { context } : {}),
     ...(snapshot.providerRetryNotBefore === undefined ? {} : { retryNotBefore: Math.max(snapshot.retryNotBefore, snapshot.providerRetryNotBefore) }),
     checkpointWorkspaceRevision: snapshot.workspaceRevision, checkpointWebMutationToolCall: snapshot.lastWebMutationToolCall,
     workspaceDirtySinceCheckpoint: false,

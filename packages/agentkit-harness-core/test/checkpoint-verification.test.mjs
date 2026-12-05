@@ -397,8 +397,10 @@ test('the first fixed-model retry can use the complete named source before any c
   assert.equal(result.messages.at(-1).kind, 'repair_edit_rejected');
 });
 
-for (const [providerFamily, checkOriginal] of [['openai-chat', true], ['anthropic-messages', true], ['openai-chat', false]])
-test(`reasoning-only cutoff verifies a fixed-model repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal})`, async () => {
+for (const [providerFamily, checkOriginal, requiredEdits] of [
+  ['openai-chat', true, 1], ['anthropic-messages', true, 1], ['openai-chat', false, 1], ['openai-chat', true, 2],
+])
+test(`reasoning-only cutoff verifies a workspace repair with ample model time (${providerFamily}, checkOriginal=${checkOriginal}, requiredEdits=${requiredEdits})`, async () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({
@@ -431,7 +433,8 @@ test(`reasoning-only cutoff verifies a fixed-model repair with ample model time 
       assert.equal(call.arguments.command, 'npm test');
       assert.ok(!receipts.includes(revision));
       receipts.push(revision);
-      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: revision ? 0 : 1 } };
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
+        exit_code: revision === requiredEdits ? 0 : 1 } };
     } },
     model: { async generate(request) {
       requests.push(request);
@@ -439,12 +442,21 @@ test(`reasoning-only cutoff verifies a fixed-model repair with ample model time 
       if (requests.length === 2) return { ...finish(), kind: 'output_limit', text: '',
         textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
         usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
-      if (requests.length === 3) return { ...call('edit_workspace_file'),
-        toolCalls: [{ callId: 'repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      if (requests.length <= 2 + requiredEdits) {
+        if (requests.length === 4) {
+          const state = store.load(scope, 'run').snapshot;
+          assert.equal(state.reasoningStallRetry, false);
+          assert.equal(state.verification.status, 'failed');
+          assert.equal(request.reasoningActionRecovery, true);
+        }
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'repair-' + requests.length, name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      }
       assert.fail('A verified repair does not need another model request');
     } },
     verification: { async verify(request) {
-      const status = receipts.includes(revision) ? revision ? 'passed' : 'failed' : revision || checkOriginal ? 'not_run' : 'blocked';
+      const status = receipts.includes(revision) ? revision === requiredEdits ? 'passed' : 'failed'
+        : revision || checkOriginal ? 'not_run' : 'blocked';
       return verificationReport(request, { status: status === 'not_run' || status === 'blocked' ? 'unverified' : status, workspaceDependency: 'required',
         checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
           repairable: status === 'not_run' || status === 'failed', safeSummary: 'Current command status',
@@ -454,7 +466,7 @@ test(`reasoning-only cutoff verifies a fixed-model repair with ample model time 
   kernel.start(snapshot, config);
   const result = await kernel.runUntilIdle(scope, 'run');
   assert.equal(result.outcome, 'verified', JSON.stringify([result.reason, receipts, requests.map(r=>r.tools.map(t=>t.name)),store.events(scope,'run').slice(-20).map(e=>e.kind)]));
-  assert.deepEqual(receipts, checkOriginal ? [0, 1] : [1]);
+  assert.deepEqual(receipts, requiredEdits === 2 ? [0, 1, 2] : checkOriginal ? [0, 1] : [1]);
   if (providerFamily === 'anthropic-messages') {
     const { buildAnthropicRequest } = await import('@kingsoftcloud/agentkit-harness-node/native/model-anthropic');
     const thinking = { type: 'enabled', budget_tokens: 1024 };
@@ -467,7 +479,8 @@ test(`reasoning-only cutoff verifies a fixed-model repair with ample model time 
   } else {
     assert.equal(requests[2].toolChoice, 'required');
   }
-  assert.deepEqual(requests.map(request => request.reasoningActionRecovery), [undefined, undefined, checkOriginal ? true : undefined]);
+  assert.deepEqual(requests.map(request => request.reasoningActionRecovery),
+    [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : [])]);
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

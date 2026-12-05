@@ -690,7 +690,7 @@ export interface ModelRequest extends PortContext {
   /** Validated destination attached only after a new compaction is committed. */
   routingModel?: import('./execution-routing-takeover.mjs').RoutingTakeoverSelection;
   disableRoutingSummaryThinking?: true;
-  /** First task request after a reasoning-only cutoff, with a current failed workspace check. */
+  /** A workspace repair request during recovery from a reasoning cutoff. */
   reasoningActionRecovery?: true;
   purpose?: 'task' | 'compaction' | 'delivery_review';
   /** Task generation before the first tool dispatch in this Run, including provider retries. */

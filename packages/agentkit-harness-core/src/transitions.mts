@@ -73,11 +73,13 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
     const replaced = reason === 'applied' && guidanceCanReplaceModel(snapshot, pending) ? pending : null;
     const hookState = copy(snapshot.hookState);
     if (hookState) { hookState.stop = null; delete hookState.precompact; }
+    const context: ObjectValue = { ...snapshot.context, preparedCursor: null };
+    delete context.reasoningRepairGoalRevision;
     return transition(snapshot, reason === 'applied' ? {
       phase: 'preparing_context', pendingIntent: null, messages: [...snapshot.messages, bindOperatorInput(snapshot.messages, { role: 'user', kind: 'guidance',
         content: command.payload.text as string, inputId: command.commandId, inputGoalRevision: snapshot.goalRevision }, bindings.configuration.profile)],
       pendingGuidanceIds: [...(snapshot.pendingGuidanceIds ?? []), command.commandId], preparedContext: null,
-      context: { ...snapshot.context, preparedCursor: null },
+      context,
       contextState: snapshot.contextState ? { ...snapshot.contextState, compaction: null } : null,
       candidate: null, verification: null, verificationToolCalls: null,
       hookState, stopHookContinuations: 0, continuations: 0, retryNotBefore: snapshot.providerRetryNotBefore ?? 0,

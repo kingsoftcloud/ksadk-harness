@@ -10,7 +10,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { boundWorkspaceReceiptDelivery, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -710,6 +710,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (executorTarget && result.toolCalls.every(call => call.name === 'edit_workspace_file')) {
         base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
+      }
+      if (beforeCall.reasoningStallRetry && beforeCall.continuations === 1 && canRequestReasoningRepair(beforeCall, config, tools)) {
+        // An admitted action ends the cutoff streak. Keep the repair request
+        // policy while the corrected workspace is still failing verification.
+        base.context = { ...(base.context ?? snapshot.context), reasoningRepairGoalRevision: snapshot.goalRevision };
       }
       return { ...base, phase: 'executing_tools', pendingTools: result.toolCalls,
         messages: [...snapshot.messages, { ...message, toolCalls: result.toolCalls }],

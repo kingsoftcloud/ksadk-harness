@@ -1,4 +1,4 @@
-import { balancedInputRecovery, balancedRepairToolChoice } from './balanced-input-recovery.mjs';
+import { balancedInputRecovery, balancedRepairToolChoice, confirmedBalancedInputRecovery } from './balanced-input-recovery.mjs';
 import { recoveryViewPending } from './response-continuation.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
@@ -1326,6 +1326,9 @@ export class NativeKernel {
                   ? { balancedRepair: true as const } : {}),
                 ...(result.toolResultPruning ? { toolResultPruning: result.toolResultPruning } : {}),
                 ...(configuration.contextSources.length ? { sourceFence: executionFence } : {}) };
+              const confirmedRecovery = changes.preparedContext.balancedRepair
+                ? confirmedBalancedInputRecovery(snapshot, configuration) : undefined;
+              if (confirmedRecovery) changes.context = { ...changes.context, balancedInputRecovery: confirmedRecovery };
               if (result.toolResultPruning?.trigger === 'reasoning_recovery'
                 && (result.reason === 'reasoning_recovery_scoped_source_previews' || recoveryViewPending(snapshot, configuration))) {
                 changes.context = { ...changes.context, reasoningRecoveryViewGoal: snapshot.goalRevision,

@@ -911,7 +911,8 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
-  ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
+  ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-followup-revision'],
+  ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
@@ -920,7 +921,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
-  const tokensPerMinute = scenario === 'balanced-input-limit-token-minute';
+  const followupRevision = scenario === 'balanced-input-limit-followup-revision';
+  const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection;
@@ -932,6 +934,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const cutoffRecoveryRequest = repairRequest + (prematureDraft || draftCutoff || inputLimited || secondCutoff ? 2 : 1);
+  const passingRevision = followupRevision ? 3 : needsFollowup ? 2 : 1;
   const failedChoice = { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
     contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
   } };
@@ -1036,6 +1039,17 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.equal(request.toolChoice, undefined);
         assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
       }
+      if (followupRevision && requests === cutoffRecoveryRequest + 1) {
+        assert.deepEqual(receipts, [0, 1, 2]);
+        assert.equal(recoveryReads, 2);
+        assert.equal(request.toolChoice, undefined, 'The next revision uses the normal selection policy.');
+        assert.ok(!request.messages.some(message => message.callId === 'support-read' || message.content.includes('module.exports = 1;')));
+        assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'read_workspace_file'
+          && message.content.includes('module.exports = 2;')));
+        assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'third-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      }
       if (needsFollowup && requests === cutoffRecoveryRequest + Number(oneExtraRequest)) {
         const state = store.load(scope, 'run').snapshot;
         assert.equal(state.reasoningStallRetry, secondCutoff);
@@ -1092,7 +1106,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         const { path } = action.arguments;
         if (action.callId !== 'support-read') recoveryReads++;
         return { status: 'ok', content: { ok: true, path,
-          content: path === 'module.js' ? '1 | module.exports = 1;' + (oversizedRead ? 'large source '.repeat(2000) : '')
+          content: path === 'module.js' ? `1 | module.exports = ${revision};` + (oversizedRead ? 'large source '.repeat(2000) : '')
             : 'old support text '.repeat(1000),
           partial: incompleteRead && path === 'module.js', truncated: false,
           read_range: { start: 1, end: 1 }, total_lines: 1 } };
@@ -1107,13 +1121,13 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       assert.ok(!receipts.includes(revision), 'Do not rerun an acceptance command on a checked revision.');
       receipts.push(revision);
       return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false,
-        exit_code: revision === (needsFollowup ? 2 : 1) ? 0 : 1 } };
+        exit_code: revision === passingRevision ? 0 : 1 } };
     } },
     verification: {
       workspaceAcceptance: route === 'fixed' ? () => 'ready'
         : run => run.context.routedLeadRepairGoal === run.goalRevision ? 'ready' : 'lead_repair',
       async verify(request) {
-        const status = receipts.includes(revision) ? revision === (needsFollowup ? 2 : 1) ? 'passed' : 'failed' : 'not_run';
+        const status = receipts.includes(revision) ? revision === passingRevision ? 'passed' : 'failed' : 'not_run';
         return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
           checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
             repairable: status !== 'passed', safeSummary: 'Command status', evidenceRefs: ['current-revision-receipt'] }] });
@@ -1125,12 +1139,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const expectedOutcome = deadlineExpired ? 'budget_exhausted' : 'verified';
   assert.equal(result.outcome, expectedOutcome, JSON.stringify({ reason: result.reason, receipts, requestsSeen,
     events: store.events(scope, 'run').slice(-12).map(event => event.kind) }));
-  assert.equal(revision, deadlineExpired ? 0 : needsFollowup ? 2 : 1);
+  assert.equal(revision, deadlineExpired ? 0 : passingRevision);
   if (!deadlineExpired) assert.equal(result.verification.workspaceRevision, 'v' + revision);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) : repairRequest);
+  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision) : repairRequest);
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

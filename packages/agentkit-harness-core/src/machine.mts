@@ -1,4 +1,4 @@
-import { balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery, scopedEditToolChoice } from './balanced-input-recovery.mjs';
+import { advanceBalancedInputRecovery, balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery, scopedEditToolChoice } from './balanced-input-recovery.mjs';
 import { emptyUsage } from './contracts.mjs';
 import { advanceDirectoryProgress } from './directory-progress.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, Usage } from './contracts.mjs';
@@ -444,7 +444,9 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         messages: [...snapshot.messages, { role: 'assistant', content: text, kind: 'final_candidate' }],
       }, [{ kind: commandText ? 'verification.command_only_delivery' : 'verification.workspace_delivery',
         payload: { workspaceRevision: snapshot.workspaceRevision } }]);
-      return transition(snapshot, finishCheckpoint(snapshot, config), [{ kind: 'verification.checkpoint_observed',
+      const checkpoint = finishCheckpoint(snapshot, config);
+      const recovery = advanceBalancedInputRecovery({ ...snapshot, ...checkpoint }, config, digest);
+      return transition(snapshot, { ...checkpoint, ...(recovery ? { context: recovery } : {}) }, [{ kind: 'verification.checkpoint_observed',
         payload: { candidateId: snapshot.candidate.candidateId, toolCalls: snapshot.verificationToolCalls } }]);
     }
     const outcome = snapshot.outcome ?? 'unverified';

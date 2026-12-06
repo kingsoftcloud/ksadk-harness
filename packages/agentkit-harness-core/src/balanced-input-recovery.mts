@@ -16,6 +16,12 @@ function recoveryPath(snapshot: RunSnapshot, config: RunConfiguration): string |
   return path;
 }
 
+function recoveryForRevision(snapshot: RunSnapshot, digest: (value: unknown) => string) {
+  const revision = snapshot.workspaceRevision!;
+  return { goalRevision: snapshot.goalRevision, revision,
+    sourceCallId: 'balanced-recovery-source-' + digest([snapshot.runId, snapshot.goalRevision, revision]).slice(0, 24) };
+}
+
 export function beginBalancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration, result: ModelResult,
   digest: (value: unknown) => string): RunSnapshot['context'] | undefined {
   const counted = snapshot.preparedContext?.admission?.countedInputTokens;
@@ -23,19 +29,39 @@ export function beginBalancedInputRecovery(snapshot: RunSnapshot, config: RunCon
   if (result.kind !== 'provider_retryable_error' || result.failureKind !== 'rate_limit'
     || (throttle?.type !== 'IPM Ratelimit' && throttle?.rateLimitUnit !== 'tokens_per_minute') || !counted
     || balancedInputRecovery(snapshot, config) || !recoveryPath(snapshot, config)) return undefined;
-  const revision = snapshot.workspaceRevision!;
-  const sourceCallId = 'balanced-recovery-source-' + digest([snapshot.runId, snapshot.goalRevision, revision]).slice(0, 24);
-  return { ...snapshot.context, balancedInputRecovery: { goalRevision: snapshot.goalRevision, revision, sourceCallId,
+  return { ...snapshot.context, balancedInputRecovery: { ...recoveryForRevision(snapshot, digest),
     modelCallsBeforeRepair: snapshot.usage.modelCalls } };
 }
 
-export function balancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration) {
-  const path = recoveryPath(snapshot, config);
+function recordedRecovery(snapshot: RunSnapshot) {
   const current = snapshot.context.balancedInputRecovery;
-  if (!path || !current || typeof current !== 'object' || Array.isArray(current)
-    || current.goalRevision !== snapshot.goalRevision || current.revision !== snapshot.workspaceRevision
-    || typeof current.sourceCallId !== 'string') return undefined;
+  return current && typeof current === 'object' && !Array.isArray(current) && current.goalRevision === snapshot.goalRevision
+    ? current : undefined;
+}
+
+export function balancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration) {
+  const path = recoveryPath(snapshot, config), current = recordedRecovery(snapshot);
+  if (!path || !current || current.revision !== snapshot.workspaceRevision || typeof current.sourceCallId !== 'string')
+    return undefined;
   return { path, sourceCallId: current.sourceCallId, modelCallsBeforeRepair: current.modelCallsBeforeRepair };
+}
+
+export function confirmedBalancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration) {
+  const recovery = balancedInputRecovery(snapshot, config), current = recordedRecovery(snapshot);
+  if (!recovery || !current) return undefined;
+  return { ...current, confirmedPath: recovery.path, profileId: config.profile.profileId,
+    compatibilityDigest: config.profile.compatibilityDigest };
+}
+
+/** A fresh failed check can continue on the same throttled route with a new
+ * source view. An earlier tool-choice override belongs only to the first request. */
+export function advanceBalancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration,
+  digest: (value: unknown) => string): RunSnapshot['context'] | undefined {
+  const path = recoveryPath(snapshot, config), current = recordedRecovery(snapshot);
+  if (!path || !current || current.revision === snapshot.workspaceRevision || current.confirmedPath !== path
+    || current.profileId !== config.profile.profileId || current.compatibilityDigest !== config.profile.compatibilityDigest)
+    return undefined;
+  return { ...snapshot.context, balancedInputRecovery: recoveryForRevision(snapshot, digest) };
 }
 
 /** Spend at most one model call on a specific edit using the confirmed source and check.

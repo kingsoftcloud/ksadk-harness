@@ -1644,22 +1644,25 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
-  [false, false, true, false], [true, false, false, true],
+  [false, false, true, false], [false, false, 'outsideScope', false], [true, false, false, true],
   [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
   [true, false, false, false, 'solution.cjs', true],
   [true, false, false, false, undefined, undefined, true],
   [true, false, false, false, 'solution.cjs', false, false, true],
   [true, false, false, false, 'solution.cjs', false, false, 'rejected'],
   [true, false, false, false, 'solution.cjs', false, false, false, true],
+  [true, false, false, false, undefined, false, false, false, false, true],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
   const command = 'node --test smoke.test.cjs';
-  writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 1;');
+  const source = n => (largePatch ? '// stable source padding\n'.repeat(720)
+    + ('// changed block value ' + n + '\n').repeat(220) : '') + 'module.exports = ' + n + ';';
+  writeFileSync(join(workspace, 'solution.cjs'), source(1));
   writeFileSync(join(workspace, 'smoke.test.cjs'), baselinePassing
     ? "require('node:assert/strict').ok([1,42].includes(require('./solution.cjs')));"
     : "require('node:assert/strict').equal(require('./solution.cjs'),42);");
@@ -1668,22 +1671,33 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     writeFileSync(join(workspace, 'nested', 'smoke.test.cjs'), 'process.exit(0);');
   }
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const outsideScope = childFails === 'outsideScope';
   let childRunId, parentCalls = 0, childCalls = 0;
-  let review, trimmedNarrative;
-  const write = n => ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = ' + n + ';', overwrite: true }];
+  let review, trimmedNarrative, patchPages = '';
+  const write = n => ['write_workspace_file', { path: 'solution.cjs', content: source(n), overwrite: true }];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
       ...(cutoffSource ? { maxOutputTokens: 8192 } : {}), apiKey: async () => 'fixture' },
     authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
     subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.',
       tools: ['read_workspace_file', 'write_workspace_file', 'run_command', ...(cutoffSource ? ['edit_workspace_file'] : [])],
-      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd || cutoffSource ? 6 : 4,
+      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd || cutoffSource || outsideScope ? 6 : 4,
       ...(longResult ? { outputSchema: { type: 'object' } } : {}) }],
     async fetchImpl(url, options) {
       const child = url.includes('%3Aexecutor/');
       let action;
       if (child) {
-        if (++childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs' }];
+        if (++childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs',
+          ...(largePatch ? { max_chars: 60_000, include_line_numbers: false } : {}) }];
+        else if (outsideScope) {
+          action = [write(42), ['write_workspace_file', { path: 'extra.txt', content: 'outside scope' }],
+            ['run_command', { command }], ['run_command', { command }]][childCalls - 2];
+          if (childCalls === 6) {
+            const request = JSON.parse(options.body);
+            assert.ok(request.messages.some(message => message.content?.includes?.('workspace_acceptance_receipt_reused')));
+            assert.ok(request.messages.some(message => message.content?.includes?.('executor_workspace_patch_outside_review_scope')));
+          }
+        }
         else if (cutoffSource && (childCalls === 2 || secondCutoff && childCalls === 3)) {
           const request = JSON.parse(options.body);
           assert.equal(request.thinking, undefined);
@@ -1729,20 +1743,24 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       } else {
         const request = JSON.parse(options.body);
         if (parentCalls === 1) {
-          assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 1;');
+          assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(1));
           const result = request.messages.find(message => message.role === 'user'
             && typeof message.content === 'string' && message.content.includes('"source":"child_result"'));
           const observation = JSON.parse(result.content);
           const delegate = JSON.parse(observation.result);
           assert.equal(observation.childRunId, childRunId);
           assert.equal(observation.parentAcceptance, 'not_evaluated');
-          if (childFails) assert.equal(delegate.status, 'failed');
+          if (outsideScope) {
+            assert.equal(delegate.status, 'completed');
+            assert.equal(delegate.outcome, 'blocked');
+            assert.equal(delegate.workspace_review, undefined);
+          } else if (childFails) assert.equal(delegate.status, 'failed');
           if (passes && !longResult) assert.equal(delegate.outcome, 'verified');
           review = delegate.workspace_review;
           trimmedNarrative = delegate.result_truncated;
           const tools = request.tools.map(tool => tool.function.name);
           if (passes && review?.child_check?.exit_code === 0) {
-            assert.deepEqual(tools, ['native_child_merge', 'read_workspace_file']);
+            assert.deepEqual(tools, ['native_child_merge', 'read_workspace_file', ...(largePatch ? ['native_child_result'] : [])]);
             assert.equal(request.tool_choice, 'auto');
           } else {
             assert.ok(tools.includes('edit_workspace_file'));
@@ -1750,12 +1768,29 @@ test(`a settled executor patch is checked before the next lead request (passes=$
         }
         if (reviewRead && parentCalls === 2)
           assert.ok(request.tools.some(tool => tool.function.name === 'list_workspace_files'));
-        action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
-          ...(reviewRead ? [['read_workspace_file', { path: 'smoke.test.cjs' }]] : []),
-          ...(childFails ? [] : [['native_child_merge', { child_run_id: childRunId }]]),
-          ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42)] : []),
-          ...(childFails ? [['run_command', { command }]] : [])][parentCalls++];
-        assert.ok(action, 'The parent check is verified before any extra model request.');
+        if (largePatch && parentCalls > 0) {
+          if (parentCalls > 1) {
+            const message = request.messages.findLast(message => message.role === 'tool');
+            const receipt = JSON.parse(message.content);
+            const page = (receipt.content ?? receipt).workspace_patch;
+            assert.equal(page.workspace_revision, review.child_check.workspace_revision);
+            assert.equal(page.diff_digest, review.patch.diff_digest);
+            assert.equal(page.offset_chars, patchPages.length);
+            patchPages += page.diff;
+            assert.equal(page.next_offset_chars, patchPages.length);
+          }
+          action = patchPages.length < review.patch.total_chars
+            ? ['native_child_result', { child_run_id: childRunId, offset_chars: patchPages.length }]
+            : ['native_child_merge', { child_run_id: childRunId }];
+          parentCalls++;
+        } else {
+          action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
+            ...(reviewRead ? [['read_workspace_file', { path: 'smoke.test.cjs' }]] : []),
+            ...(childFails ? [] : [['native_child_merge', { child_run_id: childRunId }]]),
+            ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42)] : []),
+            ...(childFails ? [['run_command', { command }]] : [])][parentCalls++];
+          assert.ok(action, 'The parent check is verified before any extra model request.');
+        }
       }
       const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
       const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
@@ -1791,11 +1826,20 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   if (passes) {
     assert.ok(review);
     assert.equal(review.path, 'solution.cjs');
-    assert.match(review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 42;/);
+    if (largePatch) {
+      assert.ok(review.patch.before_bytes > 16_384);
+      assert.ok(review.patch.total_chars > 8_192);
+      assert.equal(review.diff, undefined);
+      assert.equal(patchPages.length, review.patch.total_chars);
+    }
+    assert.match(largePatch ? patchPages : review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 42;/);
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
     assert.equal(childCalls, secondCutoff === 'rejected' ? 5 : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
+  } else if (outsideScope) {
+    assert.equal(childCalls, 6);
+    assert.equal(existsSync(join(workspace, 'extra.txt')), false);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1806,12 +1850,13 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, [...(cutoffSource ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
+  assert.deepEqual(approvals, [...(cutoffSource ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
+    ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
-  assert.equal(parentCalls, passes ? reviewRead ? 3 : 2 : 4);
-  assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), 'module.exports = 42;');
+  assert.equal(parentCalls, passes ? largePatch ? Math.ceil(review.patch.total_chars / 4_000) + 2 : reviewRead ? 3 : 2 : 4);
+  assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(42));
   const events = runtime.events('parent', 0);
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
   assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')

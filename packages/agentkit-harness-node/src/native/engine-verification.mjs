@@ -282,9 +282,10 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const needsCheck = safeToSchedule && (baseline || binding.executorTarget === path && scopedPatch);
       signal.throwIfAborted();
       const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
-      const baselinePassed = baseline && receipt?.exit_code === 0;
+      const successfulCommand = receipt?.exit_code === 0;
       const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out'
-        : baselinePassed ? 'executor_workspace_baseline_passed_without_patch' : 'executor_workspace_check_' + status;
+        : successfulCommand && !passed ? baseline ? 'executor_workspace_baseline_passed_without_patch'
+          : 'executor_workspace_patch_outside_review_scope' : 'executor_workspace_check_' + status;
       const summary = failed
         ? [reason, ...(receipt.syntax_locations ?? []), ...receipt.failed_checks, ...receipt.failed_locations,
           ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
@@ -293,7 +294,7 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
         status: passed ? 'passed' : failed ? 'failed' : 'unverified', reason,
         checks: [{ id: item.id, status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
           verificationMethod: item.verificationMethod, safeSummary: summary, repairable: failed || needsCheck,
-          evidenceRefs: passed || failed || baselinePassed ? [receipt.event_id] : needsCheck ? [`workspace-revision:${workspaceRevision}`] : [] }] };
+          evidenceRefs: successfulCommand || failed ? [receipt.event_id] : needsCheck ? [`workspace-revision:${workspaceRevision}`] : [] }] };
     },
   };
 }

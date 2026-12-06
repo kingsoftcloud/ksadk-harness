@@ -384,6 +384,17 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const leadsRepair = run => run.context.routedLeadRepairGoal === run.goalRevision;
   const leadPatchPublished = event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge'
     && event.payload.status === 'ok';
+  function settledLeadDelivery(run, observation) {
+    if (!observation) return null;
+    try {
+      const item = JSON.parse(observation.content);
+      const result = JSON.parse(item.result);
+      return item.source === 'child_result' && !item.textTruncated && item.childRunId === result.child_run_id
+        && run.childBudgetReservations.some(child => child.childRunId === item.childRunId
+          && child.childScope.agentId === run.scope.agentId + ':child:routemind-executor'
+          && child.settledUsageDigest !== null) ? result : null;
+    } catch { return null; }
+  }
   function workspaceAcceptance(run, configuration) {
     if (leadsRepair(run)) return 'ready';
     const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
@@ -407,8 +418,10 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     if (merged && !currentWorkspaceCheckNeedsRepair(run, configuration)) return 'merged_patch';
     const delegate = events.findLast(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
     const child = run.children.find(item => item.runId === delegate?.payload.content?.child_run_id);
+    const delivery = settledLeadDelivery(run, run.messages.findLast(message => !message.history && message.kind === 'background_child_observation'));
     const failed = child?.state === 'failed' || delegate?.payload.status === 'error'
-      && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string';
+      && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string'
+      || delivery?.status === 'completed' && delivery.outcome !== 'verified' && !delivery.workspace_review;
     if ((merged || failed) && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
       const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
         && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));
@@ -549,17 +562,12 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       const merge = request.tools.find(tool => tool.name === 'native_child_merge');
       const read = request.tools.find(tool => tool.name === 'read_workspace_file');
       if (!merge || !read) return request;
-      try {
-        const item = JSON.parse(observation.content);
-        const result = JSON.parse(item.result);
-        if (item.status !== 'ok' || item.textTruncated || item.childRunId !== result.child_run_id
-          || result.status !== 'completed' || result.workspace_review?.child_check?.exit_code !== 0
-          || !text(result.workspace_review.diff) || !run.childBudgetReservations.some(child =>
-            child.childRunId === item.childRunId && child.settledUsageDigest !== null)) return request;
-        // The first review already has the patch and its check. Offer publication
-        // or a concrete read. Subsequent turns can use the full workspace catalog.
-        return { ...request, tools: [merge, read], toolChoice: 'auto' };
-      } catch { return request; }
+      const result = settledLeadDelivery(run, observation);
+      const review = result?.workspace_review;
+      if (result?.status !== 'completed' || review?.child_check?.exit_code !== 0
+        || !text(review.diff) && !review.patch) return request;
+      const page = review.patch?.total_chars && request.tools.find(tool => tool.name === 'native_child_result');
+      return { ...request, tools: [merge, read, ...(page ? [page] : [])], toolChoice: 'auto' };
     }
     if (turn.some(message => message.role === 'tool' || message.kind === 'output_limit_reasoning_observation'
       || message.kind === 'output_limit_restart_observation')) {

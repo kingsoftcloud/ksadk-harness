@@ -192,7 +192,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
   const merge = [...bindings.values()].some(binding => binding.isolatedWrite)
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
-  const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
+  const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name),
+    ...(parentDeliveryReserve ? { readWorkspacePatch } : {}) });
   function executorVerificationBinding(parentConfig, isolated, bindTarget = true) {
     const goal = parentConfig.contract.objective;
     if (!isolated || !boundWorkspaceReceiptDelivery({ goal }, parentConfig)) return undefined;
@@ -208,10 +209,10 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     const target = explicitRepairTargets(parentConfig.contract.objective)[0];
     return executorVerificationPort({ store, workspace, isolated, binding, verifyScope(path, revision) {
       if (path !== target) return false;
-      try { return !!fileWorkspaces.files.reviewTextChange(isolated.workspace, path, revision); } catch { return false; }
+      try { return !!fileWorkspaces.files.inspectTextChange(isolated.workspace, path, revision, false); } catch { return false; }
     } });
   }
-  function reviewChild(parent, child) {
+  function inspectChildPatch(parent, child) {
     const { snapshot, configuration } = child;
     const { role, deliveryMode } = configuration.childOwnerBinding;
     const run = parent.snapshot, parentConfig = parent.configuration;
@@ -231,16 +232,39 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
       const receipt = observedExecutorCommand(child, routedLeadCommand(run.goal), bound.root);
       if (!receipt) return null;
-      const diff = fileWorkspaces.files.reviewTextChange(bound.workspace, path, snapshot.workspaceRevision);
-      if (!diff) return null;
-      if (receipt.exit_code !== 0) return { path, child_check: receipt, instruction:
+      const change = fileWorkspaces.files.inspectTextChange(bound.workspace, path, snapshot.workspaceRevision);
+      return change ? { path, receipt, change } : null;
+    } catch { return null; }
+  }
+  // Leave room for the child identity and acceptance receipt in the observation.
+  const inlinePatch = diff => diff && canonical(diff).length <= 6_000;
+  function reviewChild(parent, child) {
+    const patch = inspectChildPatch(parent, child);
+    if (!patch) return null;
+    const { path, receipt, change } = patch;
+    if (receipt.exit_code !== 0) return { path, child_check: receipt, instruction:
         'The declared check failed on the isolated child revision. The parent still has its own workspace. '
         + 'Use the failure evidence to make the next scoped correction and verify the parent revision.' };
-      return snapshot.phase === 'completed' ? { path, diff, child_check: receipt, instruction:
+    if (child.snapshot.phase !== 'completed') return null;
+    if (inlinePatch(change.diff)) return { path, diff: change.diff, child_check: receipt, instruction:
         'This is the actual isolated patch and its child check receipt. Review the patch here; reading the parent file cannot show the proposed changes. '
         + 'Read a specific file only when this review lacks evidence you need to decide. '
-        + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' } : null;
-    } catch { return null; }
+        + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' };
+    const { beforeBytes, afterBytes, beforeDigest, afterDigest } = change;
+    return { path, child_check: receipt, patch: {
+      before_bytes: beforeBytes, after_bytes: afterBytes, before_digest: beforeDigest, after_digest: afterDigest,
+      ...(change.diff ? { diff_digest: hash(change.diff), total_chars: [...change.diff].length } : {}),
+    }, instruction: (change.diff
+      ? 'Use native_child_result to read workspace_patch for the exact isolated diff before deciding whether to merge. '
+      : 'The verified file change exceeds the diff preview limit. Inspect the file after publication if it fits the task scope. ')
+      + 'The parent still verifies its own workspace before delivery.' };
+  }
+  function readWorkspacePatch(parent, child) {
+    if (child.snapshot.phase !== 'completed') return null;
+    const patch = inspectChildPatch(parent, child);
+    return patch?.receipt.exit_code === 0 && patch.change.diff && !inlinePatch(patch.change.diff)
+      ? { path: patch.path, revision: patch.receipt.workspace_revision,
+        digest: hash(patch.change.diff), diff: patch.change.diff } : null;
   }
   const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store, parentDeliveryReserve,
     ...(parentDeliveryReserve ? { reviewChild } : {}),

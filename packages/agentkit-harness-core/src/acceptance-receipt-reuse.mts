@@ -12,6 +12,15 @@ function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration
   return { timeout: call.arguments.timeout };
 }
 
+function acceptanceReceiptStatus(config: RunConfiguration, report: RunSnapshot['verification']) {
+  if (report?.status === 'passed' || report?.status === 'failed') return report.status;
+  // The executor's check may succeed before the patch itself qualifies for
+  // delivery. Only its verification port can cite this blocked receipt.
+  if (report?.status === 'unverified' && config.childOwnerBinding?.role === 'routemind-executor'
+    && config.hostVerification?.verifierVersion === '3' && config.hostVerification.executorCommand) return 'blocked';
+  return null;
+}
+
 export function acceptanceReuseCommand(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall): string | null {
   const report = snapshot.verification;
   if (config.outputRecoveryPolicy !== 'response-boundary/v9' || snapshot.planMode?.active || snapshot.workspaceDirtySinceCheckpoint
@@ -19,7 +28,7 @@ export function acceptanceReuseCommand(snapshot: RunSnapshot, config: RunConfigu
     || snapshot.checkpointWorkspaceRevision !== snapshot.workspaceRevision || snapshot.pendingGuidanceIds?.length
     || snapshot.queuedGuidance.length || report?.workspaceDependency !== 'required'
     || report.contractRevision !== config.contract.revision || report.workspaceRevision !== snapshot.workspaceRevision
-    || !['passed', 'failed'].includes(report.status) || !workspaceReceiptDeliveryRequested(snapshot, config)) return null;
+    || !acceptanceReceiptStatus(config, report) || !workspaceReceiptDeliveryRequested(snapshot, config)) return null;
   const command = workspaceAcceptanceCommand(snapshot, config);
   return command && rootAcceptanceArguments(call, config, command) ? command : null;
 }
@@ -31,9 +40,10 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
   if (!args || acceptanceReuseCommand(snapshot, configuration, call) !== command) return;
   const required = configuration.contract.acceptance.find(item => item.required);
   const report = snapshot.verification;
+  const status = acceptanceReceiptStatus(configuration, report);
   const check = report?.checks.find(item => item.id === required?.id && item.verifierId === required?.verifierRef
     && item.verifierVersion === required?.verifierVersion && item.verificationMethod === 'deterministic'
-    && item.status === report.status);
+    && item.status === status);
   if (!check) return;
   const cited = new Set(check.evidenceRefs);
   for (const event of record.events) {
@@ -53,14 +63,16 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
       || observation.revision !== snapshot.workspaceRevision || !content || typeof content !== 'object' || Array.isArray(content)
       || content.ok !== true || content.backend !== 'sandbox/local_process' || content.command !== command
       || content.evidence_incomplete !== false || !Number.isSafeInteger(content.exit_code)
-      || (check.status === 'passed' ? content.status !== 'completed' || content.exit_code !== 0
-        : content.status !== 'failed' || content.exit_code === 0)
+      || (status === 'failed' ? content.status !== 'failed' || content.exit_code === 0
+        : content.status !== 'completed' || content.exit_code !== 0)
       || typeof content.task_id !== 'string' || !content.task_id) continue;
     return { status: 'ok', workspaceChangedPaths: [], workspaceChangeObservation: observation,
       content: { code: 'workspace_acceptance_receipt_reused', status: 'reused', executed: false, command,
         exit_code: content.exit_code!, original_task_id: content.task_id, original_call_id: previous.callId,
         evidence_event_id: event.eventId, verification_summary: check.safeSummary ?? '',
-        instruction: 'This workspace revision already has a verified command result. Use the recorded test result. After editing the workspace, the next revision can be checked.' } };
+        instruction: status === 'blocked'
+          ? 'The command succeeded on this revision. Resolve the scope issue in the verification summary before delivering.'
+          : 'This workspace revision already has a verified command result. Use the recorded test result. After editing the workspace, the next revision can be checked.' } };
   }
 }
 

@@ -60,7 +60,7 @@ export function nativeChildReaderDefinitions() {
   return [resultDefinition, tasksDefinition];
 }
 
-export function createNativeChildResultTools({ scope, childScopes = [scope], store, roles, now = Date.now }) {
+export function createNativeChildResultTools({ scope, childScopes = [scope], store, roles, now = Date.now, readWorkspacePatch }) {
   const parentScope = copy(scope);
   scopeKey(parentScope);
   const scopes = copy(childScopes);
@@ -191,13 +191,16 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
     const settled = accountedChildDelivery(parentRecord, childRecord);
     const available = Boolean(reservation.settledUsageDigest && settled && isTerminalSafe(childRecord));
     const finalText = available ? child.finalText : '';
-    const charCount = [...finalText].length;
-    if (offsetChars > charCount)
+    const chars = [...finalText];
+    const charCount = chars.length;
+    const patch = available ? readWorkspacePatch?.(parentRecord, childRecord) : null;
+    const patchChars = patch ? [...patch.diff] : [];
+    if (offsetChars > Math.max(charCount, patchChars.length))
       return { status: 'error', content: { error_code: 'child_result_offset_invalid' } };
 
-    const chars = [...finalText];
     const sliced = chars.slice(offsetChars, offsetChars + limitChars).join('');
-    const stop = offsetChars + [...sliced].length;
+    const stop = Math.min(charCount, offsetChars + [...sliced].length);
+    const patchEnd = Math.min(patchChars.length, offsetChars + Math.min(limitChars, 4_000));
 
     return {
       status: 'ok',
@@ -223,6 +226,12 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
         next_offset_chars: stop,
         complete: stop === charCount,
         total_chars: charCount,
+        ...(patch && offsetChars < patchChars.length ? { workspace_patch: {
+          path: patch.path, workspace_revision: patch.revision, diff_digest: patch.digest,
+          diff: patchChars.slice(offsetChars, patchEnd).join(''),
+          offset_chars: offsetChars, next_offset_chars: patchEnd,
+          total_chars: patchChars.length, complete: patchEnd === patchChars.length,
+        } } : {}),
         parent_acceptance: 'not_evaluated',
         execution_started: false,
         resource_usage_accounted_again: false,

@@ -12,10 +12,12 @@ export interface RoutingAdvisorEvidence {
 
 export interface RoutingAdvisorPort {
   enabled?(runId: string): boolean;
-  select(runId: string, evidence: RoutingAdvisorEvidence, signal: AbortSignal): Promise<{ modelId: string } | null>;
+  select(runId: string, evidence: RoutingAdvisorEvidence, signal: AbortSignal): Promise<{ modelId: string; firstAdviceMs?: number } | null>;
   consult(request: { runId: string; modelId: string; consultationId: string; evidence: RoutingAdvisorEvidence; signal: AbortSignal }):
     Promise<{ diagnosis: string; usage: Usage | null }>;
 }
+
+export const MAX_ADVISOR_FIRST_ADVICE_MS = 2500;
 
 export type RoutingConsultation = {
   id: string;

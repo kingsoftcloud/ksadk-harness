@@ -479,6 +479,100 @@ for (const response of ['pending', 'after-read', 'after-edit', 'during-approval'
   });
 }
 
+for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
+  test(`a calibrated advisor can join the next repair after a read (${response})`, { timeout: 3000 }, async () => {
+    const verifierRef = 'engine.workspace-command-receipt';
+    const { config, snapshot } = fixture({
+      contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+        acceptance: [acceptance({ verifierRef })] },
+      hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+        evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+      contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'advisor-counter/v1', enabled: true, pruneToolResults: true,
+        triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
+        maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 1, maxSummaryRetries: 1 },
+      tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+        ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+    });
+    const check = { id: config.contract.acceptance[0].id, status: 'failed', verifierId: verifierRef, verifierVersion: '1',
+      verificationMethod: 'deterministic', repairable: true, safeSummary: 'Expected 14, received 4', evidenceRefs: ['already-checked'] };
+    const fingerprint = 'same-failure';
+    const start = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
+      workspaceObservationStatus: 'captured', verification: { status: 'failed', failureFingerprint: fingerprint,
+        workspaceRevision: 'v1', workspaceDependency: 'required', contractRevision: config.contract.revision, checks: [check] },
+      executionRoutingEvidence: { goalRevision: snapshot.goalRevision, operationKey: 'latest-check',
+        boundary: 'verification-failure', passedChecks: [], pureCutoffsWithoutProgress: 0, failure: {
+          fingerprint, workspaceRevision: 'v1', failedEdits: 1,
+          advisorDiagnostic: { digest: digest([{ id: check.id, summary: check.safeSummary }]), repeated: true },
+        } } };
+    const store = new MemoryRunStore();
+    const observed = [];
+    let answer;
+    let calls = 0, revision = 'v1', checked = false, sent = false;
+    const candidate = { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
+    const toolCalls = (name, args) => ({ ...candidate, kind: 'tool_calls', text: '',
+      toolCalls: [{ callId: name, name, arguments: args }] });
+    const kernel = new NativeKernel({ store, digest, owner: 'advisor-join', routingAdvisor: {
+      async select() {
+        return { modelId: 'advisor', firstAdviceMs: response === 'after-read' ? 1600 : response === 'timeout' ? 40 : 10_000 };
+      },
+      consult() {
+        observed.push('consult');
+        return new Promise(resolve => { answer = resolve; });
+      },
+    }, ports: {
+      workspace: { async observe() { return { status: 'ok', revision, changedPaths: [] }; } },
+      context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'advisor-counter/v1',
+        async countText() { return 100; }, async countRequest() { return 100; } } },
+      model: { async generate(request) {
+        const hasAdvice = request.messages.some(message => message.kind === 'routing_advisor_observation');
+        if (++calls === 1) {
+          assert.equal(hasAdvice, false);
+          assert.deepEqual(observed, ['consult']);
+          return toolCalls('read_workspace_file', { path: 'module.js' });
+        }
+        if (calls === 2) {
+          assert.equal(hasAdvice, response === 'after-read');
+          assert.equal(sent, response === 'after-read');
+          return toolCalls('edit_workspace_file', { path: 'module.js' });
+        }
+        if (!checked) return toolCalls('run_command', { command: 'npm test' });
+        return candidate;
+      } },
+      tools: { async execute({ call }) {
+        observed.push(call.name);
+        if (call.name === 'read_workspace_file') {
+          if (response === 'after-read') setTimeout(() => {
+            sent = true;
+            answer({ diagnosis: 'Inspect the carried byte.', usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
+          }, 35);
+          return { status: 'ok', content: 'module.exports = 4;' };
+        }
+        if (call.name === 'edit_workspace_file') {
+          revision = 'v2';
+          return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['module.js'] };
+        }
+        checked = true;
+        return { status: 'ok', content: { exit_code: 0, backend: 'sandbox/local_process', evidence_incomplete: false } };
+      } },
+      verification: {
+        workspaceAcceptance: () => 'ready',
+        async verify(request) {
+          return verificationReport(request, { status: checked ? 'passed' : 'unverified', workspaceDependency: 'required',
+            checks: [{ ...check, status: checked ? 'passed' : 'not_run', repairable: !checked, evidenceRefs: ['current-check'] }] });
+        },
+      },
+    } });
+    store.create(config, snapshot);
+    const lease = store.acquire(scope, 'run', 'fixture', 0, 1000);
+    store.commit(scope, 'run', lease, 1, snapshot.revision, transition(snapshot, start, []));
+    store.release(scope, 'run', lease);
+    const final = await kernel.runUntilIdle(scope, 'run');
+    assert.equal(final.outcome, 'verified');
+    assert.deepEqual(observed, ['consult', 'read_workspace_file', 'edit_workspace_file', 'run_command']);
+    assert.equal(final.executionRoutingAdvisor.consultations[0].status, response === 'after-read' ? 'completed' : 'unconfirmed');
+  });
+}
+
 test('a confirmed HTTP 429 spends a provider retry but does not shrink the takeover execution allowance', async () => {
   const { routingConfiguration, routingRateLimit } = await import('../dist/execution-routing-takeover.mjs');
   const { config, snapshot } = fixture({ limits: { maxModelCalls: 12 } });

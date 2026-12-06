@@ -26,7 +26,7 @@ import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewR
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import { MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
@@ -88,6 +88,8 @@ type PendingRoutingConsultation = {
   evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
   revalidationDigest?: string;
   controller: AbortController;
+  firstAdvice?: { deadline: number; messageStart: number };
+  waitingForAdvice?: true;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
 
@@ -602,9 +604,18 @@ export class NativeKernel {
           // poll also notices control rows enqueued by a different worker.
           const stopTiming = this.startTiming(runId, 'retry_wait');
           try {
-            await this.waitAtRetryBoundary(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
+            await this.waitForRunWake(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
               controller.signal);
           } finally { stopTiming?.(); }
+          continue;
+        }
+        const adviceWait = advisory.pending && this.advisorWaitAfterRead(snapshot, config, advisory.pending);
+        if (adviceWait && advisory.pending) {
+          const pending = advisory.pending;
+          delete pending.firstAdvice;
+          pending.waitingForAdvice = true;
+          try { await this.waitForRunWake(key, adviceWait, controller.signal); }
+          finally { delete pending.waitingForAdvice; }
           continue;
         }
         if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingAdvisor
@@ -712,7 +723,7 @@ export class NativeKernel {
       catch (error) { if (!(isNativeError(error) && error.code === 'stale_fence')) throw error; }
     }
   }
-  private waitAtRetryBoundary(key: string, delay: number, signal: AbortSignal): Promise<void> {
+  private waitForRunWake(key: string, delay: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const wake = () => {
@@ -1695,6 +1706,25 @@ export class NativeKernel {
     return true;
   }
 
+  /** Let a read-only step overlap the consultation, joining only before the
+   * next model request if the verified repair subject still matches. */
+  private advisorWaitAfterRead(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
+    const firstAdvice = pending.firstAdvice;
+    if (!firstAdvice || pending.result !== undefined || snapshot.phase !== 'preparing_context'
+      || snapshot.pendingIntent || snapshot.pendingTools.length || snapshot.pendingInteraction
+      || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length || deadlineAcceptanceReason(snapshot)
+      || config.contextPolicy && !snapshot.preparedContext) return 0;
+    const subject = routingAdvisorSubject(snapshot, this.digest);
+    if (!subject || subject.goalRevision !== pending.evidence.goalRevision || subject.workspaceRevision !== pending.evidence.workspaceRevision
+      || subject.failureFingerprint !== pending.evidence.fingerprint || subject.diagnosticDigest !== pending.revalidationDigest) return 0;
+    const receipts = snapshot.messages.slice(firstAdvice.messageStart).filter(message => message.role === 'tool');
+    if (!receipts.length || !receipts.every(message => message.toolOutcome === 'ok' && !message.history
+      && config.tools.some(tool => tool.name === message.name && tool.readOnly))) return 0;
+    const available = config.limits.maxWallMs === null ? Infinity
+      : config.limits.maxWallMs - this.elapsed(snapshot) - config.limits.finalizationReserveWallMs;
+    return Math.max(0, Math.floor(Math.min(firstAdvice.deadline - this.monotonicNow(), available)));
+  }
+
   private async considerRoutingAdvisor(snapshot: RunSnapshot, config: RunConfiguration, currentLease: () => Lease,
     signal: AbortSignal, advisory: { pending?: PendingRoutingConsultation }): Promise<boolean> {
     const ledger = snapshot.executionRoutingAdvisor ?? { evaluated: '', consultations: [] };
@@ -1740,16 +1770,24 @@ export class NativeKernel {
     }
     if (!entry) return true;
     const { goalRevision, workspaceRevision, fingerprint } = evidence;
+    const firstAdviceMs = selection?.firstAdviceMs;
     const pending: PendingRoutingConsultation = { id: consultationId,
       evidence: { goalRevision, workspaceRevision, fingerprint }, controller: new AbortController(),
-      ...(scoped ? { revalidationDigest: diagnostic } : {}) };
+      ...(scoped ? { revalidationDigest: diagnostic } : {}),
+      ...(scoped && typeof firstAdviceMs === 'number' && Number.isSafeInteger(firstAdviceMs)
+        && firstAdviceMs > 0 && firstAdviceMs <= MAX_ADVISOR_FIRST_ADVICE_MS
+        ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length } } : {}) };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
+    const capture = (result: Exclude<PendingRoutingConsultation['result'], undefined>) => {
+      pending.result = result;
+      if (pending.waitingForAdvice) this.retryWaiters.get(runKey(snapshot.scope, snapshot.runId))?.();
+    };
     // Start after the reservation commits. Read-only advice can arrive at a
     // later planning boundary while the executor continues on its own.
     void withinSignal(consultSignal, () => advisor.consult({
       runId: snapshot.runId, modelId: entry.modelId, consultationId, evidence, signal: consultSignal,
-    })).then(result => { pending.result = result; }, () => { pending.result = null; });
+    })).then(capture, () => capture(null));
     return true;
   }
 

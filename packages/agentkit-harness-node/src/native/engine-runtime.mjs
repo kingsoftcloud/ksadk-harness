@@ -402,10 +402,12 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const executionTime = maxWallMs === null ? Infinity
       : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
     if (!run.childRunIds.length && executionTime > 0) {
-      // Give the lead one chance to use its first committed observation in a
-      // delegation brief. Fall back to host scheduling if planning stalls.
+      // A directory listing adds no repair scope when the goal already names
+      // the only target and its verification command.
+      const declaredRepair = !!declaredWorkspaceScopePath(run.goal) && !!routedLeadCommand(run.goal);
       const canUseObservation = run.usage.modelCalls === 1 && executionTime >= 25_000
-        && run.messages.some(message => !message.history && message.role === 'tool' && message.toolOutcome === 'ok');
+        && run.messages.some(message => !message.history && message.role === 'tool' && message.toolOutcome === 'ok'
+          && (!declaredRepair || message.name !== 'list_workspace_files'));
       if (!canUseObservation && run.phase === 'preparing_context' && run.usage.modelCalls > 0 && customRoles.length === 1
         && customRoles[0].name === 'routemind-executor'
         && !run.messages.some(message => !message.history && message.toolCalls?.some(call => call.name === 'native_delegate'))) {

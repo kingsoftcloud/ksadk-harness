@@ -1511,7 +1511,7 @@ for (const [modelName, throttleSummary] of [['auto', false], ['auto', 'repeat'],
   assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });
 
-for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
+for (const scenario of [20_000, 22_000, 100_000, 120_000, 'declared-scope-list']) test(`RouteMind executor failure resolves before acceptance (${scenario})`, {
   skip: !['darwin', 'linux'].includes(process.platform),
 }, async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-lead-repair-'));
@@ -1523,9 +1523,11 @@ for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind exec
   writeFileSync(join(workspace, 'smoke.test.cjs'),
     "require('node:test')('uses repaired result', () => require('node:assert/strict').equal(require('./solution.cjs'), 42));");
   writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 41;');
-  const plansAfterRead = remaining === 120_000;
+  const declaredScopeList = scenario === 'declared-scope-list';
+  const remaining = declaredScopeList ? 120_000 : scenario;
+  const plansAfterRead = scenario === 120_000;
   const fallbackAfterFailedRead = remaining === 22_000;
-  const role = plansAfterRead || fallbackAfterFailedRead ? 'routemind-executor' : 'executor';
+  const role = plansAfterRead || fallbackAfterFailedRead || declaredScopeList ? 'routemind-executor' : 'executor';
   const delegationBrief = 'Replace the exported 41 with 42, using the approved test to verify.';
   let models = 0, childCalls = 0, checks = 0;
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
@@ -1543,7 +1545,8 @@ for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind exec
       const request = JSON.parse(options.body);
       const step = ++models;
       const action = step - Number(plansAfterRead);
-      const [name, args] = fallbackAfterFailedRead && step === 1 ? ['read_workspace_file', { path: 'missing.cjs' }]
+      const [name, args] = declaredScopeList && step === 1 ? ['list_workspace_files', {}]
+        : fallbackAfterFailedRead && step === 1 ? ['read_workspace_file', { path: 'missing.cjs' }]
         : action === 0 ? ['read_workspace_file', { path: 'solution.cjs' }]
         : action === 1 ? ['native_delegate', { role, task: delegationBrief }]
         : action === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
@@ -1586,7 +1589,8 @@ for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind exec
         safeSummary: receipt ? 'Passed' : 'Missing receipt', evidenceRefs: receipt ? [receipt.eventId] : [] };
     } });
   t.after(async () => { await runtime.close(); store.close(); await rm(root, { recursive: true, force: true }); });
-  runtime.start({ runId: 'lead', objective: 'Fix the exported number.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+  const scopeLine = declaredScopeList ? '\nOnly edit solution.cjs' : '';
+  runtime.start({ runId: 'lead', objective: 'Fix the exported number.' + scopeLine + '\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
     durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
       verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null },
     executionPolicy: { contract: ENGINE_EXECUTION_POLICY, strategy: 'direct', maxWallMs: remaining,
@@ -1612,7 +1616,8 @@ for (const remaining of [20_000, 22_000, 100_000, 120_000]) test(`RouteMind exec
   }
   assert.equal(childCalls, 1);
   const events = store.events(scope, 'lead');
-  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length, Number(fallbackAfterFailedRead));
+  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length,
+    Number(fallbackAfterFailedRead || declaredScopeList));
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
   assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command' && event.payload.status === 'ok').length, Number(remaining >= 25_000));
 });

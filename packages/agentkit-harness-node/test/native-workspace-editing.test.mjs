@@ -169,15 +169,21 @@ test('a multi-line edit miss returns one exact source excerpt when its location 
   const path = 'parser.py';
   const file = join(workspaceRoot, path);
   writeFileSync(file, original);
-  await call('read_workspace_file', { path });
+  await call('read_workspace_file', { path, end_line: 2 });
+  const partial = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(partial.content.error_type, 'snippet_not_found');
+  assert.equal(partial.content.line_range, undefined, 'The error cannot extend the recorded read scope.');
+  const read = await call('read_workspace_file', { path });
   const failed = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
   assert.equal(failed.content.error_type, 'snippet_not_found');
   assert.equal(failed.content.executed, false);
   assert.deepEqual(failed.content.exact_source, { start_line: 2, end_line: 5, text: exact });
+  assert.deepEqual(failed.content.line_range, { start_line: 2, end_line: 5, source_sha256: read.content.source_sha256 });
   assert.equal(readFileSync(file, 'utf8'), original);
   const updated = exact.replace('return current_value', 'return updated_value');
-  const edit = await call('edit_workspace_file', { path, old_text: failed.content.exact_source.text, new_text: updated });
+  const edit = await call('edit_workspace_file', { path, line_range: failed.content.line_range, new_text: updated });
   assert.equal(edit.status, 'ok');
+  assert.equal(edit.content.match_strategy, 'read_line_range');
   assert.equal(readFileSync(file, 'utf8'), prefix + updated + '\r\n');
 
   writeFileSync(file, original + original);

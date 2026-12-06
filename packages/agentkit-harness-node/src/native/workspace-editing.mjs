@@ -134,6 +134,11 @@ export function validateSingleEditRequest(oldText, relative) {
   return null;
 }
 
+export function hasObservedLineRange(state, start, end) {
+  return !!state && end <= state.totalLines
+    && (!state.partial || !!state.observedRanges?.some(([first, last]) => first <= start && last >= end));
+}
+
 /** The range is in the same line coordinates as read_workspace_file. Resolve
  * it only against the retained read state and the exact file it observed. */
 export function replaceObservedLines(text, relative, args, state) {
@@ -147,7 +152,7 @@ export function replaceObservedLines(text, relative, args, state) {
     return failure('invalid_line_edit', 'Use one inclusive line_range with its read source_sha256 and new_text.');
   if (range.source_sha256 !== state.contentSha256)
     return failure('file_modified_since_read', 'The line range names a different source revision.', 'Read this file again before editing.');
-  if (end > state.totalLines || state.partial && !state.observedRanges?.some(([first, last]) => first <= start && last >= end))
+  if (!hasObservedLineRange(state, start, end))
     return failure('read_range_not_observed', 'The requested lines were not all returned by a read of this revision.',
       'Read the complete target range before editing.');
   const lines = splitKeepends(text);

@@ -41,7 +41,7 @@ import {
   TWO_MB, resolveWorkspacePath, workspaceRelative,
 } from './workspace-paths.mjs';
 import {
-  applySingleEdit, buildDiff, changeCounts, diffLineCount, readWorkspaceText,
+  applySingleEdit, buildDiff, changeCounts, diffLineCount, hasObservedLineRange, readWorkspaceText,
   replaceObservedLines, splitlines, validateReadState, validateSingleEditRequest,
 } from './workspace-editing.mjs';
 import {
@@ -564,7 +564,15 @@ export function createNativeWorkspaceTools({
       : preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, {
         expectedReplacements, replaceAll, relative: rel, includeExactExcerpt: true,
       });
-    if (!editResult.ok) return editResult;
+    if (!editResult.ok) {
+      const excerpt = editResult.exact_source;
+      if (excerpt && hasObservedLineRange(pinned, excerpt.start_line, excerpt.end_line)) return {
+        ...editResult,
+        line_range: { start_line: excerpt.start_line, end_line: excerpt.end_line, source_sha256: pinned.contentSha256 },
+        suggested_action: 'Use the returned line_range with new_text for a replacement of those exact lines. Omit old_text. The unmatched edit did not change the file.',
+      };
+      return editResult;
+    }
     const updated = String(editResult.updated);
     const diff = buildDiff(rel, text, updated);
     const { stat: newStat, error: commitError, unchanged } = commitEdit(target, rel, updated, pinned);

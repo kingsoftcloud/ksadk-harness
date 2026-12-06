@@ -42,12 +42,31 @@ function failedTestNames(output) {
   return [...names].sort();
 }
 
-function numericTestMismatches(output) {
-  const mismatches = new Set(), byTest = new Map();
-  if (typeof output !== 'string') return { mismatches: [], byTest: [] };
-  // Node's spec reporter emits these fields for strict-equality assertions.
-  // Keep small numeric comparisons and leave out the raw log and string values.
+function stringMismatch(actualLiteral, expectedLiteral) {
+  // Admit only complete single-line literals in Node's inspect output.
+  // Unknown quoting or escapes leave the existing diagnostic intact.
+  const literal = /^(?:'([^'\\\r\n]{0,256})'|"([^"\\\r\n]{0,256})")$/;
+  const actualMatch = literal.exec(actualLiteral);
+  const expectedMatch = literal.exec(expectedLiteral);
+  if (!actualMatch || !expectedMatch) return null;
+  const actual = actualMatch[1] ?? actualMatch[2];
+  const expected = expectedMatch[1] ?? expectedMatch[2];
+  if (actual === expected) return null;
+  const actualChars = Array.from(actual), expectedChars = Array.from(expected);
+  let shared = 0;
+  while (shared < actualChars.length && actualChars[shared] === expectedChars[shared]) shared++;
+  const relation = expected.startsWith(actual) ? 'actual is a strict prefix of expected'
+    : actual.startsWith(expected) ? 'expected is a strict prefix of actual'
+      : 'first difference at character ' + (shared + 1);
+  return relation + ' (actual ' + actualChars.length + ', expected ' + expectedChars.length + ' characters)';
+}
+
+function testAssertionMismatches(output) {
+  const mismatches = new Set(), byTest = new Map(), stringsByTest = new Map();
+  if (typeof output !== 'string') return { mismatches: [], byTest: [], stringsByTest: [] };
+  // Read bounded spec-reporter fields, never include the raw log or string values.
   const pattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: (\d{1,4}),\r?\n[ \t]+expected: (\d{1,4}),\r?\n[ \t]+operator: 'strictEqual',?[ \t]*\r?$/gm;
+  const textPattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: ([^\r\n]{2,258}),\r?\n[ \t]+expected: ([^\r\n]{2,258}),\r?\n[ \t]+operator: '(?:deepStrictEqual|strictEqual)',?[ \t]*\r?$/gm;
   const prefix = output.slice(0, 16384);
   for (const [, actual, expected] of prefix.matchAll(pattern)) {
     mismatches.add(actual + ' !== ' + expected);
@@ -59,16 +78,23 @@ function numericTestMismatches(output) {
       const [header, ...body] = section.trimStart().split(/\r?\n/);
       const name = specFailedTest.exec(header)?.[1];
       if (!name) continue;
-      const [comparison, ...extra] = body.join('\n').matchAll(pattern);
-      // Only associate a comparison that belongs to one detailed test block.
-      if (!comparison || extra.length) continue;
+      const assertion = body.join('\n');
       const test = diagnosticTestName(name);
-      const values = comparison[1] + ' !== ' + comparison[2];
-      byTest.set(test + ' · ' + values, { test, values });
-      if (byTest.size === 4) break;
+      const [comparison, ...extra] = assertion.matchAll(pattern);
+      // Only associate a comparison that belongs to one detailed test block.
+      if (comparison && !extra.length && byTest.size < 4) {
+        const values = comparison[1] + ' !== ' + comparison[2];
+        byTest.set(test + ' · ' + values, { test, values });
+      }
+      const [textComparison, ...otherText] = assertion.matchAll(textPattern);
+      if (textComparison && !otherText.length && stringsByTest.size < 4) {
+        const shape = stringMismatch(textComparison[1], textComparison[2]);
+        if (shape) stringsByTest.set(test + ' · ' + shape, { test, shape });
+      }
+      if (byTest.size === 4 && stringsByTest.size === 4) break;
     }
   }
-  return { mismatches: [...mismatches], byTest: [...byTest.values()] };
+  return { mismatches: [...mismatches], byTest: [...byTest.values()], stringsByTest: [...stringsByTest.values()] };
 }
 
 function localFailurePath(path, workspaceRoot) {
@@ -205,7 +231,7 @@ function verificationEvidence(record, definition, goal, workspaceRevision, works
         || rawCommand.endsWith(' 2>&1') && namedCommands.has(rawCommand.slice(0, -5)));
       if (!named && (calls.length >= 64 || available <= 0)) continue;
       const failedCommand = boundCommand && result.content?.exit_code > 0;
-      const numeric = failedCommand ? numericTestMismatches(result.content.stdout) : null;
+      const assertions = failedCommand ? testAssertionMismatches(result.content.stdout) : null;
       const syntaxLocations = failedCommand
         ? [...new Set([...pythonSyntaxLocations(result.content.stdout, workspaceRoot),
           ...pythonSyntaxLocations(result.content.stderr, workspaceRoot)])].slice(0, 4) : [];
@@ -219,8 +245,9 @@ function verificationEvidence(record, definition, goal, workspaceRevision, works
         content: boundCommand ? { exit_code: result.content?.exit_code ?? null,
           status: result.content?.status ?? null, evidence_incomplete: result.content?.evidence_incomplete ?? true,
           ...(failedCommand ? { failedChecks: failedTestNames(result.content.stdout),
-            numericMismatches: numeric.mismatches,
-            ...(numeric.byTest.length ? { testMismatches: numeric.byTest } : {}),
+            numericMismatches: assertions.mismatches,
+            ...(assertions.byTest.length ? { testMismatches: assertions.byTest } : {}),
+            ...(assertions.stringsByTest.length ? { stringMismatches: assertions.stringsByTest } : {}),
             failedLocations: commandFailureLocations(result.content, workspaceRoot),
             ...(syntaxLocations.length ? { syntaxLocations } : {}) } : {}),
           ...(result.content?.executed === false && result.content?.retryable === false ? { execution_denied: true } : {}) }
@@ -267,12 +294,14 @@ function executorCommandEvidence(record, command, workspaceRoot) {
   });
   const latest = matching.find(entry => capturedCommandRevision(entry) === revision);
   if (!latest) return { receipt: null, safeToSchedule: matching.every(entry => capturedCommandRevision(entry) !== null) };
-  const { exit_code, status, failedChecks, numericMismatches, failedLocations, syntaxLocations, testMismatches } = latest.content;
+  const { exit_code, status, failedChecks, numericMismatches, failedLocations, syntaxLocations, testMismatches,
+    stringMismatches } = latest.content;
   return { safeToSchedule: false, receipt: { command, workspace_revision: revision, event_id: latest.eventId, exit_code,
     ...(status === 'timed_out' ? { timed_out: true } : {}),
     ...(exit_code !== 0 ? { failed_checks: failedChecks ?? [], numeric_mismatches: numericMismatches ?? [],
       failed_locations: failedLocations ?? [], ...(syntaxLocations?.length ? { syntax_locations: syntaxLocations } : {}),
-      ...(testMismatches?.length ? { test_mismatches: testMismatches } : {}) } : {}) } };
+      ...(testMismatches?.length ? { test_mismatches: testMismatches } : {}),
+      ...(stringMismatches?.length ? { string_mismatches: stringMismatches } : {}) } : {}) } };
 }
 
 export function observedExecutorCommand(record, command, workspaceRoot) {
@@ -316,7 +345,10 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
         : successfulCommand && !passed ? baseline ? 'executor_workspace_baseline_passed_without_patch'
           : 'executor_workspace_patch_outside_review_scope' : 'executor_workspace_check_' + status;
       const summary = failed
-        ? [reason, ...(receipt.syntax_locations ?? []), ...receipt.failed_checks, ...receipt.failed_locations,
+        ? [reason, ...(receipt.syntax_locations ?? []),
+          ...(receipt.string_mismatches ?? []).map(({ test, shape }) => test + ' · ' + shape),
+          ...receipt.failed_checks.filter(name => !receipt.string_mismatches?.some(item => item.test === name)),
+          ...receipt.failed_locations,
           ...(receipt.test_mismatches ?? []).map(({ test, values }) => test + ' · ' + values),
           ...receipt.numeric_mismatches.filter(values => !receipt.test_mismatches?.some(item => item.values === values)),
         ].join(' · ').slice(0, 1000) : reason;
@@ -442,12 +474,17 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       const locations = [...new Set(failedReceipts.flatMap(call => call.content.failedLocations ?? []))].slice(0, 4);
       const testMismatches = [...new Set(failedReceipts.flatMap(call => (call.content.testMismatches ?? [])
         .map(({ test, values }) => test + ' · ' + values)))].slice(0, 4);
+      const stringDetails = new Map(failedReceipts.flatMap(call => call.content.stringMismatches ?? [])
+        .map(({ test, shape }) => [test + ' · ' + shape, test]));
+      const stringMismatches = [...stringDetails.keys()].slice(0, 4);
+      const otherFailures = failedChecks.filter(name => !stringMismatches.some(detail => stringDetails.get(detail) === name));
       const mismatches = [...new Set(failedReceipts.flatMap(call => (call.content.numericMismatches ?? [])
         .filter(values => !call.content.testMismatches?.some(item => item.values === values))))].slice(0, 4);
       const syntax = [...new Set(failedReceipts.flatMap(call => call.content.syntaxLocations ?? []))].slice(0, 4);
       const safeSummary = (result.safeSummary
         + (syntax.length ? ' 语法错误：' + syntax.join('、') : '')
-        + (failedChecks.length ? ' 失败测试：' + failedChecks.join('、') : '')
+        + (stringMismatches.length ? ' 字符串断言：' + stringMismatches.join('、') : '')
+        + (otherFailures.length ? ' 失败测试：' + otherFailures.join('、') : '')
         + (locations.length ? ' 断言位置：' + locations.join('、') : '')
         + (testMismatches.length ? ' 各用例数值断言（实际值 ≠ 期望值）：' + testMismatches.join('、') : '')
         + (mismatches.length ? ' 数值断言（实际值 ≠ 期望值）：' + mismatches.join('、') : '')).slice(0, 2048);

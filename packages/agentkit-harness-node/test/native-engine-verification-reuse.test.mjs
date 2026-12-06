@@ -100,22 +100,33 @@ test('an unconfirmed acceptance command remains blocked after the host reports m
   assert.equal(safe.checks[0].repairable, true);
 });
 
-test('verification pairs each failed test with its own observed numeric assertion', async () => {
+test('verification pairs failing assertions with their test and omits raw string values', async () => {
   const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
   const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
   const workspaceRevision = 'same-workspace', operationKey = 'check-command';
   const numbers = (actual, expected) => ["    code: 'ERR_ASSERTION',", `    actual: ${actual},`,
     `    expected: ${expected},`, "    operator: 'strictEqual',"];
+  const strings = (actual, expected) => ["    code: 'ERR_ASSERTION',", `    actual: ${actual},`,
+    `    expected: ${expected},`, "    operator: 'deepStrictEqual',"];
   const failures = [
     { test: 'case 2 field value[1]', values: '20 !== 13' },
     { test: 'case 3 field value[1]', values: '8 !== 3' },
     { test: 'case 5 field value[1]', values: '8 !== 3' },
   ];
+  const stringShapes = [
+    { test: 'truncated content', shape: 'actual is a strict prefix of expected (actual 10, expected 24 characters)' },
+    { test: 'changed content', shape: 'first difference at character 2 (actual 2, expected 3 characters)' },
+  ];
   const stdout = [...numbers(42, 43), '✖ failing tests:', ...failures.flatMap(({ test, values }) => {
     const [actual, expected] = values.split(' !== ');
     return ['test at smoke.test.cjs:20:3', `✖ ${test} (0.5ms)`, '  Unrelated raw assertion body',
       ...numbers(actual, expected), '  }', ''];
-  })].join('\r\n');
+  }),
+  'test at smoke.test.cjs:24:3', '✖ truncated content (0.6ms)', ...strings("'RAW-ACTUAL'", "'RAW-ACTUAL-secret-suffix'"),
+  'test at smoke.test.cjs:25:3', '✖ changed content (0.7ms)', ...strings("'甲乙'", "'甲丁戊'"),
+  'test at smoke.test.cjs:26:3', '✖ ambiguous assertions (0.8ms)', ...strings("'first'", "'first tail'"), ...strings("'second'", "'second tail'"),
+  'test at smoke.test.cjs:27:3', '✖ escaped literal (0.9ms)', ...strings("'first\\n'", "'first\\ntail'"),
+  ].join('\r\n');
   const record = { configuration: { hostVerification: definition, contextSources: [] },
     events: [{ eventId: 'check-event', kind: 'effect.settled', payload: { status: 'committed', operationKey, kind: 'tool' } }],
     intents: [{ operationKey, payload: { calls: [{ name: 'run_command', arguments: { command: 'npm test' } }] } }],
@@ -126,6 +137,8 @@ test('verification pairs each failed test with its own observed numeric assertio
   const port = engineVerificationPort({ load: () => record }, async input => {
     assert.deepEqual(input.evidence.calls[0].content.testMismatches, failures);
     assert.deepEqual(input.evidence.calls[0].content.numericMismatches, ['42 !== 43', '20 !== 13', '8 !== 3']);
+    assert.deepEqual(input.evidence.calls[0].content.stringMismatches, stringShapes);
+    assert.doesNotMatch(JSON.stringify(input.evidence.calls[0].content), /RAW-ACTUAL|secret-suffix|甲乙|甲丁戊/);
     return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
       status: 'failed', reason: 'acceptance_command_failed', safeSummary: 'Check failed', evidenceRefs: ['check-event'] };
   }, JSON.stringify, () => workspaceRevision);
@@ -134,8 +147,9 @@ test('verification pairs each failed test with its own observed numeric assertio
     candidate: { candidateId: 'final', workspaceRevision, binding: { environmentDigest: 'environment' } } });
   const { safeSummary } = report.checks[0];
   for (const { test, values } of failures) assert.ok(safeSummary.includes(test + ' · ' + values));
+  for (const { test, shape } of stringShapes) assert.ok(safeSummary.includes(test + ' · ' + shape));
   assert.ok(safeSummary.includes('42 !== 43'));
-  assert.doesNotMatch(safeSummary, /Unrelated raw assertion body/);
+  assert.doesNotMatch(safeSummary, /Unrelated raw assertion body|RAW-ACTUAL|secret-suffix|甲乙|甲丁戊/);
   assert.deepEqual(report.checks[0].evidenceRefs, ['check-event']);
 });
 

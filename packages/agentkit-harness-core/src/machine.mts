@@ -197,9 +197,17 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
 }
 
 export function recoveredEditRequired(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
-  return config.profile.providerFamily === 'openai-chat' && snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
-    && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls
-    && tools.length === 1 && tools[0]?.name === 'edit_workspace_file';
+  return config.profile.providerFamily === 'openai-chat' && tools.length === 1 && tools[0]?.name === 'edit_workspace_file'
+    && (snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+      && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls
+      || completedPagedRepairSource(snapshot, config.hostVerification?.workspaceScopePath));
+}
+// Bind the narrow request to the newly completed read. An older prepared
+// request keeps its original tool catalog because it has no such marker.
+function completedPagedRepairSource(snapshot: RunSnapshot, path?: string): boolean {
+  const read = snapshot.context.recoveryRepairRead;
+  return !!path && !!read && typeof read === 'object' && !Array.isArray(read) && read.pagedSource === true
+    && recoveryEditPaths(snapshot).includes(path) && hasCompletePagedWorkspaceSource(snapshot.messages, path);
 }
 function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   const takeover = snapshot.executionRoutingTakeover?.active;
@@ -333,7 +341,7 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   if (scopedRepairPath) {
     const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
     const edit = edits.find(tool => tool.name === 'edit_workspace_file');
-    if (edit && scopedDraftEditPath(snapshot, config))
+    if (edit && (scopedDraftEditPath(snapshot, config) || completedPagedRepairSource(snapshot, scopedRepairPath)))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
     if (edit && returnedToDefault(snapshot) && modelRoom(snapshot, config) === 1
       && recoveryEditPaths(snapshot, true).includes(scopedRepairPath))
@@ -980,12 +988,20 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const routeRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
         && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId;
-      if ((recoveryViewPending(snapshot, config) || routeRepair || workspaceRepairInDeliveryWindow(snapshot, config))
+      const pagedSource = !routeRepair && config.outputRecoveryPolicy === 'response-boundary/v9'
+        && !snapshot.workspaceDirtySinceCheckpoint && scopedRepairPath !== undefined
+        && scopedRepairPath === config.hostVerification?.workspaceScopePath
+        && (beforeCall.reasoningStallRetry || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
+        && result.toolCalls.length === 1 && result.toolCalls[0]!.name === 'read_workspace_file'
+        && result.toolCalls[0]!.arguments.path === scopedRepairPath
+        && hasIncompletePagedWorkspaceSource(snapshot.messages, scopedRepairPath);
+      if ((pagedSource || recoveryViewPending(snapshot, config) || routeRepair || workspaceRepairInDeliveryWindow(snapshot, config))
         && !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
         && result.toolCalls.length && result.toolCalls.every(call => call.name === 'read_workspace_file')
         && result.toolCalls.some(call => namedRepairTarget(snapshot, call.arguments.path))) {
         base.context = { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
+          ...(pagedSource ? { pagedSource: true } : {}),
           callIds: result.toolCalls.map(call => call.callId) } };
       }
       const recoveredSourceEdit = !executorTarget && !scopedRepairPath

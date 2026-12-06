@@ -1354,6 +1354,27 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   assert.deepEqual(partialTools[0].parameters.properties.path.enum, ['module.js']);
   const completeTarget = { ...partialTarget, messages: [...partialTarget.messages, ...page(2, 2, 'export default answer;')] };
   assert.deepEqual(modelToolCatalog(completeTarget, scoped), retryTools);
+  const waitingForTail = { ...partialTarget, reasoningStallRetry: false, continuations: 0,
+    context: { reasoningRepairGoalRevision: partialTarget.goalRevision } };
+  const [lastPageRequest, lastPageReceipt] = page(2, 2, 'export default answer;');
+  const pageRequest = reduceModel(waitingForTail, { ...call('read_workspace_file'), toolCalls: lastPageRequest.toolCalls },
+    scoped, 0, 0, digest);
+  const afterPage = { ...waitingForTail, ...pageRequest, pendingTools: [],
+    messages: [...pageRequest.messages, lastPageReceipt] };
+  const wrongVersionReceipt = { ...lastPageReceipt, content: JSON.stringify({
+    ...JSON.parse(lastPageReceipt.content), source_sha256: 'b'.repeat(64) }) };
+  assert.deepEqual(modelToolCatalog(afterPage, scoped), retryTools);
+  const changedVersion = { ...afterPage, messages: [...pageRequest.messages, wrongVersionReceipt] };
+  assert.ok(modelToolCatalog(changedVersion, scoped).some(definition => definition.name === 'read_workspace_file'));
+  const laterAttempt = { ...afterPage, usage: { ...afterPage.usage, modelCalls: afterPage.usage.modelCalls + 1 } };
+  assert.ok(modelToolCatalog(laterAttempt, scoped).some(definition => definition.name === 'read_workspace_file'));
+  const chat = { ...scoped, profile: { ...scoped.profile, providerFamily: 'openai-chat' } };
+  const rejection = reduceModel(laterAttempt, { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
+    contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
+  } }, chat, 0, 0, digest);
+  assert.equal(rejection.phase, 'preparing_context');
+  assert.ok(modelToolCatalog({ ...laterAttempt, ...rejection }, chat)
+    .some(definition => definition.name === 'read_workspace_file'));
   const afterSecondCutoff = { ...failed, continuations: 2, context: {} };
   const deniedDiagnostic = reduceModel(afterSecondCutoff, { ...call('run_command'),
     toolCalls: [{ name: 'run_command', callId: 'unavailable-diagnostic', arguments: { command: 'node diagnostic.js' } }] },

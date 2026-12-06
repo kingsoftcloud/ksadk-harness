@@ -12,7 +12,8 @@ export interface RoutingAdvisorEvidence {
 
 export interface RoutingAdvisorPort {
   enabled?(runId: string): boolean;
-  select(runId: string, evidence: RoutingAdvisorEvidence, signal: AbortSignal): Promise<{ modelId: string; firstAdviceMs?: number } | null>;
+  select(runId: string, evidence: RoutingAdvisorEvidence & { priorConsultations: number; priorAdvisorModelId?: string }, signal: AbortSignal):
+    Promise<{ modelId: string; firstAdviceMs?: number } | null>;
   consult(request: { runId: string; modelId: string; consultationId: string; evidence: RoutingAdvisorEvidence; signal: AbortSignal }):
     Promise<{ diagnosis: string; usage: Usage | null }>;
 }

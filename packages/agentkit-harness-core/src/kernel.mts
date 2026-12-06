@@ -1757,7 +1757,10 @@ export class NativeKernel {
     if (remainingMs <= 1000) return false;
     const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, Math.floor(remainingMs)))]);
     const selectionSignal = AbortSignal.any([operationSignal, AbortSignal.timeout(1800)]);
-    const selection = await withinSignal(selectionSignal, () => advisor.select(snapshot.runId, evidence, selectionSignal)).catch(() => null);
+    const priorAdvisorModelId = ledger.consultations[0]?.modelId;
+    const selection = await withinSignal(selectionSignal, () => advisor.select(snapshot.runId,
+      { ...evidence, priorConsultations: ledger.consultations.length,
+        ...(priorAdvisorModelId === undefined ? {} : { priorAdvisorModelId }) }, selectionSignal)).catch(() => null);
     if (signal.aborted) return true;
     const validSelection = selection && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(selection.modelId)
       && !selectionSignal.aborted;

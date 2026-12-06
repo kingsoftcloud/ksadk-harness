@@ -878,6 +878,8 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
     }, routingAdvisor: {
       async select(_runId, evidence) {
         assert.equal(evidence.workspaceRevision, consultations === 0 ? 'v2' : 'v4');
+        assert.equal(evidence.priorConsultations, consultations);
+        assert.equal(evidence.priorAdvisorModelId, consultations ? 'advisor' : undefined);
         assert.equal(evidence.checks[0].summary, consultations === 0 ? '8 !== 14' : '12 !== 14');
         return { modelId: 'advisor' };
       },

@@ -471,7 +471,8 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
         routingAdvisor: {
           enabled: () => host?.services?.routingAdvisor === true,
           select: (runId, evidence, signal) => callHost('host/routingAdvisor', { runId, phase: 'select',
-            evidence: { failedEdits: evidence.failedEdits } }, 1800, signal),
+            evidence: { failedEdits: evidence.failedEdits, priorConsultations: evidence.priorConsultations,
+              priorAdvisorModelId: evidence.priorAdvisorModelId } }, 1800, signal),
           consult: ({ signal, ...request }) => callHost('host/routingAdvisor',
             { ...request, phase: 'consult' }, 28000, signal),
         },

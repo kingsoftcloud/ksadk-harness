@@ -140,9 +140,40 @@ test('StarFlow GLM thinking fix preserves saved policies and other model routes'
   }
 });
 
+test('known thinking-required Chat bindings use supported effort without changing saved wire policies', () => {
+  const edit = { name: 'edit_workspace_file', parameters: { type: 'object' } };
+  for (const [baseUrl, model] of [
+    ['https://kspmas.ksyun.com/v1', 'glm-5.4'],
+    ['https://open.bigmodel.cn/api/paas/v4', 'glm-5.4'],
+    ['https://api.z.ai/api/paas/v4', 'glm-5.3'],
+  ]) {
+    const binding = { protocol: 'openai-chat', baseUrl, model, apiKey: 'fake' };
+    const policy = admitProviderCompatibilityPolicy(undefined, binding);
+    assert.equal(policy.contract, 'provider-compat/v10');
+    const build = ({ profile, ...request } = {}) => JSON.parse(buildNativeModelRequest(binding, {
+      tools: [edit], toolChoice: 'required', messages: [{ role: 'user', content: 'task' }], ...request,
+      profile: { maxOutputTokens: 8192, reasoningEffort: 'high', providerCompatibilityPolicy: policy, ...profile },
+    }).body);
+    const ordinary = build();
+    assert.equal(ordinary.thinking, undefined);
+    assert.equal(ordinary.reasoning_effort, 'high');
+    const explicitOff = build({ profile: { thinkingMode: 'disabled' } });
+    assert.deepEqual(explicitOff.thinking, { type: 'enabled' });
+    assert.equal(explicitOff.reasoning_effort, 'low');
+    const recovery = build({ scopedActionRetry: true });
+    assert.deepEqual(recovery.thinking, { type: 'enabled' });
+    assert.equal(recovery.reasoning_effort, 'low');
+    assert.equal(recovery.max_tokens, 8192);
+    for (const [reasoningEffort, expected] of [['none', 'low'], ['medium', 'high'], ['xhigh', 'max']])
+      assert.equal(build({ profile: { reasoningEffort } }).reasoning_effort, expected);
+    const restored = build({ profile: { thinkingMode: 'disabled', providerCompatibilityPolicy: { ...policy, contract: 'provider-compat/v7' } } });
+    assert.deepEqual(restored.thinking, { type: 'disabled' });
+  }
+});
+
 test('unverified Chat models keep provider thinking defaults on StarFlow and Z.ai', () => {
   for (const baseUrl of ['https://kspmas.ksyun.com/v1', 'https://open.bigmodel.cn/api/paas/v4']) {
-    for (const model of ['glm-5.4', 'glm-5.4-flash', 'future-model']) {
+    for (const model of ['glm-5.4-flash', 'future-model']) {
       const binding = { protocol: 'openai-chat', model, baseUrl, apiKey: 'fake' };
       const current = admitProviderCompatibilityPolicy(undefined, binding);
       assert.equal(current.contract, 'provider-compat/v7');

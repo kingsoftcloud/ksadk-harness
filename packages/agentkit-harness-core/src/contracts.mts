@@ -113,7 +113,7 @@ export interface ModelProfile {
   /** Absent on older Runs; projection policy is frozen at admission. */
   inlineReasoningPolicy?: { contract: 'profiled-content/v1' | 'profiled-content/v2'; rule: 'auto' | 'permissive' | 'openai'
     | 'strict-openai' | 'cerebras' | 'groq' | 'deepseek' | 'zai' | 'kspmas-gateway' | 'moonshot' | 'mimo' };
-  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8' | 'provider-compat/v9'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
+  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8' | 'provider-compat/v9' | 'provider-compat/v10'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
   streaming?: boolean; outputTokenParameter?: 'max_tokens' | 'max_completion_tokens';
   streamTimeoutPolicy?: 'idle/v1'; providerThinkingDisplay?: boolean;
   /** Absent on historical Runs, whose OpenAI usage reports required equality. */
@@ -442,6 +442,8 @@ export interface ModelResult {
   outputBoundary?: 'assistant-text/v1' | 'tool-call/v1' | 'no-visible-output/v1';
   /** The sealed response contained thinking but no visible text or tool-call frame. */
   reasoningOutputObserved?: 'provider-thinking/v1';
+  /** A sealed fixed-model Chat repair still reasoned and hit its limit after the wire disabled thinking. */
+  scopedThinkingOffIneffective?: true;
   /** False means counters are partial/absent; zero must not imply known free usage. */
   usageReported?: boolean;
   providerReplay?: ObjectValue; retryAfterMs?: number; failureKind?: string;

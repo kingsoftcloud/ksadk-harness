@@ -168,12 +168,14 @@ export function createNativeModelPort({
           observation.phase('stream');
           const idlePolicy = request.profile.streaming !== false && request.profile.streamTimeoutPolicy === 'idle/v1';
           if (idlePolicy) { clearTimer(overallTimer); overallTimer = null; }
-          return await streamResponse(response, request, binding, emitEvent, internal, {
+          const result = await streamResponse(response, request, binding, emitEvent, internal, {
             ...streamBounds, idleTimeoutMs: idlePolicy && overallMs > 0 ? Math.min(idleTimeout, overallMs) : idleTimeout,
           }, observation);
+          return withScopedThinkingEvidence(result, request, binding, built);
         }
         observation.phase('buffered');
-        return await bufferedResponse(response, request, binding, maxBytes, emitEvent, observation);
+        const result = await bufferedResponse(response, request, binding, maxBytes, emitEvent, observation);
+        return withScopedThinkingEvidence(result, request, binding, built);
       } catch (error) {
         if (request.signal?.aborted) throw error;
         if (error instanceof IdleTimeout || internal.signal.aborted) {
@@ -189,6 +191,16 @@ export function createNativeModelPort({
         cancelBody(response);
       }
   });
+}
+
+function withScopedThinkingEvidence(result, request, binding, built) {
+  if (!request.scopedActionRetry || request.profile.thinkingMode !== undefined || request.profile.scopedDraftActionPolicy
+    || request.routingModel || binding.protocol !== 'openai-chat'
+    || result.kind !== 'output_limit' || result.textCommitVersion !== 'provider-finished-text/v1'
+    || !(result.reasoningOutputObserved === 'provider-thinking/v1'
+      || result.usageReported === true && result.usage.reasoningTokens > 0)
+    || JSON.parse(built.body).thinking?.type !== 'disabled') return result;
+  return { ...result, scopedThinkingOffIneffective: true };
 }
 
 async function streamResponse(response, request, binding, emit, internal, streamBounds, observation) {

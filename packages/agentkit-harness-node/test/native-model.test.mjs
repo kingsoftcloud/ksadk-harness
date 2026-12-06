@@ -966,6 +966,35 @@ test('openai: empty/reasoning-only response is not a final', async () => {
   assert.equal(result.text, '');
 });
 
+test('openai: a scoped thinking-off attempt can still reason and truncate a tool draft', async () => {
+  const handler = () => ({
+    status: 200, headers: SSE_HEADERS,
+    body: [
+      sse(ochunk({ reasoning_content: 'private' })),
+      sse(ochunk({ tool_calls: [{ index: 0, id: 'partial', type: 'function',
+        function: { name: 'edit_workspace_file', arguments: '{"path":' } }] }, 'length')),
+      sse({ id: 'c1', choices: [],
+        usage: { prompt_tokens: 10, completion_tokens: 8192, total_tokens: 8202,
+          completion_tokens_details: { reasoning_tokens: 7663 } } }),
+      sseDone(),
+    ],
+  });
+  const request = makeRequest({ tools: [makeTool('edit_workspace_file')], profile: makeProfile({
+    reasoningEffort: 'low', providerCompatibilityPolicy: { contract: 'provider-compat/v7', rule: 'kspmas-gateway' },
+  }) });
+  const focused = await collect(0, 'openai-chat', handler, { ...request, scopedActionRetry: true });
+  assert.deepEqual(JSON.parse(focused.requests[0].body).thinking, { type: 'disabled' });
+  assert.equal(focused.result.outputBoundary, 'tool-call/v1');
+  assert.deepEqual(focused.result.toolCalls, []);
+  assert.equal(focused.result.scopedThinkingOffIneffective, true);
+  const ordinary = await collect(0, 'openai-chat', handler, request);
+  assert.equal(JSON.parse(ordinary.requests[0].body).thinking, undefined);
+  assert.equal(ordinary.result.scopedThinkingOffIneffective, undefined);
+  const automatic = await collect(0, 'openai-chat', handler, { ...request, scopedActionRetry: true,
+    profile: { ...request.profile, scopedDraftActionPolicy: 'required-tool/v1' } });
+  assert.equal(automatic.result.scopedThinkingOffIneffective, undefined);
+});
+
 test('openai: malformed JSON frame is terminal invalid_response', async () => {
   const handler = () => ({ status: 200, headers: SSE_HEADERS, body: [sse(ochunk({ content: 'prefix' })), 'data: not-json\n\n'] });
   const { result } = await collect(0, 'openai-chat', handler, makeRequest());

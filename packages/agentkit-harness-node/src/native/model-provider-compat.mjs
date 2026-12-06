@@ -8,6 +8,10 @@ const strict = new Set(['openai', 'strict-openai', 'cerebras', 'groq']);
 const requiredAuto = new Set(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-mythos-5-1']);
 const mandatory = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5']);
 const gatewayMandatoryGlm = new Set(['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx']);
+// https://docs.z.ai/guides/capabilities/thinking
+const documentedMandatoryGlm = new Set([...gatewayMandatoryGlm, 'glm-5.4']);
+const documentedRequiredThinking = (rule, model) => rule === 'zai' && documentedMandatoryGlm.has(model)
+  || rule === 'kspmas-gateway' && model === 'glm-5.4';
 // Retain the established optimization only on model routes with coverage for it.
 const automaticThinkingOffModels = new Map([
   ['kspmas-gateway', new Set(['glm-5.2', 'deepseek-v4-flash', 'deepseek-v4.1-flash'])],
@@ -56,6 +60,7 @@ export function admitProviderCompatibilityPolicy(override, binding) {
   if (binding?.protocol === 'openai-chat') {
     const provider = resolveCompatibilityRule(rule, binding);
     const name = String(binding.model ?? '').trim().toLowerCase();
+    if (documentedRequiredThinking(provider, name)) return { contract: 'provider-compat/v10', rule };
     if (provider === 'kspmas-gateway' && gatewayMandatoryGlm.has(name))
       return { contract: 'provider-compat/v6', rule };
     if (gatewayKimi(provider, name)) return { contract: 'provider-compat/v9', rule };
@@ -69,7 +74,7 @@ export function admitProviderCompatibilityPolicy(override, binding) {
 
 export function resolveProviderCompatibility(policy, binding) {
   if (!policy) return null;
-  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9'].indexOf(policy.contract) + 1;
+  const version = ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9', 'provider-compat/v10'].indexOf(policy.contract) + 1;
   if (!version) throw new ProtocolError('invalid_provider_compatibility_policy');
   const rule = resolveCompatibilityRule(policy.rule, binding);
   const name = String(binding.model ?? '').trim().toLowerCase();
@@ -79,13 +84,14 @@ export function resolveProviderCompatibility(policy, binding) {
   const automaticThinkingOff = version < 7;
   const gatewayFlash = rule === 'kspmas-gateway' && name === 'glm-5.3-flash';
   const gatewayMandatoryThinking = version >= 6 && rule === 'kspmas-gateway' && gatewayMandatoryGlm.has(name);
-  const reasoningRequired = gatewayMandatoryThinking || modern && gatewayFlash;
+  const normalizeRequiredThinking = version >= 10 && documentedRequiredThinking(rule, name);
+  const reasoningRequired = normalizeRequiredThinking || gatewayMandatoryThinking || modern && gatewayFlash;
   const disabledEfforts = mandatory.has(name) || reasoningRequired ? [] : name === 'claude-haiku-5-5' ? ['low', 'medium', 'high'] : null;
   return { rule, supportsUsage: !strict.has(rule), supportsThinking: !strict.has(rule) && !kimi,
     supportsToolArgumentStreaming: version >= 2
       && ['zai', 'kspmas-gateway'].includes(rule) && incrementalToolModels.has(normalized(binding.model)),
-    reasoningRequired, modern, firstToolLowEffort: version >= 5 && gatewayFlash,
-    minimumReasoningEffort: gatewayMandatoryThinking ? 'low' : null,
+    reasoningRequired, normalizeRequiredThinking, modern, firstToolLowEffort: version >= 5 && gatewayFlash,
+    minimumReasoningEffort: gatewayMandatoryThinking || normalizeRequiredThinking ? 'low' : null,
     // This route already uses the supported non-thinking mode for tool work.
     // A bounded summary has no tools: omitting the switch can instead select
     // the provider's default high reasoning and consume its whole output cap.
@@ -130,12 +136,14 @@ export function applyProviderChatCompatibility(payload, request, binding) {
   }
   const model = binding.model, name = normalized(model);
   const configuredMode = options.thinkingMode ?? result.thinking?.type;
-  const tryDirectAction = request.scopedActionRetry && compat.rule === 'kspmas-gateway' && compat.supportsThinking
-    && compat.disabledEfforts === null && configuredMode === undefined && !request.finalizationOnly
+  const scopedAction = request.scopedActionRetry && configuredMode === undefined && !request.finalizationOnly
     && (request.purpose === undefined || request.purpose === 'task') && result.tool_choice !== 'none'
     && result.tools?.length === 1 && result.tools[0].function?.name === 'edit_workspace_file';
+  const tryDirectAction = scopedAction && compat.rule === 'kspmas-gateway'
+    && compat.supportsThinking && compat.disabledEfforts === null;
+  const useMinimumEffort = compat.normalizeRequiredThinking && (scopedAction || configuredMode === 'disabled');
   const requested = tryDirectAction ? null : options.reasoningEffort ?? result.reasoning_effort ?? null;
-  const mode = tryDirectAction ? 'disabled' : configuredMode;
+  const mode = useMinimumEffort ? 'enabled' : tryDirectAction ? 'disabled' : configuredMode;
   if (tryDirectAction) delete result.reasoning_effort;
   let effort = requested;
   if (requested === null && mode === undefined && compat.firstToolLowEffort && request.beforeFirstTool
@@ -148,6 +156,9 @@ export function applyProviderChatCompatibility(payload, request, binding) {
     && ['glm-5.2', 'deepseek-v4-flash'].includes(name)) effort = 'none';
   if (requested === null && request.purpose === 'compaction' && compat.reasoningRequired) effort = 'low';
   if (compat.minimumReasoningEffort && (effort === 'none' || effort === 'minimal')) effort = compat.minimumReasoningEffort;
+  if (useMinimumEffort) effort = compat.minimumReasoningEffort;
+  if (compat.normalizeRequiredThinking && effort !== null && !['low', 'high', 'max'].includes(effort))
+    effort = ['low', 'high', 'max'].find(value => ranks[value] >= ranks[effort]) ?? 'low';
   effort = compat.supportsEffort ? clampReasoningEffort(model, effort) : null;
   if (effort !== null) result.reasoning_effort = effort;
   if (result.stream) result.stream_options = { ...(object(result.stream_options) ? result.stream_options : {}), include_usage: true };

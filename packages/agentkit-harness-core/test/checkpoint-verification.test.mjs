@@ -932,6 +932,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'first-scoped-recovery'], ['fixed', 'first-scoped-recovery-partial-source'],
   ['fixed', 'first-scoped-recovery-wire-rejection'],
+  ['fixed', 'first-scoped-recovery-thinking-ineffective'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
@@ -941,6 +942,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const inputLimited = scenario.includes('input-limit');
   const firstScopedRecovery = scenario.startsWith('first-scoped-recovery');
   const firstScopedWireRejection = scenario === 'first-scoped-recovery-wire-rejection';
+  const firstScopedThinkingIneffective = scenario === 'first-scoped-recovery-thinking-ineffective';
+  const firstScopedFallback = firstScopedWireRejection || firstScopedThinkingIneffective;
   const completeFirstSource = firstScopedRecovery && !scenario.endsWith('partial-source');
   const reuseSupport = scenario === 'balanced-input-limit-reuse-support' || scenario === 'balanced-input-limit-support-too-large';
   const supportTooLargeOnWire = scenario === 'balanced-input-limit-support-too-large';
@@ -1147,7 +1150,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           toolCalls: [{ callId: 'second-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
       if (firstScopedWireRejection && requests === repairRequest) return failedChoice;
-      assert.equal(requests, repairRequest + Number(firstScopedWireRejection), 'A passing required receipt completes the task.');
+      if (firstScopedThinkingIneffective && requests === repairRequest) return {
+        ...finish(), kind: 'output_limit', text: '', outputBoundary: 'tool-call/v1',
+        textCommitVersion: 'provider-finished-text/v1', usageReported: true, scopedThinkingOffIneffective: true,
+        usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 7663 },
+      };
+      assert.equal(requests, repairRequest + Number(firstScopedFallback), 'A passing required receipt completes the task.');
       assert.deepEqual(receipts, [0]);
       if (!needsFollowup && !firstScopedWireRejection) {
         assert.equal(request.toolChoice, 'required');
@@ -1213,13 +1221,17 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
     assert.equal(requestsSeen[repairRequest].scopedActionRetry, undefined);
     assert.equal(requestsSeen[repairRequest].choice, undefined);
   }
+  if (firstScopedThinkingIneffective) {
+    assert.equal(result.context.scopedThinkingOffIneffectiveProfile, config.profile.compatibilityDigest);
+    assert.equal(requestsSeen[repairRequest].scopedActionRetry, undefined);
+  }
   assert.equal(revision, deadlineExpired ? 0 : passingRevision);
   if (!deadlineExpired) assert.equal(result.verification.workspaceRevision, 'v' + revision);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision)
-    : repairRequest + Number(firstScopedWireRejection));
+    : repairRequest + Number(firstScopedFallback));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

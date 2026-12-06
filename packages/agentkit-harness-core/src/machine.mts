@@ -183,6 +183,7 @@ export function scopedActionRetry(snapshot: RunSnapshot, config: RunConfiguratio
   const retry = snapshot.context.scopedActionRetry;
   return !!retry && typeof retry === 'object' && !Array.isArray(retry) && retry.wireRejected !== true
     && retry.goalRevision === snapshot.goalRevision && retry.workspaceRevision === snapshot.workspaceRevision
+    && snapshot.context.scopedThinkingOffIneffectiveProfile !== config.profile.compatibilityDigest
     && config.profile.providerFamily === 'openai-chat' && snapshot.continuations === (retry.continuation ?? 2)
     && tools.length === 1 && tools[0]?.name === 'edit_workspace_file' && !!scopedInitialEditAfterCutoff(snapshot, config);
 }
@@ -766,6 +767,10 @@ export function validateModelResult(input: ModelResult): ModelResult {
   invariant(result.reasoningOutputObserved === undefined
     || result.reasoningOutputObserved === 'provider-thinking/v1' && result.outputBoundary === 'no-visible-output/v1',
     'invalid_reasoning_output_observation');
+  invariant(result.scopedThinkingOffIneffective === undefined || result.scopedThinkingOffIneffective === true
+    && result.kind === 'output_limit' && result.textCommitVersion === 'provider-finished-text/v1'
+    && (result.reasoningOutputObserved === 'provider-thinking/v1'
+      || result.usageReported === true && (result.usage.reasoningTokens ?? 0) > 0), 'invalid_scoped_thinking_observation');
   const ids = new Set<string>();
   for (const call of result.toolCalls) {
     invariant(typeof call.callId === 'string' && call.callId.trim() && typeof call.name === 'string' && call.name.trim()
@@ -815,6 +820,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   if (snapshot.hookState && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind)
     && (result.toolCalls.length > 0 || result.text.trim())) base.hookState = { ...currentHookState(snapshot), feedback: [] };
   const fullBudgetRecovery = fullBudgetOutputRecovery(config);
+  if (result.scopedThinkingOffIneffective && config.profile.providerFamily === 'openai-chat')
+    base.context = { ...(base.context ?? snapshot.context), scopedThinkingOffIneffectiveProfile: config.profile.compatibilityDigest };
   const observedThinkingRecovery = fullBudgetRecovery || config.outputRecoveryPolicy === 'response-boundary/v7';
   const adaptiveRecovery = observedThinkingRecovery || config.outputRecoveryPolicy === 'response-boundary/v6';
   const repetitionRecovery = adaptiveRecovery || config.outputRecoveryPolicy === 'response-boundary/v5';
@@ -1046,7 +1053,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       if (measuredContextLimit) {
         if (snapshot.continuations >= continuationLimit) return { ...base, ...exhausted() };
         return { ...base, phase: 'compacting', continuations: snapshot.continuations + 1,
-          context: { ...snapshot.context, preparedCursor: null }, messages: continuation().messages };
+          context: { ...(base.context ?? snapshot.context), preparedCursor: null }, messages: continuation().messages };
       }
       if (stalled || timedEmptyCutoff) {
         const attemptedBudget = adaptiveRecovery
@@ -1059,7 +1066,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           && !responseContinuationPending(snapshot, config) && !finalizationOnly(snapshot, config)
           && snapshot.messages.some(message => message.role === 'tool' && message.toolOutcome === 'ok')) {
           return { ...base, phase: 'preparing_context', continuations: 3, reasoningStallRetry: true,
-            context: { ...snapshot.context, preparedCursor: null, reasoningRecoverySourceRefs: [], reasoningRecoveryViewGoal: snapshot.goalRevision },
+            context: { ...(base.context ?? snapshot.context), preparedCursor: null, reasoningRecoverySourceRefs: [], reasoningRecoveryViewGoal: snapshot.goalRevision },
             messages: [...snapshot.messages, { role: 'user', kind: 'output_limit_reasoning_observation',
               content: 'Earlier source reads may appear as previews. Use the recorded failure and fix one concrete part of the implementation. If an exact excerpt is missing, read just that range. Keep the original task scope and reuse command receipts.' }] };
         }

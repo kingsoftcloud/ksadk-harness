@@ -42,13 +42,26 @@ function failedTestNames(output) {
   return [...names].sort();
 }
 
+function inspectedScalarType(literal) {
+  if (/^(?:-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|-?Infinity|NaN)$/i.test(literal)) return 'number';
+  if (/^-?\d+n$/.test(literal)) return 'bigint';
+  if (literal === 'true' || literal === 'false') return 'boolean';
+  if (literal === 'null' || literal === 'undefined') return literal;
+  return null;
+}
+
 function stringMismatch(actualLiteral, expectedLiteral) {
   // Admit only complete single-line literals in Node's inspect output.
   // Unknown quoting or escapes leave the existing diagnostic intact.
   const literal = /^(?:'([^'\\\r\n]{0,256})'|"([^"\\\r\n]{0,256})")$/;
   const actualMatch = literal.exec(actualLiteral);
   const expectedMatch = literal.exec(expectedLiteral);
-  if (!actualMatch || !expectedMatch) return null;
+  if (!actualMatch || !expectedMatch) {
+    const actualType = actualMatch ? 'string' : inspectedScalarType(actualLiteral);
+    const expectedType = expectedMatch ? 'string' : inspectedScalarType(expectedLiteral);
+    return (actualMatch || expectedMatch) && actualType && expectedType
+      ? 'type mismatch (actual ' + actualType + ', expected ' + expectedType + ')' : null;
+  }
   const actual = actualMatch[1] ?? actualMatch[2];
   const expected = expectedMatch[1] ?? expectedMatch[2];
   if (actual === expected) return null;
@@ -66,7 +79,7 @@ function testAssertionMismatches(output) {
   if (typeof output !== 'string') return { mismatches: [], byTest: [], stringsByTest: [] };
   // Read bounded spec-reporter fields, never include the raw log or string values.
   const pattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: (\d{1,4}),\r?\n[ \t]+expected: (\d{1,4}),\r?\n[ \t]+operator: 'strictEqual',?[ \t]*\r?$/gm;
-  const textPattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: ([^\r\n]{2,258}),\r?\n[ \t]+expected: ([^\r\n]{2,258}),\r?\n[ \t]+operator: '(?:deepStrictEqual|strictEqual)',?[ \t]*\r?$/gm;
+  const textPattern = /^[ \t]+code: 'ERR_ASSERTION',\r?\n[ \t]+actual: ([^\r\n]{1,258}),\r?\n[ \t]+expected: ([^\r\n]{1,258}),\r?\n[ \t]+operator: '(?:deepStrictEqual|strictEqual)',?[ \t]*\r?$/gm;
   const prefix = output.slice(0, 16384);
   for (const [, actual, expected] of prefix.matchAll(pattern)) {
     mismatches.add(actual + ' !== ' + expected);

@@ -116,6 +116,8 @@ test('verification pairs failing assertions with their test and omits raw string
   const stringShapes = [
     { test: 'truncated content', shape: 'actual is a strict prefix of expected (actual 10, expected 24 characters)' },
     { test: 'changed content', shape: 'first difference at character 2 (actual 2, expected 3 characters)' },
+    { test: 'numeric to text', shape: 'type mismatch (actual number, expected string)' },
+    { test: 'text to boolean', shape: 'type mismatch (actual string, expected boolean)' },
   ];
   const stdout = [...numbers(42, 43), '✖ failing tests:', ...failures.flatMap(({ test, values }) => {
     const [actual, expected] = values.split(' !== ');
@@ -126,6 +128,9 @@ test('verification pairs failing assertions with their test and omits raw string
   'test at smoke.test.cjs:25:3', '✖ changed content (0.7ms)', ...strings("'甲乙'", "'甲丁戊'"),
   'test at smoke.test.cjs:26:3', '✖ ambiguous assertions (0.8ms)', ...strings("'first'", "'first tail'"), ...strings("'second'", "'second tail'"),
   'test at smoke.test.cjs:27:3', '✖ escaped literal (0.9ms)', ...strings("'first\\n'", "'first\\ntail'"),
+  'test at smoke.test.cjs:28:3', '✖ incomplete inspect value (1.0ms)', ...strings('{ key: ... }', "'RAW-UNKNOWN'"),
+  'test at smoke.test.cjs:29:3', '✖ numeric to text (1.1ms)', ...strings('3', "'3'"),
+  'test at smoke.test.cjs:30:3', '✖ text to boolean (1.2ms)', ...strings("'RAW-MIXED'", 'false'),
   ].join('\r\n');
   const record = { configuration: { hostVerification: definition, contextSources: [] },
     events: [{ eventId: 'check-event', kind: 'effect.settled', payload: { status: 'committed', operationKey, kind: 'tool' } }],
@@ -138,7 +143,7 @@ test('verification pairs failing assertions with their test and omits raw string
     assert.deepEqual(input.evidence.calls[0].content.testMismatches, failures);
     assert.deepEqual(input.evidence.calls[0].content.numericMismatches, ['42 !== 43', '20 !== 13', '8 !== 3']);
     assert.deepEqual(input.evidence.calls[0].content.stringMismatches, stringShapes);
-    assert.doesNotMatch(JSON.stringify(input.evidence.calls[0].content), /RAW-ACTUAL|secret-suffix|甲乙|甲丁戊/);
+    assert.doesNotMatch(JSON.stringify(input.evidence.calls[0].content), /RAW-|secret-suffix|甲乙|甲丁戊/);
     return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
       status: 'failed', reason: 'acceptance_command_failed', safeSummary: 'Check failed', evidenceRefs: ['check-event'] };
   }, JSON.stringify, () => workspaceRevision);
@@ -149,7 +154,7 @@ test('verification pairs failing assertions with their test and omits raw string
   for (const { test, values } of failures) assert.ok(safeSummary.includes(test + ' · ' + values));
   for (const { test, shape } of stringShapes) assert.ok(safeSummary.includes(test + ' · ' + shape));
   assert.ok(safeSummary.includes('42 !== 43'));
-  assert.doesNotMatch(safeSummary, /Unrelated raw assertion body|RAW-ACTUAL|secret-suffix|甲乙|甲丁戊/);
+  assert.doesNotMatch(safeSummary, /Unrelated raw assertion body|RAW-|secret-suffix|甲乙|甲丁戊/);
   assert.deepEqual(report.checks[0].evidenceRefs, ['check-event']);
 });
 

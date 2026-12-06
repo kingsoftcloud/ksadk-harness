@@ -88,7 +88,7 @@ type PendingRoutingConsultation = {
   evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
   revalidationDigest?: string;
   controller: AbortController;
-  firstAdvice?: { deadline: number; messageStart: number };
+  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number };
   waitingForAdvice?: true;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
@@ -609,7 +609,7 @@ export class NativeKernel {
           } finally { stopTiming?.(); }
           continue;
         }
-        const adviceWait = advisory.pending && this.advisorWaitAfterRead(snapshot, config, advisory.pending);
+        const adviceWait = advisory.pending && this.advisorWaitAfterObservation(snapshot, config, advisory.pending);
         if (adviceWait && advisory.pending) {
           const pending = advisory.pending;
           delete pending.firstAdvice;
@@ -1706,20 +1706,24 @@ export class NativeKernel {
     return true;
   }
 
-  /** Let a read-only step overlap the consultation, joining only before the
+  /** Let a read-only or uneventful step overlap the consultation, joining only before the
    * next model request if the verified repair subject still matches. */
-  private advisorWaitAfterRead(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
+  private advisorWaitAfterObservation(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
     const firstAdvice = pending.firstAdvice;
     if (!firstAdvice || pending.result !== undefined || snapshot.phase !== 'preparing_context'
       || snapshot.pendingIntent || snapshot.pendingTools.length || snapshot.pendingInteraction
       || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length || deadlineAcceptanceReason(snapshot)
+      || snapshot.usage.modelCalls <= firstAdvice.modelCalls
       || config.contextPolicy && !snapshot.preparedContext) return 0;
     const subject = routingAdvisorSubject(snapshot, this.digest);
     if (!subject || subject.goalRevision !== pending.evidence.goalRevision || subject.workspaceRevision !== pending.evidence.workspaceRevision
       || subject.failureFingerprint !== pending.evidence.fingerprint || subject.diagnosticDigest !== pending.revalidationDigest) return 0;
-    const receipts = snapshot.messages.slice(firstAdvice.messageStart).filter(message => message.role === 'tool');
-    if (!receipts.length || !receipts.every(message => message.toolOutcome === 'ok' && !message.history
-      && config.tools.some(tool => tool.name === message.name && tool.readOnly))) return 0;
+    const toolCalls = snapshot.usage.toolCalls - firstAdvice.toolCalls;
+    if (toolCalls > 0) {
+      const reads = snapshot.messages.slice(firstAdvice.messageStart).filter(message => message.role === 'tool'
+        && message.toolOutcome === 'ok' && !message.history && config.tools.some(tool => tool.name === message.name && tool.readOnly));
+      if (reads.length !== toolCalls) return 0;
+    }
     const available = config.limits.maxWallMs === null ? Infinity
       : config.limits.maxWallMs - this.elapsed(snapshot) - config.limits.finalizationReserveWallMs;
     return Math.max(0, Math.floor(Math.min(firstAdvice.deadline - this.monotonicNow(), available)));
@@ -1776,7 +1780,8 @@ export class NativeKernel {
       ...(scoped ? { revalidationDigest: diagnostic } : {}),
       ...(scoped && typeof firstAdviceMs === 'number' && Number.isSafeInteger(firstAdviceMs)
         && firstAdviceMs > 0 && firstAdviceMs <= MAX_ADVISOR_FIRST_ADVICE_MS
-        ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length } } : {}) };
+        ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length,
+          modelCalls: batch.snapshot.usage.modelCalls, toolCalls: snapshot.usage.toolCalls } } : {}) };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
     const capture = (result: Exclude<PendingRoutingConsultation['result'], undefined>) => {

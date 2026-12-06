@@ -479,8 +479,8 @@ for (const response of ['pending', 'after-read', 'after-edit', 'during-approval'
   });
 }
 
-for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
-  test(`a calibrated advisor can join the next repair after a read (${response})`, { timeout: 3000 }, async () => {
+for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quote']) {
+  test(`a calibrated advisor can join the next repair after an observation (${response})`, { timeout: 3000 }, async () => {
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
       contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
@@ -506,14 +506,19 @@ for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
         } } };
     const store = new MemoryRunStore();
     const observed = [];
+    const applies = response === 'after-read' || response === 'rejected-tool';
     let answer;
     let calls = 0, revision = 'v1', checked = false, sent = false;
     const candidate = { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
     const toolCalls = (name, args) => ({ ...candidate, kind: 'tool_calls', text: '',
       toolCalls: [{ callId: name, name, arguments: args }] });
+    const deliverAdvice = () => setTimeout(() => {
+      sent = true;
+      answer({ diagnosis: 'Inspect the carried byte.', usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
+    }, 35);
     const kernel = new NativeKernel({ store, digest, owner: 'advisor-join', routingAdvisor: {
       async select() {
-        return { modelId: 'advisor', firstAdviceMs: response === 'after-read' ? 1600 : response === 'timeout' ? 40 : 10_000 };
+        return { modelId: 'advisor', firstAdviceMs: applies ? 1600 : response === 'timeout' ? 40 : 10_000 };
       },
       consult() {
         observed.push('consult');
@@ -528,11 +533,15 @@ for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
         if (++calls === 1) {
           assert.equal(hasAdvice, false);
           assert.deepEqual(observed, ['consult']);
+          if (response === 'rejected-tool') {
+            deliverAdvice();
+            return toolCalls('not_advertised', {});
+          }
           return toolCalls('read_workspace_file', { path: 'module.js' });
         }
         if (calls === 2) {
-          assert.equal(hasAdvice, response === 'after-read');
-          assert.equal(sent, response === 'after-read');
+          assert.equal(hasAdvice, applies);
+          assert.equal(sent, applies);
           return toolCalls('edit_workspace_file', { path: 'module.js' });
         }
         if (!checked) return toolCalls('run_command', { command: 'npm test' });
@@ -541,10 +550,7 @@ for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
       tools: { async execute({ call }) {
         observed.push(call.name);
         if (call.name === 'read_workspace_file') {
-          if (response === 'after-read') setTimeout(() => {
-            sent = true;
-            answer({ diagnosis: 'Inspect the carried byte.', usage: { ...emptyUsage(), inputTokens: 32, outputTokens: 8 } });
-          }, 35);
+          if (response === 'after-read') deliverAdvice();
           return { status: 'ok', content: 'module.exports = 4;' };
         }
         if (call.name === 'edit_workspace_file') {
@@ -568,8 +574,9 @@ for (const response of ['after-read', 'timeout', 'unbounded-quote']) {
     store.release(scope, 'run', lease);
     const final = await kernel.runUntilIdle(scope, 'run');
     assert.equal(final.outcome, 'verified');
-    assert.deepEqual(observed, ['consult', 'read_workspace_file', 'edit_workspace_file', 'run_command']);
-    assert.equal(final.executionRoutingAdvisor.consultations[0].status, response === 'after-read' ? 'completed' : 'unconfirmed');
+    assert.deepEqual(observed, ['consult', ...(response === 'rejected-tool' ? [] : ['read_workspace_file']),
+      'edit_workspace_file', 'run_command']);
+    assert.equal(final.executionRoutingAdvisor.consultations[0].status, applies ? 'completed' : 'unconfirmed');
   });
 }
 

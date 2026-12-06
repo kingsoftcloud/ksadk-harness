@@ -926,7 +926,6 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
   ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-followup-revision'],
-  ['fixed', 'balanced-input-limit-draft-followup'],
   ['fixed', 'balanced-input-limit-reuse-support'], ['fixed', 'balanced-input-limit-support-too-large'],
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-noop-edit'],
@@ -936,12 +935,11 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
-  const focusNextRevision = scenario === 'balanced-input-limit-draft-followup';
-  const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback') || focusNextRevision;
+  const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
   const reuseSupport = scenario === 'balanced-input-limit-reuse-support' || scenario === 'balanced-input-limit-support-too-large';
   const supportTooLargeOnWire = scenario === 'balanced-input-limit-support-too-large';
-  const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport || focusNextRevision;
+  const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport;
   const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
@@ -955,8 +953,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
   const cutoffRecoveryRequest = repairRequest + (prematureDraft || draftCutoff || inputLimited || secondCutoff ? 2 : 1);
-  const nextEditRequest = cutoffRecoveryRequest + Number(oneExtraRequest) + Number(focusNextRevision);
-  const passingRevision = focusNextRevision ? 4 : followupRevision ? 3 : needsFollowup ? 2 : 1;
+  const passingRevision = followupRevision ? 3 : needsFollowup ? 2 : 1;
   const failedChoice = { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
     contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
   } };
@@ -1083,41 +1080,20 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       if (oneExtraRequest && requests === repairRequest + 3) {
         assert.equal(request.toolChoice, undefined);
         assert.ok(request.tools.some(tool => tool.name === 'read_workspace_file'));
-        if (focusNextRevision) return { ...finish(), kind: 'output_limit', text: 'I would change the implementation',
-          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'assistant-text/v1' };
       }
-      if (followupRevision && requests === nextEditRequest + 1) {
+      if (followupRevision && requests === cutoffRecoveryRequest + 1) {
         assert.deepEqual(receipts, [0, 1, 2]);
         assert.equal(recoveryReads, 2);
-        assert.deepEqual(request.toolChoice, focusNextRevision
-          ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined);
+        assert.equal(request.toolChoice, undefined, 'The next revision uses the normal selection policy.');
         assert.ok(!request.messages.some(message => message.callId === 'support-read' || message.content.includes('module.exports = 1;')));
         assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'read_workspace_file'
           && message.content.includes('module.exports = 2;')));
         assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
         checkSupport(request);
-        if (focusNextRevision) return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit',
-          retryAfterMs: 1, failureDiagnostic: { contract: 'model-failure-diagnostic/v5',
-            protocol: 'openai-chat', phase: 'http-error', code: 'http_rate_limit', httpStatus: 429,
-            gateway: { rateLimitUnit: 'tokens_per_minute' } } };
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'third-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
-      if (focusNextRevision && requests === nextEditRequest + 2) {
-        assert.deepEqual(receipts, [0, 1, 2], 'The retry reuses the failed command receipt for revision 2.');
-        assert.equal(recoveryReads, 2, 'The retry reuses the current source read.');
-        assert.equal(request.toolChoice, undefined);
-        return { ...call('edit_workspace_file'),
-          toolCalls: [{ callId: 'third-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
-      }
-      if (focusNextRevision && requests === nextEditRequest + 3) {
-        assert.deepEqual(receipts, [0, 1, 2, 3]);
-        assert.equal(recoveryReads, 3);
-        assert.equal(request.toolChoice, undefined, 'A focused follow-up cannot renew itself.');
-        return { ...call('edit_workspace_file'),
-          toolCalls: [{ callId: 'fourth-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
-      }
-      if (needsFollowup && requests === nextEditRequest) {
+      if (needsFollowup && requests === cutoffRecoveryRequest + Number(oneExtraRequest)) {
         const state = store.load(scope, 'run').snapshot;
         if (unchangedEdit) {
           assert.equal(state.workspaceDirtySinceCheckpoint, false);
@@ -1221,7 +1197,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, needsFollowup ? nextEditRequest + Number(followupRevision) + 2 * Number(focusNextRevision) : repairRequest);
+  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision) : repairRequest);
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

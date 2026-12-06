@@ -53,29 +53,15 @@ export function confirmedBalancedInputRecovery(snapshot: RunSnapshot, config: Ru
     compatibilityDigest: config.profile.compatibilityDigest };
 }
 
-/** If an automatic repair produced only a truncated draft, focus the first
- * request on the next verified failing revision. This allowance is per goal. */
-export function markBalancedDraftFollowup(snapshot: RunSnapshot, config: RunConfiguration): RunSnapshot['context'] | undefined {
-  const recovery = balancedInputRecovery(snapshot, config);
-  const current = recordedRecovery(snapshot);
-  if (!recovery || !current || !snapshot.preparedContext?.balancedRepair
-    || recovery.modelCallsBeforeRepair === snapshot.usage.modelCalls - 1
-    || snapshot.context.balancedDraftFollowupGoalRevision === snapshot.goalRevision) return undefined;
-  return { ...snapshot.context, balancedDraftFollowupGoalRevision: snapshot.goalRevision,
-    balancedInputRecovery: { ...current, focusNextFailedRevision: true } };
-}
-
-/** A fresh failed check needs a fresh source view and a new tool admission. */
+/** A fresh failed check can continue on the same throttled route with a new
+ * source view. An earlier tool-choice override belongs only to the first request. */
 export function advanceBalancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration,
   digest: (value: unknown) => string): RunSnapshot['context'] | undefined {
   const path = recoveryPath(snapshot, config), current = recordedRecovery(snapshot);
   if (!path || !current || current.revision === snapshot.workspaceRevision || current.confirmedPath !== path
     || current.profileId !== config.profile.profileId || current.compatibilityDigest !== config.profile.compatibilityDigest)
     return undefined;
-  return { ...snapshot.context, balancedInputRecovery: {
-    ...recoveryForRevision(snapshot, digest),
-    ...(current.focusNextFailedRevision === true ? { modelCallsBeforeRepair: snapshot.usage.modelCalls } : {}),
-  } };
+  return { ...snapshot.context, balancedInputRecovery: recoveryForRevision(snapshot, digest) };
 }
 
 /** Spend at most one model call on a specific edit using the confirmed source and check.

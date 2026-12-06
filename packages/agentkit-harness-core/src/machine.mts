@@ -11,7 +11,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -1455,12 +1455,23 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     const boundExecutor = config.childOwnerBinding?.role === 'routemind-executor'
       && config.childOwnerBinding.deliveryMode === 'foreground'
       && config.hostVerification?.executorInitialEvidence === 'declared-scope/v1';
-    const deniedDiagnostic = boundExecutor && call.name === 'run_command'
-      && call.arguments.command !== config.hostVerification?.executorCommand && result.status === 'error'
-      && result.content && typeof result.content === 'object' && !Array.isArray(result.content)
-      && (result.content.error_type === 'policy_denied' || (result.content.executed === false
-        && ['approval_unavailable', 'approval_rejected', 'policy_denied'].includes(String(result.content.code))));
-    if (deniedDiagnostic) updated.context.executorDiagnosticDeniedGoal = snapshot.goalRevision;
+    const commandReceipt = result.content;
+    const deniedCommand = call.name === 'run_command' && result.status === 'error'
+      && commandReceipt && typeof commandReceipt === 'object' && !Array.isArray(commandReceipt)
+      && (commandReceipt.error_type === 'policy_denied' || (commandReceipt.executed === false
+        && ['approval_unavailable', 'approval_rejected', 'policy_denied'].includes(String(commandReceipt.code))));
+    if (deniedCommand && boundExecutor && call.arguments.command !== config.hostVerification?.executorCommand)
+      updated.context.executorDiagnosticDeniedGoal = snapshot.goalRevision;
+    if (deniedCommand && commandReceipt.executed === false && typeof call.arguments.command === 'string'
+      && !config.childOwnerBinding && !snapshot.executionRoutingTakeover?.active
+      && !!config.hostVerification?.workspaceScopePath && snapshot.workspaceObservationStatus === 'captured'
+      && !snapshot.workspaceDirtySinceCheckpoint && snapshot.context.reasoningRepairGoalRevision !== snapshot.goalRevision
+      && canRequestReasoningRepair(snapshot, config, config.tools)) {
+      const acceptanceCommand = workspaceAcceptanceCommand(snapshot, config);
+      const command = call.arguments.command.trim();
+      if (acceptanceCommand && command !== acceptanceCommand && command !== acceptanceCommand + ' 2>&1')
+        updated.context.deniedRepairDiagnosticGoal = snapshot.goalRevision;
+    }
     updated.messages.push({ ...projectToolResultContext(result, config),
       role: 'tool', callId: call.callId, name: call.name,
       ...(config.contextPolicy?.pruneToolResults || config.contextPolicy?.sourceReusePolicy
@@ -1513,6 +1524,13 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     updated.messages.push({ role: 'user', kind: 'model_feedback',
       content: 'The isolated executor cannot run that diagnostic command. Use permitted file reads or edits for the repair. '
         + 'The host will run the declared acceptance command for the changed revision.' });
+  }
+  if (!pendingTools.length && updated.context.deniedRepairDiagnosticGoal === snapshot.goalRevision) {
+    delete updated.context.deniedRepairDiagnosticGoal;
+    updated.context.reasoningRepairGoalRevision = snapshot.goalRevision;
+    updated.messages.push({ role: 'user', kind: 'model_feedback',
+      content: 'That diagnostic command was not executed. Use the recorded check failure and source to repair the declared file. '
+        + 'Read only any missing source. The host will run the declared acceptance command after a committed edit.' });
   }
   return { pendingIntent: null, pendingTools, usage: updated.usage,
     ...(updated.recoveryRetriesUsed !== snapshot.recoveryRetriesUsed ? { recoveryRetriesUsed: updated.recoveryRetriesUsed } : {}),

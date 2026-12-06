@@ -49,6 +49,48 @@ test('a denied diagnostic redirects only the bound executor and preserves host a
   }
 });
 
+test('a denied diagnostic focuses a fixed-model repair on the current failed workspace check', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const objective = 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
+  const { config, snapshot } = fixture({
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    outputRecoveryPolicy: 'response-boundary/v9',
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'read_workspace_file' }), tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false })],
+  });
+  const diagnostic = { callId: 'denied', name: 'run_command', arguments: { command: 'node diagnostic.cjs' } };
+  const read = { callId: 'allowed', name: 'read_workspace_file', arguments: { path: 'module.js' } };
+  const denied = { status: 'error', content: { code: 'approval_unavailable', executed: false } };
+  const current = { ...snapshot, workspaceRevision: 'checked', workspaceObservationStatus: 'captured',
+    checkpointWorkspaceRevision: 'checked', verification: { status: 'failed', workspaceDependency: 'required',
+      workspaceRevision: 'checked', contractRevision: config.contract.revision,
+      checks: [{ status: 'failed', repairable: true, verifierId: verifierRef, verificationMethod: 'deterministic',
+        evidenceRefs: ['existing-check'] }] }, pendingTools: [diagnostic, read] };
+  const reduce = (state, action, result) => ({ ...state,
+    ...reduceTools(state, [result], [action], { operationKey: action.callId }, config, digest) });
+  const afterDenial = reduce(current, diagnostic, denied);
+  assert.equal(afterDenial.messages.at(-1).role, 'tool');
+  const next = reduce(afterDenial, read, { status: 'ok', content: 'export default 1;' });
+  assert.deepEqual(next.messages.slice(-3).map(message => message.role), ['tool', 'tool', 'user']);
+  assert.match(next.messages.at(-1).content, /host will run the declared acceptance command/);
+  assert.equal(next.verification, current.verification);
+  const tools = modelToolCatalog(next, config);
+  assert.deepEqual(tools.map(definition => definition.name), ['edit_workspace_file', 'read_workspace_file']);
+  assert.deepEqual(tools[0].parameters.properties.path.enum, ['module.js']);
+  assert.ok(modelToolCatalog({ ...next, workspaceRevision: 'another-revision' }, config)
+    .some(definition => definition.name === 'run_command'));
+  for (const [state, action, outcome] of [
+    [current, { ...diagnostic, arguments: { command: 'npm test 2>&1' } }, denied],
+    [{ ...current, verification: null }, diagnostic, denied],
+    [current, diagnostic, { ...denied, content: { ...denied.content, executed: true } }],
+  ]) {
+    const unmodified = reduce({ ...state, pendingTools: [action] }, action, outcome);
+    assert.ok(modelToolCatalog(unmodified, config).some(definition => definition.name === 'run_command'));
+  }
+});
+
 test('automatic acceptance budgets use two distinct, confirmed revisions of the declared command', () => {
   const verifierRef = 'engine.workspace-command-receipt', check = acceptance({ verifierRef });
   const { config, snapshot } = fixture({

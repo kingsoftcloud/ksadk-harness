@@ -928,6 +928,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-followup-revision'],
   ['fixed', 'balanced-input-limit-reuse-support'], ['fixed', 'balanced-input-limit-support-too-large'],
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
+  ['fixed', 'balanced-input-limit-noop-edit'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
@@ -942,7 +943,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
-  const oneExtraRequest = rejectedSelection || retryFocusedSelection;
+  const unchangedEdit = scenario === 'balanced-input-limit-noop-edit';
+  const oneExtraRequest = rejectedSelection || retryFocusedSelection || unchangedEdit;
   const incompleteRead = scenario.endsWith('partial-read');
   const oversizedRead = scenario.endsWith('oversized-read');
   const changedSource = scenario.endsWith('changed-source');
@@ -1069,6 +1071,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.deepEqual(request.toolChoice, focusedQuotaRepair
           ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined);
         if (rejectedSelection) return failedChoice;
+        if (unchangedEdit) return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'unchanged-edit', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
         if (retryFocusedSelection) return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit',
           retryAfterMs: 1, failureDiagnostic: { contract: 'model-failure-diagnostic/v4', protocol: 'openai-chat', phase: 'http-error',
             code: 'http_rate_limit', httpStatus: 429, gateway: { type: 'IPM Ratelimit' } } };
@@ -1091,6 +1095,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (needsFollowup && requests === cutoffRecoveryRequest + Number(oneExtraRequest)) {
         const state = store.load(scope, 'run').snapshot;
+        if (unchangedEdit) {
+          assert.equal(state.workspaceDirtySinceCheckpoint, false);
+          assert.equal(state.preparedContext.balancedRepair, true);
+          assert.equal(state.verification.workspaceRevision, 'v1');
+          assert.ok(request.messages.some(message => message.callId === 'unchanged-edit' && message.content.includes('unchanged')));
+        }
         assert.equal(state.reasoningStallRetry, secondCutoff);
         assert.equal(state.verification.status, 'failed');
         assert.deepEqual(receipts, [0, 1]);
@@ -1155,6 +1165,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (action.name === 'read_workspace_file') return { status: 'ok', content: 'source' };
       if (action.name === 'edit_workspace_file') {
+        if (action.callId === 'unchanged-edit') return { status: 'ok', content: { ok: true, path: 'module.js', unchanged: true } };
         elapsed += 100;
         revision++;
         return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['module.js'] };

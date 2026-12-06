@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNativeWorkspaceTools } from '../src/native/workspace-tools.mjs';
@@ -23,6 +23,36 @@ function setup(workspaceEditPolicy) {
   });
   return { base, workspaceRoot, call, reopen: () => { tools = open(); }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
+
+test('writing identical file content does not publish a mutation', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'existing.txt', target = join(workspaceRoot, path), content = '\uFEFFsame\r\n';
+  writeFileSync(target, content);
+  const before = statSync(target, { bigint: true });
+  const args = { path, content };
+  assert.equal((await call('write_workspace_file', args)).content.error_type, 'file_not_read');
+  await call('read_workspace_file', { path });
+  for (const [tool, parameters] of [
+    ['write_workspace_file', args],
+    ['edit_workspace_file', { path, old_text: 'same', new_text: 'same' }],
+    ['multi_edit_workspace_file', { path, edits: [{ old_text: 'same', new_text: 'same' }] }],
+  ]) {
+    const result = await call(tool, parameters);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.content.unchanged, true);
+    assert.equal(result.workspaceChangedPaths, undefined);
+    const after = statSync(target, { bigint: true });
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeNs, before.mtimeNs);
+  }
+  const result = await call('write_workspace_files', { files: [args, { path: 'empty.txt', content: '' }] });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.content.written[0].unchanged, true);
+  assert.deepEqual(result.workspaceChangedPaths, ['empty.txt']);
+  assert.equal(readFileSync(join(workspaceRoot, 'empty.txt'), 'utf8'), '');
+  assert.equal(readFileSync(target, 'utf8'), content);
+});
 
 test('version-bound line edits use only lines observed on the same revision and survive reopen', async t => {
   const { call, workspaceRoot, cleanup, reopen } = setup('zcode-match/v2');

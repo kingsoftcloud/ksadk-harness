@@ -443,7 +443,7 @@ export function createNativeWorkspaceTools({
   function writePrecondition(path, overwrite) {
     const target = resolvePath(path);
     const rel = relativeOf(target);
-    if (!existsSync(target)) return { target, rel, error: null, previous: '' };
+    if (!existsSync(target)) return { target, rel, error: null, previous: null };
     if (!overwrite) {
       return { target, rel, error: { ok: false, path: rel, error_type: 'file_exists', error_message: `workspace file already exists: ${path}` }, previous: '' };
     }
@@ -476,21 +476,23 @@ export function createNativeWorkspaceTools({
     const path = String(args.path ?? '');
     const content = String(args.content ?? '');
     const overwrite = args.overwrite !== false;
-    const target = resolvePath(path);
-    const createOnly = !existsSync(target);
-    const { target: t, rel, error, previous } = writePrecondition(path, overwrite);
+    const { target, rel, error, previous } = writePrecondition(path, overwrite);
     if (error) return error;
+    if (previous === content) {
+      return { ok: true, path: rel, absolute_path: target, size: Buffer.byteLength(content),
+        diff_additions: 0, diff_deletions: 0, unchanged: true };
+    }
     try {
-      publish(t, Buffer.from(content, 'utf-8'), { createOnly });
+      publish(target, Buffer.from(content, 'utf-8'), { createOnly: previous === null });
     } catch (e) {
       if (e.code === 'EEXIST') {
         return { ok: false, path: rel, error_type: 'file_exists', error_message: 'workspace file was created before publication', suggested_action: 'Read the new file before proposing an overwrite.' };
       }
       return { ok: false, path: rel, error_type: typeof e.code === 'string' && e.code.startsWith('checkpoint_') ? publicErrorCode(e, 'publish_failed') : 'publish_failed', error_message: publicErrorMessage(e) };
     }
-    const stat = statSync(t, { bigint: true });
-    refreshReadState(rel, stat, content, t);
-    return { ok: true, path: rel, absolute_path: t, size: Number(stat.size), ...changeCounts(previous, content) };
+    const stat = statSync(target, { bigint: true });
+    refreshReadState(rel, stat, content, target);
+    return { ok: true, path: rel, absolute_path: target, size: Number(stat.size), ...changeCounts(previous ?? '', content) };
   }
 
   function writeWorkspaceFiles(args) {
@@ -517,6 +519,7 @@ export function createNativeWorkspaceTools({
         size: result.size,
         diff_additions: result.diff_additions,
         diff_deletions: result.diff_deletions,
+        ...(result.unchanged ? { unchanged: true } : {}),
       });
     }
     return { ok: true, written, truncated: files.length > written.length };
@@ -564,7 +567,7 @@ export function createNativeWorkspaceTools({
     if (!editResult.ok) return editResult;
     const updated = String(editResult.updated);
     const diff = buildDiff(rel, text, updated);
-    const { stat: newStat, error: commitError } = commitEdit(target, rel, updated, pinned);
+    const { stat: newStat, error: commitError, unchanged } = commitEdit(target, rel, updated, pinned);
     if (commitError) return commitError;
     return {
       ok: true,
@@ -577,6 +580,7 @@ export function createNativeWorkspaceTools({
       diff_sha256: sha256(Buffer.from(diff, 'utf-8')),
       diff_line_count: diffLineCount(diff),
       ...changeCounts(text, updated),
+      ...(unchanged ? { unchanged: true } : {}),
       size: Number(newStat.size),
       mtime_ns: Number(newStat.mtimeNs),
     };
@@ -626,7 +630,7 @@ export function createNativeWorkspaceTools({
         ...(r.match_strategy ? { match_strategy: r.match_strategy, match_candidate_count: r.match_candidate_count } : {}) });
     }
     const diff = buildDiff(rel, original, updated);
-    const { stat: newStat, error: commitError } = commitEdit(target, rel, updated, pinned);
+    const { stat: newStat, error: commitError, unchanged } = commitEdit(target, rel, updated, pinned);
     if (commitError) return commitError;
     return {
       ok: true,
@@ -639,6 +643,7 @@ export function createNativeWorkspaceTools({
       diff_sha256: sha256(Buffer.from(diff, 'utf-8')),
       diff_line_count: diffLineCount(diff),
       ...changeCounts(original, updated),
+      ...(unchanged ? { unchanged: true } : {}),
       size: Number(newStat.size),
       mtime_ns: Number(newStat.mtimeNs),
     };
@@ -801,6 +806,7 @@ export function createNativeWorkspaceTools({
     if (current === null) return { stat: null, error: { ok: false, path: rel, error_message: 'workspace file read failed' } };
     const err = validateReadState(target, rel, { state: pinned, content: current });
     if (err) return { stat: null, error: err };
+    if (current === updated) return { stat: statSync(target, { bigint: true }), error: null, unchanged: true };
     try {
       publish(target, Buffer.from(updated, 'utf-8'));
     } catch (e) {
@@ -1603,9 +1609,10 @@ function canceled() {
 
 function extractChangedPaths(result) {
   if (Array.isArray(result.changed_paths)) return result.changed_paths;
+  if (result.unchanged === true) return [];
   if (result.path) return [result.path];
   if (result.deleted) return [result.deleted];
-  if (Array.isArray(result.written)) return result.written.map((w) => w.path).filter(Boolean);
+  if (Array.isArray(result.written)) return result.written.filter(item => item.unchanged !== true).map(item => item.path).filter(Boolean);
   return [];
 }
 

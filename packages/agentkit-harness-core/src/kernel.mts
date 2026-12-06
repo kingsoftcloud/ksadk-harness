@@ -28,7 +28,7 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
@@ -38,7 +38,7 @@ import { recoverClaimed, safeReadRecoveryCalls } from './recovery.mjs';
 import { observedEffectFailure } from './effect-diagnostics.mjs';
 import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
-import { returnedToDefault } from './context-source-reuse.mjs';
+import { retainedTakeoverSource, returnedToDefault } from './context-source-reuse.mjs';
 import { assertHookFeedbackRetained, deniedByHook, reduceHook, stagePostHooks } from './hook-runtime.mjs';
 import { hookBytes, hookResult } from './hook-contract.mjs';
 import { contextSummaryProfile, fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
@@ -526,13 +526,17 @@ export class NativeKernel {
             previousPhase: 'preparing_context' as const } : null;
           if (repairBudgetReturn && !pending) return snapshot;
           const { returnRequested: _request, ...retainedRoute } = route;
+          const repairPath = pending && config.hostVerification?.workspaceScopePath;
+          const repairRead = repairPath && retainedTakeoverSource(snapshot, snapshot.messages, repairPath, this.digest);
           const batch = transition(snapshot, {
             executionRoutingTakeover: { ...retainedRoute, ...(pending ? { pending } : {}),
               ...(repairBudgetReturn ? { repairBudgetReturnAttempted: true as const } : {}) },
             ...(pending ? { phase: 'compacting', preparedContext: null,
               ...(repairBudgetReturn ? { resumePhase: null, reason: null } : {}),
               context: { ...snapshot.context, preparedCursor: null,
-                ...(repairBudgetReturn ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}) } } : {}),
+                ...(sameRun ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}),
+                ...(repairRead ? { returnedRepairSource: { path: repairPath, callId: repairRead, goalRevision: snapshot.goalRevision,
+                  workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls } } : {}) } } : {}),
           }, pending ? [{ kind: 'routing.return_compaction_started', payload: { previousModelId: route.active.modelId } }] : [],
           { requireNoPendingCommands: true });
           try { this.commit(snapshot, lease, batch); }
@@ -1413,7 +1417,12 @@ export class NativeKernel {
                     blocker: snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
                     instruction: 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.' }) }];
                 changes.preparedContext = null;
-                changes.context = { ...changes.context, preparedCursor: null };
+                const path = configuration.hostVerification?.workspaceScopePath;
+                const retainedSource = path && retainedTakeoverSource(snapshot, result.messages, path, this.digest);
+                const { returnedRepairSource: _repairSource, ...context } = changes.context ?? snapshot.context;
+                changes.context = { ...context, preparedCursor: null,
+                  ...(retainedSource ? { returnedRepairSource: { path, callId: retainedSource, goalRevision: snapshot.goalRevision,
+                    workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls } } : {}) };
                 facts.push({ kind: pending.returnToDefault ? 'routing.return_activated' : 'routing.takeover_activated', payload: {
                   ...(admitted.active ? { modelId: admitted.active.modelId } : { previousModelId: pending.modelId }),
                   ...(result.reason === 'routing_return_context_readmitted' ? { contextReused: true }
@@ -2097,8 +2106,7 @@ export class NativeKernel {
           invariant(counter, 'context_tokenizer_binding_mismatch');
           const tools = modelToolCatalog(snapshot, configuration, this.policies);
           const takeover = snapshot.executionRoutingTakeover;
-          const repairBudgetReturn = takeover?.repairBudgetReturnAttempted && takeover.pending?.returnToDefault;
-          const summarizeOnDefault = repairBudgetReturn || takeover?.cutoffReturnAttempted && takeover.pending?.returnToDefault;
+          const returning = returningWithinRun(snapshot);
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
             ...(this.ports.workspace?.confirmReadViews
@@ -2127,7 +2135,7 @@ export class NativeKernel {
                 messages: purpose === 'task' ? initialPlanMessages(snapshot, configuration, projected) : projected, tools, purpose, maxOutputTokens,
                 ...(purpose === 'task' && scopedActionRetry(snapshot, configuration, tools)
                   ? { scopedActionRetry: true as const, toolChoice: 'required' as const } : {}),
-                ...(takeover?.active && !repairBudgetReturn && (purpose !== 'compaction' || !summarizeOnDefault)
+                ...(takeover?.active && !returning
                   ? { routingModel: takeover.active } : {}),
                 ...(purpose === 'compaction' && snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking
                   ? { disableRoutingSummaryThinking: true as const } : {}),
@@ -2143,7 +2151,7 @@ export class NativeKernel {
           // The original executor can reuse its admitted journal plus the
           // takeover's committed effects when that projection fits. Spend a
           // summary call only if the original executor actually needs it.
-          const retainedReturn = repairBudgetReturn && !snapshot.contextState?.compaction
+          const retainedReturn = returning && !snapshot.contextState?.compaction
             ? await planNativeContext(snapshot, configuration, tools, counters, this.digest, false, false, collected.messages, this.policies)
             : undefined;
           // An intervention gets one paid summary attempt. A refused, partial

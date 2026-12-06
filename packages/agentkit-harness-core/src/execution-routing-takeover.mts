@@ -32,10 +32,15 @@ export function hasRoutingDeliveryTime(limits: RoutingTakeoverSelection['limits'
   return remainingMs >= limits.firstActionMs + limits.deliveryReserveMs;
 }
 
+export function returningWithinRun(snapshot: RunSnapshot): boolean {
+  const route = snapshot.executionRoutingTakeover;
+  return Boolean(route?.pending?.returnToDefault && (route.cutoffReturnAttempted || route.repairBudgetReturnAttempted));
+}
+
 export function routingConfiguration(snapshot: RunSnapshot, config: RunConfiguration): RunConfiguration {
   const route = snapshot.executionRoutingTakeover;
   const active = route?.active, selected = active?.limits;
-  if (route?.repairBudgetReturnAttempted && route.pending?.returnToDefault) return config;
+  if (returningWithinRun(snapshot)) return config;
   if (!selected) return config;
   const maxModelCalls = active?.budgetRunId === snapshot.runId && active.startedModelCalls !== undefined
     ? Math.min(config.limits.maxModelCalls ?? Infinity, active.startedModelCalls + selected.maxModelCalls
@@ -230,18 +235,17 @@ export function completedRoutingHandoff(snapshot: RunSnapshot, plan: ContextPlan
   const state = snapshot.executionRoutingTakeover, pending = state?.pending;
   if (!pending || plan.action !== 'ready'
     || pending.goalRevision !== snapshot.goalRevision || pending.workspaceRevision !== snapshot.workspaceRevision) return null;
-  const checkedReturn = pending.returnToDefault && state.repairBudgetReturnAttempted
+  const checkedReturn = returningWithinRun(snapshot)
     && plan.reason === 'routing_return_context_readmitted' && plan.admission !== null
     && !plan.state.compaction && plan.state.compactions === pending.previousCompactions;
-  if (checkedReturn) return { evaluated: state.evaluated, repairBudgetReturnAttempted: true };
-  if (!plan.state.history?.summary?.trim() || plan.state.compactions <= pending.previousCompactions) return null;
   const history = plan.state.history;
-  if (history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
-    || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount))) return null;
+  if (!checkedReturn && (!history?.summary?.trim() || plan.state.compactions <= pending.previousCompactions
+    || history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
+    || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount)))) return null;
   if (pending.returnToDefault) return { evaluated: state.evaluated,
     ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}),
     ...(state.repairBudgetReturnAttempted ? { repairBudgetReturnAttempted: true } : {}) };
-  if (pending.limits && (!plan.admission || history.routingInputCeiling === undefined
+  if (!history || pending.limits && (!plan.admission || history.routingInputCeiling === undefined
     || plan.admission.countedInputTokens > history.routingInputCeiling
     || plan.admission.countedInputTokens + 256 > pending.limits.maxInputTokens)) return null;
   return { evaluated: state.evaluated, active: { profileId: pending.profileId, modelId: pending.modelId,

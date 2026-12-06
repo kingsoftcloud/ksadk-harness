@@ -51,6 +51,30 @@ export function hasIncompletePagedWorkspaceSource(messages: Message[], path: str
   return workspaceSourceCoverage(messages, path) === 'incomplete';
 }
 
+export function retainedTakeoverSource(snapshot: RunSnapshot, messages: Message[], path: string,
+  digest: (value: unknown) => string): string | undefined {
+  const route = snapshot.executionRoutingTakeover;
+  const active = route?.active;
+  if (!(route?.pending?.returnToDefault || route?.returnRequested) || !route.cutoffReturnAttempted || !active?.compactionDigest
+    || active.startingWorkspaceRevision !== snapshot.workspaceRevision || snapshot.workspaceObservationStatus !== 'captured'
+    || snapshot.workspaceDirtySinceCheckpoint) return undefined;
+  const callId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+  const call = messages.find(message => !message.history && message.role === 'assistant'
+    && message.toolCalls?.some(item => item.callId === callId))?.toolCalls?.find(item => item.callId === callId);
+  const receipt = messages.find(message => message.callId === callId);
+  return receipt && sourcePage(receipt, call, path)?.complete ? callId : undefined;
+}
+
+export function currentReturnedRepairSource(snapshot: RunSnapshot): { path: string; callId: string } | undefined {
+  const source = snapshot.context.returnedRepairSource;
+  if (!(returnedToDefault(snapshot) || snapshot.executionRoutingTakeover?.pending?.returnToDefault)
+    || !object(source) || source.goalRevision !== snapshot.goalRevision
+    || source.workspaceRevision !== snapshot.workspaceRevision || source.modelCalls !== snapshot.usage.modelCalls
+    || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length
+    || typeof source.path !== 'string' || typeof source.callId !== 'string') return undefined;
+  return { path: source.path, callId: source.callId };
+}
+
 function workspaceSourceCoverage(messages: Message[], path: string): 'complete' | 'incomplete' | null {
   const calls = new Map<string, ToolCall>();
   const pages = messages.flatMap(message => {

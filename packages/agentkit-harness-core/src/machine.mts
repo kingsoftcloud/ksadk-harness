@@ -24,7 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { failedAcceptanceRepairEvidence, hasCompletePagedWorkspaceSource, hasIncompletePagedWorkspaceSource,
+import { currentReturnedRepairSource, failedAcceptanceRepairEvidence, hasCompletePagedWorkspaceSource, hasIncompletePagedWorkspaceSource,
   returnedToDefault } from './context-source-reuse.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
@@ -200,7 +200,14 @@ export function recoveredEditRequired(snapshot: RunSnapshot, config: RunConfigur
   return config.profile.providerFamily === 'openai-chat' && tools.length === 1 && tools[0]?.name === 'edit_workspace_file'
     && (snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
       && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls
-      || completedPagedRepairSource(snapshot, config.hostVerification?.workspaceScopePath));
+      || completedPagedRepairSource(snapshot, config.hostVerification?.workspaceScopePath)
+      || !!returnedRepairEditPath(snapshot, config));
+}
+
+function returnedRepairEditPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
+  const path = config.hostVerification?.workspaceScopePath;
+  return path && returnedToDefault(snapshot) && currentReturnedRepairSource(snapshot)?.path === path
+    && canRequestReasoningRepair(snapshot, config, config.tools) ? path : undefined;
 }
 // Bind the narrow request to the newly completed read. An older prepared
 // request keeps its original tool catalog because it has no such marker.
@@ -343,7 +350,8 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   if (scopedRepairPath) {
     const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
     const edit = edits.find(tool => tool.name === 'edit_workspace_file');
-    if (edit && (scopedDraftEditPath(snapshot, config) || completedPagedRepairSource(snapshot, scopedRepairPath)))
+    if (edit && (scopedDraftEditPath(snapshot, config) || completedPagedRepairSource(snapshot, scopedRepairPath)
+      || returnedRepairEditPath(snapshot, config) === scopedRepairPath))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
     if (edit && returnedToDefault(snapshot) && modelRoom(snapshot, config) === 1
       && recoveryEditPaths(snapshot, true).includes(scopedRepairPath))

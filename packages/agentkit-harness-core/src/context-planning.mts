@@ -11,7 +11,7 @@ import { assertHookFeedbackRetained } from './hook-runtime.mjs';
 import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
 import { artifactProgressIdentity } from './artifact-runtime.mjs';
 import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
-import { returnedToDefault, sourceReuseProjector } from './context-source-reuse.mjs';
+import { currentReturnedRepairSource, returnedToDefault, sourceReuseProjector } from './context-source-reuse.mjs';
 import { defaultToolPruningThreshold, projectOldToolResults, toolPruningIdleElapsed } from './context-microcompact.mjs';
 import { summaryContinuityInstructions, validSummaryContinuity } from './summary-continuity.mjs';
 import { recoveryViewPending, responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
@@ -22,6 +22,7 @@ import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
 import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
+import { returningWithinRun } from './execution-routing-takeover.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -401,6 +402,11 @@ function scopedRecoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs:
 }
 function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: RunConfiguration): Set<number> {
   const mandatory = new Set<number>(), messages = snapshot.messages;
+  const returnSource = currentReturnedRepairSource(snapshot);
+  if (returnSource) {
+    const group = groups.find(items => items.some(index => messages[index]!.callId === returnSource.callId));
+    for (const index of group ?? []) mandatory.add(index);
+  }
   if (responseBoundaryRecovery(config))
     for (const pair of responseContinuationPairs(messages)) for (const index of pair) mandatory.add(index);
   // The next inference must observe the just-completed batch, but that must
@@ -779,8 +785,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const outputReserve = adaptiveOutput ? Math.min(maxOutputTokens, 32000, Math.floor(contextWindow / 2)) : maxOutputTokens;
   const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
   const routing = snapshot.executionRoutingTakeover;
-  const returningAfterRepairBudget = routing?.repairBudgetReturnAttempted && routing.pending?.returnToDefault;
-  const inputCeiling = inputBudget.request ?? (returningAfterRepairBudget ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
+  const inputCeiling = inputBudget.request ?? (returningWithinRun(snapshot) ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
   const canSend = (counted: number) => counted <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);

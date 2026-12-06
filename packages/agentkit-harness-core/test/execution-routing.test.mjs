@@ -40,11 +40,17 @@ const takeoverStreams = {
   'repair-budget-no-room': 'an exhausted takeover stays paused when the outer model budget cannot fit a handback',
   'repair-budget-summary-failure': 'a failed handback summary restores the exhausted takeover state without replay',
   'recipient-rejected': 'a rejected takeover request returns to the original model without repeating committed effects',
+  'recipient-rejected-last-call': 'a rejected takeover can finish repair with the only remaining model call',
+  'recipient-rejected-no-calls': 'a rejected takeover does not return after the outer model budget is exhausted',
   'recipient-auth': 'a takeover authentication failure keeps its terminal classification',
 };
 for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
   const repairBudget = stream.startsWith('repair-budget');
-  const rejected = stream === 'recipient-rejected', authFailure = stream === 'recipient-auth';
+  const rejected = stream.startsWith('recipient-rejected');
+  const lastCallAfterRejection = stream === 'recipient-rejected-last-call';
+  const noCallsAfterRejection = stream === 'recipient-rejected-no-calls';
+  const authFailure = stream === 'recipient-auth';
+  const outerCallBudget = noCallsAfterRejection ? 4 : lastCallAfterRejection ? 5 : stream === 'repair-budget-no-room' ? 11 : 15;
   const insufficient = stream === 'repair-budget-no-time' || stream === 'repair-budget-no-room';
   const summaryFailure = stream === 'repair-budget-summary-failure';
   const summaryRequired = summaryFailure || stream === 'repair-budget-summary-required';
@@ -64,7 +70,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
       triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
       maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 1, maxSummaryRetries: 1 },
     limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000,
-      maxModelCalls: stream === 'repair-budget-no-room' ? 11 : 15, maxRepairs: 3 },
+      maxModelCalls: outerCallBudget, maxRepairs: 3 },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
   });
@@ -183,11 +189,12 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   store.commit(scope, 'run', fixtureLease, 1, snapshot.revision, transition(snapshot, start, []));
   store.release(scope, 'run', fixtureLease);
   const result = await kernel.runUntilIdle(scope, 'run');
-  if (authFailure) {
+  if (authFailure || noCallsAfterRejection) {
     assert.equal(result.outcome, 'failed');
     assert.equal(result.reason, 'provider_terminal_error');
     assert.equal(defaultCalls, 0);
     assert.deepEqual(effects, ['read_workspace_file']);
+    assert.equal(store.events(scope, 'run').some(event => event.kind === 'routing.return_activated'), false);
     return;
   }
   if (insufficient || summaryFailure) {
@@ -216,6 +223,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget || rejected ? undefined : true);
   assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget || rejected ? true : undefined);
   if (repairBudget) assert.equal(result.usage.modelCalls, summaryRequired ? 12 : 11);
+  if (lastCallAfterRejection) assert.equal(result.usage.modelCalls, outerCallBudget);
   const events = store.events(scope, 'run');
   assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
   if (stream === 'repair-budget') assert.ok(events.some(event => event.kind === 'routing.return_activated' && event.payload.contextReused === true));

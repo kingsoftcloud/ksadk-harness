@@ -957,9 +957,9 @@ export class NativeKernel {
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
-    // A return uses the outer Run's remaining calls, even on the last
-    // admitted takeover call.
-    const roomToReturn = !!routing && modelRoom(snapshot, defaultConfiguration) >= 2;
+    // A cutoff handback can need a summary before the original model can act.
+    const outerModelRoom = routing ? modelRoom(snapshot, defaultConfiguration) : 0;
+    const roomToReturn = outerModelRoom >= 2;
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
@@ -1131,8 +1131,8 @@ export class NativeKernel {
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
           // A rejected inference has no new tool intent. Restore the original
-          // route and re-admit its request from the same journal, including any
-          // effects already committed by the recipient.
+          // route and re-admit its request from the same journal. When the
+          // context fits, the last outer call can still edit and host-verify.
           if (changes.phase === 'finalizing' && changes.reason === 'provider_terminal_error'
             && (intent.payload.purpose === undefined || intent.payload.purpose === 'task') && !intent.payload.finalizationOnly
             && result.failureDiagnostic?.phase === 'http-error' && result.failureDiagnostic.httpStatus === 400
@@ -1140,7 +1140,7 @@ export class NativeKernel {
             && routing?.budgetRunId === snapshot.runId && takeover && !takeover.pending
             && !takeover.cutoffReturnAttempted && !takeover.repairBudgetReturnAttempted
             && this.routingTakeover?.returnsToDefault?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
-            && roomToReturn && wallRemaining - (settledAt - started) > reserve
+            && outerModelRoom > 0 && wallRemaining - (settledAt - started) > reserve
             && configuration.contextPolicy?.enabled && !snapshot.contextState?.compaction
             && !snapshot.pendingTools.length && !snapshot.pendingInteraction && !snapshot.toolReconciliation
             && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length

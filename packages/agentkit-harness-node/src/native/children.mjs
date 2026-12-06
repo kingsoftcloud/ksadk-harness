@@ -384,7 +384,11 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...((media.length || originalGoal) ? { inputMessages: [{ role: 'user', kind: 'user_input',
           content: originalGoal ? originalGoal + '\n\nAssigned implementation plan:\n' + request.task : request.task,
           ...(media.length ? { media } : {}) }] } : {}),
-        instructions: [conversationPresentationInstructions(conversationPresentation), role.instructions, ...(childSkills ? [skillInstructions] : [])].filter(Boolean).join('\n\n'), contract, tools: bound.tools,
+        instructions: [conversationPresentationInstructions(conversationPresentation), role.instructions,
+          ...(executorBinding?.executorInitialEvidence === 'declared-scope/v1' ? [
+            'Use the host’s committed acceptance result for the current isolated revision. The host runs the declared acceptance check after each scoped edit. '
+            + 'Make the next source edit or read a specific file needed for it. Prefer these tools over extra shell diagnostics.',
+          ] : []), ...(childSkills ? [skillInstructions] : [])].filter(Boolean).join('\n\n'), contract, tools: bound.tools,
         modelRecoveryPolicy: bound.model.modelRecoveryPolicy ?? 'manual',
         ...(isolated || childSkills || childContext ? { hostRecoveryBinding: {
           ...(childContext ? { workspaceContext: childContext } : {}),

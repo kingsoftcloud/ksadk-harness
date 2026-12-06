@@ -1701,6 +1701,11 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       let action;
       if (child) {
         childCalls++;
+        if (childCalls === 1) {
+          const messages = JSON.parse(options.body).messages;
+          assert.equal(messages.some(message => ['system', 'developer'].includes(message.role)
+            && message.content?.includes?.('The host runs the declared acceptance check after each scoped edit.')), Boolean(initialEvidence));
+        }
         if (initialEvidence) {
           const request = JSON.parse(options.body);
           if (childCalls === 1) {

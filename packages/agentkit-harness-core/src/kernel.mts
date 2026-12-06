@@ -681,7 +681,7 @@ export class NativeKernel {
           const claimedSnapshot = (this.store.authority?.(scope, runId) ?? this.store.load(scope, runId)).snapshot;
           const stopEffectTiming = this.startTiming(runId, 'effect', claimed.kind);
           let batch: CommitBatch;
-          try { batch = await this.execute(claimedSnapshot, config, claimed, controller.signal, lease.fence, detachSignal); }
+          try { batch = await this.execute(claimedSnapshot, config, admittedConfiguration, claimed, controller.signal, lease.fence, detachSignal); }
           finally { stopEffectTiming?.(); }
           this.commit(claimedSnapshot, lease, batch);
           continue;
@@ -910,7 +910,8 @@ export class NativeKernel {
   private canCheckWorkspace(config: RunConfiguration): boolean {
     return !!this.ports.workspace && !!this.ports.verification && this.ports.verification.available?.(config) !== false;
   }
-  private async execute(snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent, signal: AbortSignal,
+  private async execute(snapshot: RunSnapshot, configuration: RunConfiguration, defaultConfiguration: RunConfiguration,
+    intent: EffectIntent, signal: AbortSignal,
     executionFence: number, detachSignal?: AbortSignal): Promise<CommitBatch> {
     const started = this.monotonicNow(), abort = new AbortController();
     const effectSignal = AbortSignal.any([signal, abort.signal]);
@@ -945,12 +946,15 @@ export class NativeKernel {
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
+    // A return uses the outer Run's remaining calls, even on the last
+    // admitted takeover call.
+    const roomToReturn = !!routing && modelRoom(snapshot, defaultConfiguration) >= 2;
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
     const firstActionMs = routingReserve && idleModel && !responseContinuationPending(snapshot, configuration)
       && this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
-      && modelRoom(snapshot, configuration) >= 2 ? takeoverFirstActionMs(snapshot, configuration, wallRemaining) : undefined;
+      && roomToReturn ? takeoverFirstActionMs(snapshot, configuration, wallRemaining) : undefined;
     const allowWorkspaceRepair = taskRecovery ? workspaceRepairCanUseReserve(snapshot, configuration)
       : workspaceRepairInDeliveryWindow(snapshot, configuration);
     const normalReserve = (handoff || taskRecovery) && !allowWorkspaceRepair ? reserve : 0;
@@ -960,10 +964,13 @@ export class NativeKernel {
       : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'
         : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
     const timeoutMs = Math.min(portTimeout, wallBoundary() - started);
-    let deadline = started + timeoutMs;
-    let timeoutCode = wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
-    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(timeoutMs));
-    let firstActionDeadline = Infinity, producedVisibleOutput = false;
+    // A provider can stream heartbeat bytes without emitting any reasoning
+    // or action. Start the action clock without depending on those frames.
+    let firstActionDeadline = firstActionMs === undefined ? Infinity : started + firstActionMs;
+    let deadline = Math.min(started + timeoutMs, firstActionDeadline);
+    let timeoutCode = firstActionDeadline <= deadline ? 'routing_first_action_unavailable'
+      : wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
+    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(deadline - started));
     const renewActivity = (event: ModelStreamEvent) => {
       if (!idleModel) return;
       const valid = event && typeof event.text === 'string' && (event.kind === 'activity'
@@ -974,14 +981,7 @@ export class NativeKernel {
       if (now >= deadline) { abort.abort(new NativeError(timeoutCode)); return; }
       const producedAction = (event.kind === 'tool_delta' || event.kind === 'text') && !!event.text.trim();
       if (!taskRecovery && producedAction) routingReserve = 0;
-      if (firstActionMs !== undefined) {
-        if (producedAction) {
-          producedVisibleOutput = true;
-          firstActionDeadline = Infinity;
-        } else if (!producedVisibleOutput && event.kind === 'thinking' && event.text.trim()) {
-          firstActionDeadline = started + firstActionMs;
-        }
-      }
+      if (producedAction) firstActionDeadline = Infinity;
       const wallDeadline = wallBoundary(), hardDeadline = Math.min(wallDeadline, firstActionDeadline);
       deadline = Math.min(now + portTimeout, hardDeadline);
       timeoutCode = firstActionDeadline <= deadline ? 'routing_first_action_unavailable'
@@ -1138,7 +1138,7 @@ export class NativeKernel {
             const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey, configuration);
             if (evidence) changes.executionRoutingEvidence = evidence;
             if (this.routingTakeover?.returnsAfterCutoff?.() && this.routingTakeover.enabled?.(snapshot.runId) !== false
-              && modelRoom(snapshot, configuration) >= 2) {
+              && roomToReturn) {
               const remaining = configuration.limits.maxWallMs === null ? Infinity
                 : configuration.limits.maxWallMs - this.elapsed(snapshot, settledAt);
               const returning = requestCutoffReturn({ ...snapshot, ...changes }, configuration, result, remaining);

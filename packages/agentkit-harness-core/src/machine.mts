@@ -34,6 +34,7 @@ import { validateModelTransport } from './model-transport.mjs';
 import { validateModelFailure } from './model-failure.mjs';
 import { toolInputRejection } from './tool-input.mjs';
 import { failedDeliveryCommands } from './delivery-command-checks.mjs';
+import { acceptanceOutputRepairFocused, observeCoveredAcceptanceOutput } from './acceptance-receipt-reuse.mjs';
 import { TODO_WRITE, isTodoCall } from './todos.mjs';
 
 export function objectValue(value: unknown): ObjectValue {
@@ -197,7 +198,7 @@ function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration
   const takeover = snapshot.executionRoutingTakeover?.active;
   const scopedRepair = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
     || takeover?.budgetRunId === snapshot.runId || balancedInputRecovery(snapshot, config)
-    || currentPendingRepairAdvice(snapshot)?.focusNextAction === true;
+    || currentPendingRepairAdvice(snapshot)?.focusNextAction === true || acceptanceOutputRepairFocused(snapshot, config);
   return scopedRepair && canRequestReasoningRepair(snapshot, config, config.tools)
     ? config.hostVerification?.workspaceScopePath : undefined;
 }
@@ -345,8 +346,12 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     if (edit && snapshot.reasoningStallRetry && snapshot.continuations > 0 && snapshot.continuations <= 2)
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
-    if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
-      ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file' || tool.name === 'read_command_output'))];
+    if (edits.length) {
+      const includeCommandLogs = !acceptanceOutputRepairFocused(snapshot, config);
+      return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
+        ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
+          || includeCommandLogs && tool.name === 'read_command_output'))];
+    }
   }
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
@@ -1289,6 +1294,8 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     updated.descendantUsage = addUsage(updated.descendantUsage, childBudget.usage);
     if (toolUsageIncomplete(result)) updated.diagnostics.descendantUsageIncomplete = true;
     updated.backgroundCommands = rememberCommand(updated, result, definition);
+    const outputRepair = observeCoveredAcceptanceOutput(updated, config, call, result);
+    if (outputRepair) updated.context = { ...updated.context, acceptanceOutputRepair: outputRepair };
     if (invalidatesBrowserObservation(result, config, updated)) updated.lastWebMutationToolCall = updated.usage.toolCalls;
     if (definition) {
       updated.unresolvedInteractionObservation = advanceInteractionObservation(updated.unresolvedInteractionObservation,

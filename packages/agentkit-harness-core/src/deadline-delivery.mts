@@ -7,6 +7,7 @@ import { webObservationDue, webVerificationOnly } from './task-policy.mjs';
 import { parseNativeJson } from './model-json.mjs';
 import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
+import { acceptanceOutputRepairFocused } from './acceptance-receipt-reuse.mjs';
 
 /** Retire only the original undispatched effect; no claim or port invocation. */
 export function wallBudgetStop(snapshot: RunSnapshot, intent: EffectIntent): CommitBatch {
@@ -154,10 +155,13 @@ function deliveryFeedbackMessages(snapshot: RunSnapshot, config: RunConfiguratio
 }
 /** Detached, countable model view. Canonical receipts and private replay remain immutable. */
 export function deliveryTaskMessages(snapshot: RunSnapshot, config: RunConfiguration, messages: Message[]): Message[] {
-  if (currentPendingRepairAdvice(snapshot)?.focusNextAction === true && config.hostVerification?.workspaceScopePath
+  const outputAlreadyCovered = acceptanceOutputRepairFocused(snapshot, config);
+  if (outputAlreadyCovered || currentPendingRepairAdvice(snapshot)?.focusNextAction === true && config.hostVerification?.workspaceScopePath
     && canRequestReasoningRepair(snapshot, config, config.tools)) return [...messages, {
     role: 'system', kind: 'host_request_guidance',
-    content: 'The host already has a failed acceptance receipt for this workspace revision. Use the available file tools to make the smallest scoped repair. If needed, read only the supporting source. Shell and delegation are unavailable for this step. The host will check the new revision after an edit.',
+    content: (outputAlreadyCovered ? 'The complete retained output for the failed command has already been read. '
+      + 'Use the recorded failure instead of reading the command log again. ' : '')
+      + 'The host already has a failed acceptance receipt for this workspace revision. Use the available file tools to make the smallest scoped repair. If needed, read only the supporting source. Shell and delegation are unavailable for this step. The host will check the new revision after an edit.',
   }];
   if (!wallDeliveryOnly(snapshot, config) || reviewPending(snapshot) || webObservationDue(snapshot, config)
     || webVerificationOnly(snapshot, config) || workspaceRepairInDeliveryWindow(snapshot, config)

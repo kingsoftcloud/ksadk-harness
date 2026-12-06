@@ -1,5 +1,6 @@
 import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult, WorkspaceObservation } from './contracts.mjs';
-import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import { canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import { parseNativeJson } from './model-json.mjs';
 import { WORKSPACE_CHANGE_CONTRACT } from './workspace-change.mjs';
 
 function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration, command: string) {
@@ -128,4 +129,59 @@ export function sameAcceptanceWorkspace(observed: WorkspaceObservation, result: 
   return observed.status === 'ok' && observed.changedPaths.length === 0
     && result.workspaceChangeObservation?.contract === WORKSPACE_CHANGE_CONTRACT
     && observed.revision === result.workspaceChangeObservation.revision;
+}
+
+function currentOutputRepair(snapshot: RunSnapshot) {
+  const recovery = snapshot.context.acceptanceOutputRepair;
+  return recovery && typeof recovery === 'object' && !Array.isArray(recovery)
+    && recovery.goalRevision === snapshot.goalRevision && recovery.workspaceRevision === snapshot.workspaceRevision
+    ? recovery : undefined;
+}
+
+export function acceptanceOutputRepairFocused(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return currentOutputRepair(snapshot)?.nextModelCall === snapshot.usage.modelCalls
+    && !!config.hostVerification?.workspaceScopePath && verifierConfirmsAcceptance(snapshot, config)
+    && canRequestReasoningRepair(snapshot, config, config.tools) && snapshot.backgroundCommands.every(row => row.notified);
+}
+
+/** A short, complete output already in this Run can answer two repeated reads
+ * without making the next repair depend on a third read of the same log. */
+export function observeCoveredAcceptanceOutput(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall, result: ToolResult) {
+  if (call.name !== 'read_command_output' || call.wireArgumentsInvalid || result.status !== 'ok') return undefined;
+  const command = workspaceAcceptanceCommand(snapshot, config), prior = currentOutputRepair(snapshot);
+  if (!command || prior?.nextModelCall !== undefined || !config.hostVerification?.workspaceScopePath
+    || !verifierConfirmsAcceptance(snapshot, config) || !canRequestReasoningRepair(snapshot, config, config.tools)
+    || snapshot.backgroundCommands.some(row => !row.notified)) return undefined;
+  const taskId = call.arguments.task_id, page = result.content;
+  if (typeof taskId !== 'string' || !snapshot.backgroundCommands.some(row => row.ref.taskId === taskId
+    && row.ref.sourceRunId === snapshot.runId)
+    || !page || typeof page !== 'object' || Array.isArray(page) || page.ok !== true || page.task_id !== taskId
+    || page.status !== 'failed' || page.evidence_incomplete !== false) return undefined;
+  const encoder = new TextEncoder();
+  const complete = snapshot.messages.some(message => {
+    if (message.history || message.role !== 'tool' || message.name !== 'run_command' || message.toolOutcome !== 'ok'
+      || message.content.length > 12_000) return false;
+    try {
+      const raw = parseNativeJson(message.content);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+      const output = raw.status === 'ok' ? raw.content : raw;
+      if (!output || typeof output !== 'object' || Array.isArray(output) || output.ok !== true
+        || output.task_id !== taskId || output.command !== command || output.status !== 'failed'
+        || output.backend !== 'sandbox/local_process' || output.evidence_incomplete !== false
+        || output.output_may_be_truncated !== false || output.output_budget != null
+        || typeof output.stdout !== 'string' || typeof output.stderr !== 'string') return false;
+      const observed = output.workspace_observation;
+      const stdoutBytes = encoder.encode(output.stdout).length, stderrBytes = encoder.encode(output.stderr).length;
+      return !!observed && typeof observed === 'object' && !Array.isArray(observed) && observed.status === 'captured'
+        && observed.revision === snapshot.workspaceRevision
+        && stdoutBytes + stderrBytes <= 4096 && output.stdout_cursor === stdoutBytes && output.stderr_cursor === stderrBytes
+        && typeof page.stdout_cursor === 'number' && Number.isSafeInteger(page.stdout_cursor)
+        && page.stdout_cursor >= 0 && page.stdout_cursor <= stdoutBytes
+        && typeof page.stderr_cursor === 'number' && Number.isSafeInteger(page.stderr_cursor)
+        && page.stderr_cursor >= 0 && page.stderr_cursor <= stderrBytes;
+    } catch { return false; }
+  });
+  if (!complete) return undefined;
+  return { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, taskId,
+    ...(prior?.taskId === taskId ? { nextModelCall: snapshot.usage.modelCalls } : {}) };
 }

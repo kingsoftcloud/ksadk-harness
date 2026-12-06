@@ -259,32 +259,42 @@ function workspaceFileMutation(name: string): boolean {
 
 function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
   digest: (value: unknown) => string): CommitBatch | null {
-  const active = snapshot.executionRoutingTakeover?.active;
+  const route = snapshot.executionRoutingTakeover, active = route?.active;
   if (snapshot.phase !== 'preparing_context' || active?.budgetRunId !== snapshot.runId
-    || active.startedModelCalls !== snapshot.usage.modelCalls || !active.compactionDigest
-    || snapshot.context.takeoverSourceRead === active.compactionDigest
+    || route?.pending || !active.compactionDigest
     || toolErrorStreakExhausted(snapshot) || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const firstRequest = active.startedModelCalls === snapshot.usage.modelCalls;
+  const finalRepair = (active.repairModelCalls ?? 0) > 0 && modelRoom(snapshot, config) === 1
+    && toolRoom(snapshot, config) >= 3 && !snapshot.preparedContext
+    && snapshot.workspaceObservationStatus === 'captured' && !snapshot.workspaceDirtySinceCheckpoint;
+  if (firstRequest ? snapshot.context.takeoverSourceRead === active.compactionDigest : !finalRepair) return null;
   const path = currentScopedRepairPath(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   if (!path || !namedRepairTarget(snapshot, path) || !reader) return null;
-  const call = focusedSourceCall(reader,
-    'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24), path, active.limits?.maxInputTokens);
+  // A prior edit invalidates the opening read. Spend a read-only tool call
+  // to ground the last available repair without rerunning the failed check.
+  const subject = firstRequest ? [snapshot.runId, active.compactionDigest, path]
+    : [snapshot.runId, active.compactionDigest, snapshot.goalRevision, snapshot.workspaceRevision, path];
+  const callId = (firstRequest ? 'takeover-source-' : 'takeover-repair-source-') + digest(subject).slice(0, 24);
+  if (!firstRequest && (snapshot.context.takeoverRepairSource === callId || recoveryEditPaths(snapshot).includes(path))) return null;
+  const call = focusedSourceCall(reader, callId, path, firstRequest ? active.limits?.maxInputTokens : 24_000);
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
-    context: { ...snapshot.context, takeoverSourceRead: active.compactionDigest,
-      takeoverSupportRead: active.compactionDigest,
+    context: { ...snapshot.context, ...(firstRequest ? { takeoverSourceRead: active.compactionDigest,
+      takeoverSupportRead: active.compactionDigest } : { takeoverRepairSource: callId }),
       recoveryRepairRead: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
         modelCalls: snapshot.usage.modelCalls, callIds: [call.callId], completeSource: true } },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
-  [{ kind: 'routing.takeover_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+  [{ kind: firstRequest ? 'routing.takeover_source_scheduled' : 'routing.takeover_repair_source_scheduled',
+    payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
-function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, inputLimit?: number): ToolCall {
+function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, readLimitChars?: number): ToolCall {
   const call: ToolCall = { callId, name: reader.name, arguments: { path } };
   const properties = reader.parameters.properties;
   if (!properties || typeof properties !== 'object' || Array.isArray(properties)
     || !Object.hasOwn(properties, 'include_line_numbers')) return call;
-  const maxChars = Math.min(inputLimit ?? 0, 24_000);
+  const maxChars = Math.min(readLimitChars ?? 0, 24_000);
   const plain = { ...call, arguments: { path, include_line_numbers: false,
     ...(maxChars > 20_000 && Object.hasOwn(properties, 'max_chars') ? { max_chars: maxChars } : {}) } };
   return toolInputRejection(reader, plain) ? call : plain;

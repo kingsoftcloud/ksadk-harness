@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
+import { routingConfiguration } from '../dist/execution-routing-takeover.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -1620,6 +1621,44 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
     limits: { contextWindow: 128000, maxInputTokens: 22000, maxOutputTokens: 8192, maxModelCalls: 6 } } } };
   const readerCall = plan(boundedTakeover, readable, { context: false, workspace: false, verification: false }, digest).snapshot.pendingTools[0];
   assert.deepEqual(readerCall.arguments, { path: 'module.js', include_line_numbers: false, max_chars: 22000 });
+
+  const lastRepair = { ...boundedTakeover, preparedContext: null, workspaceRevision: 'v2', checkpointWorkspaceRevision: 'v2',
+    verification: { ...boundedTakeover.verification, workspaceRevision: 'v2' }, workspaceObservationStatus: 'captured',
+    workspaceDirtySinceCheckpoint: false, workspaceModifiedPaths: ['module.js'],
+    usage: { ...boundedTakeover.usage, modelCalls: 9 }, context: { takeoverSourceRead: 'sealed-summary' },
+    executionRoutingTakeover: { active: { ...boundedTakeover.executionRoutingTakeover.active,
+      startedModelCalls: 3, repairModelCalls: 1 } } };
+  const effectiveConfig = routingConfiguration(lastRepair, readable);
+  const repairPlan = state => plan(state, effectiveConfig, { context: false, workspace: false, verification: false }, digest);
+  const refreshed = repairPlan(lastRepair);
+  assert.equal(refreshed.events[0].kind, 'routing.takeover_repair_source_scheduled');
+  const [repairRead] = refreshed.snapshot.pendingTools;
+  assert.notEqual(repairRead.callId, readerCall.callId);
+  assert.deepEqual(repairRead.arguments, { ...readerCall.arguments, max_chars: 24_000 });
+  assert.equal(refreshed.snapshot.usage.modelCalls, lastRepair.usage.modelCalls);
+  assert.deepEqual(refreshed.snapshot.verification, lastRepair.verification);
+  for (const incomplete of [false, true]) {
+    const currentReceipt = { ...receipt, callId: repairRead.callId, content: JSON.stringify({
+      ok: true, path: 'module.js', partial: incomplete, truncated: incomplete, content: 'export default 2;' }) };
+    const state = { ...refreshed.snapshot, phase: 'preparing_context', pendingTools: [],
+      messages: [...refreshed.snapshot.messages, currentReceipt] };
+    const catalog = modelToolCatalog(state, effectiveConfig);
+    if (incomplete) {
+      assert.ok(catalog.some(tool => tool.name === 'read_workspace_file'));
+    } else {
+      assert.deepEqual(catalog.map(tool => tool.name), ['edit_workspace_file']);
+      assert.deepEqual(catalog[0].parameters.properties.path.enum, ['module.js']);
+      const request = { ...state, usage: { ...state.usage, modelCalls: state.usage.modelCalls + 1 } };
+      assert.equal(reduceModel(request, proposed('module.js'), effectiveConfig, 0, 0, digest).phase, 'executing_tools');
+      assert.deepEqual(reduceModel(request, proposed('tests.js'), effectiveConfig, 0, 0, digest).pendingTools, []);
+    }
+    assert.ok(!repairPlan(state).events.some(event => event.kind === 'routing.takeover_repair_source_scheduled'));
+  }
+  for (const unavailable of [
+    { workspaceDirtySinceCheckpoint: true }, { usage: { ...lastRepair.usage, modelCalls: 8 } },
+    { verification: { ...lastRepair.verification, workspaceRevision: 'stale' } },
+  ]) assert.ok(!repairPlan({ ...lastRepair, ...unavailable }).events
+    .some(event => event.kind === 'routing.takeover_repair_source_scheduled'));
 
   const ready = { ...failed, ...admitted, pendingTools: [], messages: [...admitted.messages, receipt] };
   const reminder = { role: 'user', kind: 'todo_reminder', content: 'TodoWrite has not been used recently.' };

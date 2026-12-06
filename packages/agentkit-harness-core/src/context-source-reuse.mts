@@ -124,7 +124,8 @@ function terminalCommandOutput(message: Message, taskId: string, minimumLength =
   } catch { return null; }
 }
 
-function acceptanceTaskId(message: Message, call: ToolCall | undefined, command: string): string | null {
+function acceptanceTaskId(message: Message, call: ToolCall | undefined, command: string,
+  failedRevision?: string): string | null {
   if (message.role !== 'tool' || message.history || message.name !== 'run_command' || message.toolOutcome !== 'ok'
     || call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env
     || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') return null;
@@ -133,34 +134,31 @@ function acceptanceTaskId(message: Message, call: ToolCall | undefined, command:
     const result = object(raw) && raw.status === 'ok' ? raw.content : raw;
     return object(result) && result.command === command && result.backend === 'sandbox/local_process'
       && (result.status === 'completed' || result.status === 'failed') && result.evidence_incomplete === false
+      && (failedRevision === undefined || result.status === 'failed' && object(result.workspace_observation)
+        && result.workspace_observation.status === 'captured' && result.workspace_observation.revision === failedRevision)
       && Number.isSafeInteger(result.exit_code) && typeof result.task_id === 'string' && result.task_id ? result.task_id : null;
   } catch { return null; }
 }
 
-/** A scoped repair that just read the complete failed check can use that
- * receipt for its next action. Keep paging available for other work. */
-export function justReadFailedAcceptanceOutput(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+/** A scoped repair can reuse the complete output for its current failed check.
+ * A different revision or incomplete output can still be read. */
+export function failedAcceptanceOutputRead(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const command = workspaceAcceptanceCommand(snapshot, config);
-  if (!command || snapshot.backgroundCommands.some(item => !item.notified)) return false;
-  const last = snapshot.messages.slice().reverse()
-    .find(message => !message.history && (message.role === 'tool' || message.role === 'assistant'));
-  if (last?.role !== 'tool' || last.name !== 'read_command_output' || last.toolOutcome !== 'ok') return false;
+  if (!command || !snapshot.workspaceRevision || snapshot.backgroundCommands.some(item => !item.notified)) return false;
   const calls = new Map(snapshot.messages.filter(message => !message.history && message.role === 'assistant')
     .flatMap(message => (message.toolCalls ?? []).map(call => [call.callId, call] as const)));
-  const log = last.callId ? calls.get(last.callId) : undefined;
-  const task = log?.arguments.task_id;
-  if (log?.name !== 'read_command_output' || typeof task !== 'string'
-    || (log.arguments.stdout_cursor ?? 0) !== 0 || (log.arguments.stderr_cursor ?? 0) !== 0) return false;
-  if (!terminalCommandOutput(last, task, 0)) return false;
-  return snapshot.messages.some(message => {
-    if (message.name !== 'run_command' || !message.callId || message.content.length > 128_000
-      || acceptanceTaskId(message, calls.get(message.callId), command) !== task) return false;
-    try {
-      const raw = parseNativeJson(message.content);
-      const result = object(raw) && raw.status === 'ok' ? raw.content : raw;
-      return object(result) && result.status === 'failed' && object(result.workspace_observation)
-        && result.workspace_observation.status === 'captured' && result.workspace_observation.revision === snapshot.workspaceRevision;
-    } catch { return false; }
+  const checkedTasks = new Set<string>();
+  for (const message of snapshot.messages) {
+    if (message.name !== 'run_command' || !message.callId || message.content.length > 128_000) continue;
+    const task = acceptanceTaskId(message, calls.get(message.callId), command, snapshot.workspaceRevision);
+    if (task) checkedTasks.add(task);
+  }
+  return checkedTasks.size > 0 && snapshot.messages.some(message => {
+    if (message.role !== 'tool' || message.name !== 'read_command_output' || message.toolOutcome !== 'ok' || !message.callId) return false;
+    const log = calls.get(message.callId), task = log?.arguments.task_id;
+    return log?.name === 'read_command_output' && typeof task === 'string' && checkedTasks.has(task)
+      && (log.arguments.stdout_cursor ?? 0) === 0 && (log.arguments.stderr_cursor ?? 0) === 0
+      && terminalCommandOutput(message, task, 0) !== null;
   });
 }
 

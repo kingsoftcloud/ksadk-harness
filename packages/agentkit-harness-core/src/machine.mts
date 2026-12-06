@@ -24,7 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { hasCompletePagedWorkspaceSource, justReadFailedAcceptanceOutput, returnedToDefault } from './context-source-reuse.mjs';
+import { failedAcceptanceOutputRead, hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -348,7 +348,7 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
     if (edits.length) {
       const useRecordedCheck = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
-        && justReadFailedAcceptanceOutput(snapshot, config);
+        && failedAcceptanceOutputRead(snapshot, config);
       return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
         ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
           || !useRecordedCheck && tool.name === 'read_command_output'))];

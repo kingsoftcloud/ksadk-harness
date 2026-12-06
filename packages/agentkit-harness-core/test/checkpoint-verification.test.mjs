@@ -1339,6 +1339,21 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   const retryTools = modelToolCatalog(firstRetry, scoped);
   assert.deepEqual(retryTools.map(tool => tool.name), ['edit_workspace_file']);
   assert.deepEqual(retryTools[0].parameters.properties.path.enum, ['module.js']);
+  const page = (start, end, content) => {
+    const request = { name: 'read_workspace_file', callId: 'page-' + start,
+      arguments: { path: 'module.js', start_line: start, include_line_numbers: false } };
+    return [{ role: 'assistant', content: '', toolCalls: [request] },
+      { role: 'tool', name: request.name, callId: request.callId, toolOutcome: 'ok', content: JSON.stringify({
+        ok: true, path: 'module.js', read_range: { start, end }, total_lines: 2, partial: true,
+        source_sha256: 'a'.repeat(64), content,
+      }) }];
+  };
+  const partialTarget = { ...firstRetry, messages: [...firstRetry.messages, ...page(1, 1, 'const answer = 1;')] };
+  const partialTools = modelToolCatalog(partialTarget, scoped);
+  assert.deepEqual(partialTools.map(tool => tool.name), ['edit_workspace_file', 'read_workspace_file']);
+  assert.deepEqual(partialTools[0].parameters.properties.path.enum, ['module.js']);
+  const completeTarget = { ...partialTarget, messages: [...partialTarget.messages, ...page(2, 2, 'export default answer;')] };
+  assert.deepEqual(modelToolCatalog(completeTarget, scoped), retryTools);
   const afterSecondCutoff = { ...failed, continuations: 2, context: {} };
   const deniedDiagnostic = reduceModel(afterSecondCutoff, { ...call('run_command'),
     toolCalls: [{ name: 'run_command', callId: 'unavailable-diagnostic', arguments: { command: 'node diagnostic.js' } }] },

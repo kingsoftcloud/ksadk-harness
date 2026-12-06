@@ -44,6 +44,14 @@ function sourcePage(message: Message, call: ToolCall | undefined, path: string) 
 /** A planning hint from committed pages. The workspace port still verifies
  * the current file hash and edit authority before executing any mutation. */
 export function hasCompletePagedWorkspaceSource(messages: Message[], path: string): boolean {
+  return workspaceSourceCoverage(messages, path) === 'complete';
+}
+
+export function hasIncompletePagedWorkspaceSource(messages: Message[], path: string): boolean {
+  return workspaceSourceCoverage(messages, path) === 'incomplete';
+}
+
+function workspaceSourceCoverage(messages: Message[], path: string): 'complete' | 'incomplete' | null {
   const calls = new Map<string, ToolCall>();
   const pages = messages.flatMap(message => {
     if (message.role === 'assistant' && !message.history)
@@ -53,7 +61,8 @@ export function hasCompletePagedWorkspaceSource(messages: Message[], path: strin
     return page ? [page] : [];
   });
   const latest = pages.at(-1);
-  if (!latest || !latest.hash && !latest.stamp) return false;
+  if (!latest) return null;
+  if (!latest.hash && !latest.stamp) return latest.complete ? null : 'incomplete';
   const same = pages.filter(page => page.total === latest.total && (latest.hash ? page.hash === latest.hash
     : !page.hash && page.stamp === latest.stamp)).sort((left, right) => left.start - right.start || right.end - left.end);
   const lines: string[] = [];
@@ -63,11 +72,11 @@ export function hasCompletePagedWorkspaceSource(messages: Message[], path: strin
     if (page.start > lines.length + (lines.length && !latest.hash ? 0 : 1)) break;
     for (const [index, line] of page.lines.entries()) {
       const offset = page.start - 1 + index;
-      if (offset < lines.length && lines[offset] !== line) return false;
+      if (offset < lines.length && lines[offset] !== line) return 'incomplete';
       if (offset === lines.length) lines.push(line);
     }
   }
-  return lines.length === latest.total;
+  return lines.length === latest.total ? 'complete' : 'incomplete';
 }
 
 function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration, calls: ReadonlyMap<string, ToolCall>,

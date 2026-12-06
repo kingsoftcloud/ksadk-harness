@@ -24,7 +24,8 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { failedAcceptanceRepairEvidence, hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
+import { failedAcceptanceRepairEvidence, hasCompletePagedWorkspaceSource, hasIncompletePagedWorkspaceSource,
+  returnedToDefault } from './context-source-reuse.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -383,7 +384,14 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     const paths = retryPath ? [retryPath] : recoveryEditPaths(snapshot);
     if (paths.length) {
       const edit = admitted.find(tool => tool.name === 'edit_workspace_file');
-      if (edit) return [{ ...edit, parameters: workspacePathParameters(edit, paths) }];
+      if (edit) {
+        const scopedEdit = { ...edit, parameters: workspacePathParameters(edit, paths) };
+        if (retryPath && hasIncompletePagedWorkspaceSource(snapshot.messages, retryPath)) {
+          const reader = admitted.find(tool => tool.name === 'read_workspace_file' && tool.readOnly);
+          if (reader) return [scopedEdit, reader];
+        }
+        return [scopedEdit];
+      }
       const available = [...admitted, ...(submission ? [submission] : [])];
       return retryPath ? available.map(tool => workspaceFileMutation(tool.name)
         ? { ...tool, parameters: workspacePathParameters(tool, paths) } : tool) : available;

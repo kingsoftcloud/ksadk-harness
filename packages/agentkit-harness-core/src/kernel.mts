@@ -1122,11 +1122,11 @@ export class NativeKernel {
             { elapsedMs: this.elapsed(snapshot, settledAt) });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
           if (['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
-            const focusedAdvice = currentPendingRepairAdvice(snapshot)?.focusNextAction === true
-              && intent.payload.purpose === undefined && !intent.payload.finalizationOnly;
-            if (focusedAdvice || request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
-              const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
-              changes.context = context;
+            if (request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
+              if (currentPendingRepairAdvice(snapshot)?.focusNextAction !== true) {
+                const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
+                changes.context = context;
+              }
             } else if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)) {
               changes.context = { ...(changes.context ?? snapshot.context), reasoningRepairReviewedGoalRevision: snapshot.goalRevision };
             }
@@ -1255,6 +1255,10 @@ export class NativeKernel {
           const calls = intent.payload.calls as unknown as ToolCall[];
           const results = raw.results as unknown as ToolResult[];
           changes = stagePostHooks(snapshot, reduceTools(snapshot, results, calls, intent, configuration, this.digest, this.policies), configuration, calls, results);
+          if (changes.workspaceDirtySinceCheckpoint && currentPendingRepairAdvice(snapshot)?.focusNextAction === true) {
+            const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
+            changes.context = context;
+          }
           observeAcceptanceTiming(snapshot, configuration, changes, calls, results, this.monotonicNow() - started, this.digest);
           for (const [index, result] of results.entries()) if (result.browserIsolation
             && configuration.tools.find(tool => tool.name === calls[index]!.name)?.recoveryPolicy === 'ephemeral-browser/v1') {

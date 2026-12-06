@@ -808,9 +808,10 @@ test(`${partialTool ? 'Truncated tool arguments' : 'Reasoning-only cutoff'} reco
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
-for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']) {
+for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair', 'changed-repeated']) {
   test(`async scoped advice uses a freshly verified diagnostic (${scenario})`, async () => {
-    const repeatChangedDiagnostic = scenario === 'changed-repeated', immediate = scenario === 'immediate';
+    const repeatChangedDiagnostic = scenario === 'changed-repeated', readThenRepair = scenario === 'read-then-repair';
+    const immediate = scenario === 'immediate' || readThenRepair;
     const unchangedDiagnostic = scenario !== 'changed' && !repeatChangedDiagnostic;
     const passingRevision = repeatChangedDiagnostic ? 7 : 4;
     const verifierRef = 'engine.workspace-command-receipt';
@@ -826,7 +827,7 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
     });
     const store = new MemoryRunStore(), tested = [];
     let revision = 0, requests = 0, consultations = 0;
-    let retriedAdvice = false;
+    let retriedAdvice = false, inspected = false;
     let respond;
     const kernel = new NativeKernel({ store, owner: 'scoped-advisor', digest, ports: {
       workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
@@ -843,12 +844,18 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
         if (revision === 2) {
           assert.equal(store.load(scope, 'run').snapshot.context.pendingRepairAdvice?.focusNextAction, true);
           assert.ok(request.tools.every(tool => tool.name !== 'run_command'));
+          assert.ok(request.messages.some(message => message.content.includes('Shell and delegation are unavailable')));
         }
         if (immediate && revision === 2) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.context.pendingRepairAdvice.workspaceRevision, 'v2');
           assert.equal(state.context.reasoningRepairReviewedGoalRevision, undefined);
           assert.equal(request.reasoningActionRecovery, true);
+          if (readThenRepair && !inspected) {
+            inspected = true;
+            return { ...call('read_workspace_file'),
+              toolCalls: [{ callId: 'read-support', name: 'read_workspace_file', arguments: { path: 'support.js' } }] };
+          }
           if (!retriedAdvice) {
             retriedAdvice = true;
             return { ...finish(), kind: 'provider_retryable_error', failureKind: 'rate_limit', retryAfterMs: 0 };
@@ -900,6 +907,7 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
       events: store.events(scope, 'run').filter(event => event.kind.startsWith('routing.advisor')).map(event => event.payload) }));
     assert.equal(consultations, repeatChangedDiagnostic ? 2 : 1);
     assert.equal(retriedAdvice, immediate);
+    assert.equal(inspected, readThenRepair);
     assert.deepEqual(tested, Array.from({ length: passingRevision + 1 }, (_, index) => index));
     assert.deepEqual(result.executionRoutingAdvisor.consultations.map(entry => entry.status),
       repeatChangedDiagnostic ? ['unconfirmed', 'completed'] : [unchangedDiagnostic ? 'completed' : 'unconfirmed']);

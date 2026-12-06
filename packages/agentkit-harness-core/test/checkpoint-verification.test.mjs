@@ -1398,7 +1398,7 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   const recoveryTools = (...sources) => modelToolCatalog(afterSources(...sources), logScope).map(tool => tool.name);
   assert.ok(recoveryTools(fullSource('first-full')).includes('read_workspace_file'));
   assert.ok(recoveryTools(fullSource('first-full'), fullSource('new-content', 'b'.repeat(64))).includes('read_workspace_file'));
-  assert.deepEqual(recoveryTools(fullSource('first-full'), fullSource('same-content')), ['edit_workspace_file']);
+  assert.ok(recoveryTools(fullSource('first-full'), fullSource('same-content')).includes('read_workspace_file'));
   const unchangedAttempt = [
     { role: 'assistant', content: '', toolCalls: proposed('module.js').toolCalls },
     { role: 'tool', name: 'edit_workspace_file', callId: 'second', toolOutcome: 'ok',
@@ -1408,13 +1408,23 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
     fullSource('after-edit-attempt')).includes('read_workspace_file'));
   const beforeScopedEdit = afterSources(fullSource('first-full'), fullSource('same-content'));
   const openAiScope = { ...logScope, profile: { ...logScope.profile, providerFamily: 'openai-chat' } };
+  const supporting = reduceModel(beforeScopedEdit, read('support.js'), openAiScope, 0, 0, digest);
+  assert.equal(supporting.phase, 'executing_tools');
+  assert.equal(supporting.pendingTools[0].arguments.path, 'support.js');
+  const duplicate = reduceModel(beforeScopedEdit, read('module.js'), openAiScope, 0, 0, digest);
+  assert.equal(duplicate.phase, 'preparing_context');
+  assert.deepEqual(duplicate.pendingTools, []);
+  assert.equal(JSON.parse(duplicate.messages.at(-1).content).reason, 'repair_source_already_read');
+  const focusedEdit = { ...beforeScopedEdit, ...duplicate };
+  assert.deepEqual(modelToolCatalog(focusedEdit, openAiScope).map(tool => tool.name), ['edit_workspace_file']);
   const toolChoiceRejected = { ...finish(), kind: 'provider_terminal_error', text: '', failureDiagnostic: {
     contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat', phase: 'http-error', code: 'http_client', httpStatus: 400,
   } };
-  const fallback = reduceModel(beforeScopedEdit, toolChoiceRejected, openAiScope, 0, 0, digest);
+  const claimingFocusedEdit = { ...focusedEdit, usage: { ...focusedEdit.usage, modelCalls: focusedEdit.usage.modelCalls + 1 } };
+  const fallback = reduceModel(claimingFocusedEdit, toolChoiceRejected, openAiScope, 0, 0, digest);
   assert.equal(fallback.phase, 'preparing_context');
-  assert.equal(fallback.context.automaticRepairToolChoiceAt, beforeScopedEdit.usage.modelCalls);
-  const retry = { ...beforeScopedEdit, ...fallback, usage: { ...fallback.usage, modelCalls: fallback.usage.modelCalls + 1 } };
+  assert.equal(fallback.context.automaticRepairToolChoiceAt, claimingFocusedEdit.usage.modelCalls);
+  const retry = { ...claimingFocusedEdit, ...fallback, usage: { ...fallback.usage, modelCalls: fallback.usage.modelCalls + 1 } };
   assert.equal(reduceModel(retry, toolChoiceRejected, openAiScope, 0, 0, digest).phase, 'finalizing');
   assert.equal(logAvailable(withLog(logRead, logOutput, 'v1')), true);
   assert.equal(logAvailable(withLog(logRead, { ...logOutput, output_may_be_truncated: true })), true);

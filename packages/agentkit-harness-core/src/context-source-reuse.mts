@@ -175,7 +175,7 @@ export function failedAcceptanceRepairEvidence(snapshot: RunSnapshot, config: Ru
       completeReads = 0;
       continue;
     }
-    if (call.name !== 'read_workspace_file') continue;
+    if (call.name !== 'read_workspace_file' || message.toolOutcome !== 'ok') continue;
     const page = sourcePage(message, call, path);
     if (!page?.hash || page.hash !== hash) {
       hash = page?.hash ?? null;

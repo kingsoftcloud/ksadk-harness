@@ -197,6 +197,7 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
 
 export function recoveredEditRequired(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
   return config.profile.providerFamily === 'openai-chat' && snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+    && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls
     && tools.length === 1 && tools[0]?.name === 'edit_workspace_file';
 }
 function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
@@ -354,10 +355,15 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     if (edits.length) {
       const evidence = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
         ? failedAcceptanceRepairEvidence(snapshot, config, scopedRepairPath) : null;
-      if (edit && evidence?.repeatedSource) return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+      if (edit && evidence?.repeatedSource && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls)
+        return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+      const readers = tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
+        || !evidence?.outputRead && tool.name === 'read_command_output'));
       return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
-        ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
-          || !evidence?.outputRead && tool.name === 'read_command_output'))];
+        ...readers.map(tool => evidence?.repeatedSource && tool.name === 'read_workspace_file' ? {
+          ...tool, description: tool.description + ' The complete contents of ' + JSON.stringify(scopedRepairPath)
+            + ' are already available. Read a supporting file only if needed to explain the current failure.',
+        } : tool)];
     }
   }
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
@@ -910,6 +916,21 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
         : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
           ? recoveryEditPaths(beforeCall) : [];
+      if (scopedRepairPath && beforeCall.context.recoveredSourceRepairGoal === beforeCall.goalRevision
+        && beforeCall.context.repeatedRepairReadAt !== beforeCall.usage.modelCalls
+        && tools.some(tool => tool.name === 'edit_workspace_file' && !tool.readOnly)
+        && result.toolCalls.every(call => !call.wireArgumentsInvalid
+          && call.name === 'read_workspace_file' && call.arguments.path === scopedRepairPath)
+        && failedAcceptanceRepairEvidence(beforeCall, config, scopedRepairPath).repeatedSource) {
+        return { ...base, phase: 'preparing_context', pendingTools: [],
+          context: { ...beforeCall.context, repeatedRepairReadAt: snapshot.usage.modelCalls },
+          messages: [...snapshot.messages, { ...message, toolCalls: result.toolCalls }, ...result.toolCalls.map(call => ({
+            role: 'tool' as const, callId: call.callId, name: call.name, content: canonical({
+              status: 'not_dispatched', executed: false, reason: 'repair_source_already_read',
+              instruction: 'The complete source and failed check are already recorded. Use them for one scoped edit now.',
+            }),
+          }))] };
+      }
       if (paths.length && result.toolCalls.some(call => (call.name === 'edit_workspace_file'
         || scopedRepairPath && workspaceFileMutation(call.name)) && !paths.includes(String(call.arguments.path)))) {
         const errors = snapshot.modelErrors + 1;

@@ -11,7 +11,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending, workspaceRepairTarget } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -222,7 +222,7 @@ function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration
     || takeover?.budgetRunId === snapshot.runId || balancedInputRecovery(snapshot, config)
     || currentPendingRepairAdvice(snapshot)?.focusNextAction === true;
   return scopedRepair && canRequestReasoningRepair(snapshot, config, config.tools)
-    ? config.hostVerification?.workspaceScopePath : undefined;
+    ? workspaceRepairTarget(config) : undefined;
 }
 
 export function scopedDraftEditPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
@@ -1222,8 +1222,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
                 : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
+        const repairTarget = workspaceRepairTarget(config);
         const meteredScopedCutoff = config.outputRecoveryPolicy === 'response-boundary/v9' && reasoningOnlyCutoff(result, false)
-          && !!config.hostVerification?.workspaceScopePath && canRequestReasoningRepair(snapshot, config, config.tools);
+          && !!repairTarget && canRequestReasoningRepair(snapshot, config, config.tools);
         const previousWindow = snapshot.context.reasoningWindow;
         const route = meteredScopedCutoff || yieldedReasoning ? reasoningWindowRoute(snapshot, config, digest) : null;
         const previous = previousWindow && typeof previousWindow === 'object' && !Array.isArray(previousWindow)
@@ -1248,7 +1249,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
           ...(reasoningWindow || verifiedCutoffRepair || directActionPath ? { context: { ...(base.context ?? snapshot.context),
             ...(reasoningWindow ? { reasoningWindow } : {}),
-            ...(yieldedReasoning && config.hostVerification?.workspaceScopePath && canRequestReasoningRepair(snapshot, config, config.tools)
+            ...(yieldedReasoning && repairTarget && canRequestReasoningRepair(snapshot, config, config.tools)
               ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}),
             ...(verifiedCutoffRepair ? { verifiedCutoffRepair } : {}),
             ...(directActionPath ? { scopedActionRetry: {
@@ -1462,8 +1463,11 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
       && commandReceipt && typeof commandReceipt === 'object' && !Array.isArray(commandReceipt)
       && (commandReceipt.error_type === 'policy_denied' || (commandReceipt.executed === false
         && ['approval_unavailable', 'approval_rejected', 'policy_denied'].includes(String(commandReceipt.code))));
-    if (deniedCommand && boundExecutor && call.arguments.command !== config.hostVerification?.executorCommand)
+    if (deniedCommand && boundExecutor && call.arguments.command !== config.hostVerification?.executorCommand) {
+      if (updated.context.executorDiagnosticDeniedGoal !== snapshot.goalRevision)
+        updated.context.executorDiagnosticDeniedModelCalls = snapshot.usage.modelCalls;
       updated.context.executorDiagnosticDeniedGoal = snapshot.goalRevision;
+    }
     if (deniedCommand && commandReceipt.executed === false && typeof call.arguments.command === 'string'
       && !config.childOwnerBinding && !snapshot.executionRoutingTakeover?.active
       && !!config.hostVerification?.workspaceScopePath && snapshot.workspaceObservationStatus === 'captured'

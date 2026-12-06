@@ -22,7 +22,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
@@ -1969,25 +1969,31 @@ export class NativeKernel {
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);
-        const window = snapshot.context.reasoningWindow;
+        const observedWindow = snapshot.context.reasoningWindow;
+        const window = observedWindow && typeof observedWindow === 'object' && !Array.isArray(observedWindow)
+          && observedWindow.goalRevision === snapshot.goalRevision
+          && observedWindow.route === reasoningWindowRoute(snapshot, configuration, this.digest) ? observedWindow : undefined;
         // An observed full reasoning cutoff can also bound the immediate
         // continuation, provided another continuation is still available.
-        const firstReasoningRetry = snapshot.continuations === 1 && request.reasoningCutoffRetry
-          && configuration.profile.maxContinuations >= 2;
+        const firstReasoningRetry = snapshot.continuations === 1 && request.reasoningCutoffRetry;
+        // The executor has a shorter deadline than the parent. Its rejected
+        // diagnostic left the checked draft intact and a known repair to try.
+        const afterExecutorDenial = configuration.childOwnerBinding?.role === 'routemind-executor'
+          && configuration.limits.maxWallMs !== null && snapshot.context.executorDiagnosticDeniedGoal === snapshot.goalRevision
+          && snapshot.context.executorDiagnosticDeniedModelCalls === beforeCall.usage.modelCalls;
         if (!review && intent.payload.purpose === undefined && !request.finalizationOnly
           && configuration.outputRecoveryPolicy === 'response-boundary/v9' && request.profile.streaming !== false
           && (snapshot.continuations === 0 || firstReasoningRetry)
+          && configuration.profile.maxContinuations > snapshot.continuations
           && !request.scopedActionRetry && !request.advisedRepairRetry
           && modelRoom(snapshot, configuration) > 0
-          && window && typeof window === 'object' && !Array.isArray(window)
-          && window.goalRevision === snapshot.goalRevision && window.yieldedRevision !== snapshot.workspaceRevision
-          && window.route === reasoningWindowRoute(snapshot, configuration, this.digest)
-          && !!configuration.hostVerification?.workspaceScopePath && snapshot.workspaceObservationStatus === 'captured'
+          && (window || afterExecutorDenial) && window?.yieldedRevision !== snapshot.workspaceRevision
+          && !!workspaceRepairTarget(configuration) && snapshot.workspaceObservationStatus === 'captured'
           && !snapshot.workspaceDirtySinceCheckpoint && canRequestReasoningRepair(snapshot, configuration, request.tools)) {
           // Keep most of the available time for the next concrete action and its check.
           const limit = configuration.limits.maxWallMs;
           const thinkingWindow = limit === null
-            ? Math.floor(typeof window.sampleMs === 'number' ? window.sampleMs / 2 : 0)
+            ? Math.floor(typeof window?.sampleMs === 'number' ? window.sampleMs / 2 : 0)
             : Math.floor((limit - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration)) / 3);
           if (thinkingWindow >= 10_000) request.reasoningOnlyWindowMs = thinkingWindow;
         }

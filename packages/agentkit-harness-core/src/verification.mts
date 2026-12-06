@@ -36,6 +36,13 @@ function executorWorkspaceCommand(config: RunConfiguration): string | null {
     ? verifier.executorCommand ?? null : null;
 }
 
+export function workspaceRepairTarget(config: RunConfiguration): string | undefined {
+  const verifier = config.hostVerification;
+  if (!config.childOwnerBinding) return verifier?.workspaceScopePath;
+  return executorWorkspaceCommand(config) && verifier?.executorInitialEvidence === 'declared-scope/v1'
+    ? verifier.executorTarget : undefined;
+}
+
 export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
   if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null

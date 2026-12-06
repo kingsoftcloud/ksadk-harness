@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { routingConfiguration } from '../dist/execution-routing-takeover.mjs';
+import { transition } from '../dist/transitions.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -89,6 +90,82 @@ test('a denied diagnostic focuses a fixed-model repair on the current failed wor
     const unmodified = reduce({ ...state, pendingTools: [action] }, action, outcome);
     assert.ok(modelToolCatalog(unmodified, config).some(definition => definition.name === 'run_command'));
   }
+});
+
+test('an executor with a denied diagnostic preserves time for its scoped edit and check', async () => {
+  const verifierRef = 'engine.workspace-command-receipt', verifierVersion = '3';
+  const check = acceptance({ verifierRef, verifierVersion });
+  const parent = fixture().snapshot;
+  const { config, snapshot } = fixture({
+    childOwnerBinding: { contract: 'agentkit.native-child-owner/v1', deliveryMode: 'foreground', parent,
+      parentOperationKey: 'delegate', parentToolCallId: 'delegate-1', parentExecutionFence: 1,
+      childRequestDigest: digest('executor'), role: 'routemind-executor', maxModelCalls: 5, maxToolCalls: 10 },
+    hostVerification: { verifierRef, verifierVersion, bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, executorCommand: 'npm test', executorTarget: 'module.js',
+      executorInitialEvidence: 'declared-scope/v1' },
+    contract: { objective: 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [check] },
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    profile: { ...fixture().config.profile, providerFamily: 'openai-chat' },
+    limits: { maxWallMs: 120_000, finalizationReserveWallMs: 0, maxModelCalls: 5, maxToolCalls: 10 },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'read_workspace_file' }), tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false })],
+  });
+  const denied = { callId: 'diagnostic', name: 'run_command', arguments: { command: 'node diagnostic.cjs' } };
+  const before = { ...snapshot, activeElapsedMs: 60_000, usage: { ...snapshot.usage, modelCalls: 1 },
+    workspaceRevision: 'v0', workspaceObservationStatus: 'captured', checkpointWorkspaceRevision: 'v0',
+    verification: { status: 'failed', contractRevision: config.contract.revision, workspaceDependency: 'required',
+      workspaceRevision: 'v0', checks: [{ id: check.id, status: 'failed', repairable: true, verifierId: verifierRef,
+        verifierVersion, verificationMethod: 'deterministic', evidenceRefs: ['preflight-receipt'] }] }, pendingTools: [denied] };
+  const receipt = { status: 'error', content: { ok: false, error_type: 'policy_denied' } };
+  const admitted = { ...before, ...reduceTools(before, [receipt], [denied], { operationKey: 'denied' }, config, digest),
+    phase: 'preparing_context' };
+  const store = new MemoryRunStore();
+  store.create(config, snapshot);
+  const fixtureLease = store.acquire(scope, 'run', 'earlier-executor', 0, 1000);
+  store.commit(scope, 'run', fixtureLease, 1, snapshot.revision, transition(snapshot, admitted, []));
+  store.release(scope, 'run', fixtureLease);
+  let elapsed = 0, requests = 0, revision = 0;
+  const checked = [0];
+  const kernel = new NativeKernel({ store, owner: 'executor-repair-after-denial', digest, monotonicNow: () => elapsed, ports: {
+    workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; } },
+    model: { async generate(request) {
+      assert.ok(!request.tools.some(definition => definition.name === 'run_command'));
+      if (++requests === 1) {
+        assert.equal(request.reasoningOnlyWindowMs, 20_000);
+        elapsed += request.reasoningOnlyWindowMs;
+        return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
+          outputBoundary: 'no-visible-output/v1', usageReported: false, reasoningOutputObserved: 'provider-thinking/v1',
+          failureDiagnostic: { contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat',
+            phase: 'stream', code: 'reasoning_window_elapsed' } };
+      }
+      assert.equal(request.reasoningOnlyWindowMs, undefined);
+      const edit = request.tools.find(definition => definition.name === 'edit_workspace_file');
+      assert.deepEqual(edit.parameters.properties.path.enum, ['module.js']);
+      return { ...call('edit_workspace_file'),
+        toolCalls: [{ callId: 'repaired', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+    } },
+    tools: { async execute({ call: action }) {
+      if (action.name === 'edit_workspace_file') {
+        revision++;
+        return { status: 'ok', content: 'Edited', workspaceChangedPaths: ['module.js'] };
+      }
+      assert.deepEqual(action.arguments, { command: 'npm test' });
+      assert.ok(!checked.includes(revision));
+      checked.push(revision);
+      return { status: 'ok', content: { backend: 'sandbox/local_process', exit_code: 0, evidence_incomplete: false } };
+    } },
+    verification: { workspaceAcceptance: () => 'ready', async verify(request) {
+      const status = checked.includes(revision) ? 'passed' : 'not_run';
+      return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+        checks: [{ id: check.id, status, verifierId: verifierRef, verifierVersion, verificationMethod: 'deterministic',
+          repairable: status === 'not_run', safeSummary: 'Current check', evidenceRefs: ['revision-' + revision] }] });
+    } },
+  } });
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(result.outcome, 'verified', result.reason);
+  assert.equal(requests, 2);
+  assert.deepEqual(checked, [0, 1]);
 });
 
 test('automatic acceptance budgets use two distinct, confirmed revisions of the declared command', () => {

@@ -285,10 +285,14 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   if (windows) privateDirectory(realpathSync(stateDir));
   const startingUrl = new URL(model.baseUrl);
   const studioRolePath = /^\/agentkit\/models\/routemind-role%3A[a-zA-Z0-9._-]+\/v1$/i;
-  const customRoles = nativeChildRoles({ subAgents });
-  const leadership = customRoles.some(role => /^routemind-role:[a-zA-Z0-9._-]+\|/.test(role.modelProfileId ?? ''))
+  const isRouteMindRole = role => /^routemind-role:[a-zA-Z0-9._-]+\|/.test(role.modelProfileId ?? '');
+  const configuredRoles = nativeChildRoles({ subAgents });
+  const leadership = configuredRoles.some(isRouteMindRole)
     && defaultChildRoles && startingUrl.protocol === 'http:' && model.protocol === 'openai-chat'
     && ['127.0.0.1', '[::1]'].includes(startingUrl.hostname) && studioRolePath.test(startingUrl.pathname);
+  // A reopened Studio session can still have roles pinned from an Auto turn.
+  const customRoles = defaultChildRoles && !leadership
+    ? configuredRoles.filter(role => !isRouteMindRole(role)) : configuredRoles;
   const description = admitEngineModel(leadership ? { ...model, compatibilityRule: 'kspmas-gateway' } : model);
   const summaryDescription = summaryModel ? admitEngineModel(summaryModel) : description;
   invariant(!description.input.includes('image') || summaryDescription.input.includes('image'), 'engine_summary_model_images_unsupported');

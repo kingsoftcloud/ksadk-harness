@@ -1251,12 +1251,14 @@ test('Studio session roles add built-ins, stay private to their session and surv
   const token = 'studio-session-roles-fixture-token';
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const custom = [{ name: 'reviewer', instructions: 'Review evidence.', tools: ['read_workspace_file'], concurrentSafe: true }];
+  const routeMindExecutor = [{ name: 'routemind-executor', instructions: 'Implement the delegated plan.',
+    tools: ['read_workspace_file'], modelProfileId: 'routemind-role:executor|fixture-executor' }];
   const catalogs = [];
   let service, origin, id = 0;
   t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true }); });
-  async function start(studioChildRoles = true) {
-    service = createEngineService({ token, startup: { studioChildRoles, workspace, stateDir, scope, approval: 'deny',
-      model: { name: 'fixture', baseUrl: 'https://example.test/v1', apiKeyEnv: 'TEST_KEY' } },
+  async function start(baseUrl = 'https://example.test/v1') {
+    service = createEngineService({ token, startup: { studioChildRoles: true, workspace, stateDir, scope, approval: 'deny',
+      model: { name: 'fixture', protocol: 'openai-chat', baseUrl, apiKeyEnv: 'TEST_KEY' } },
     env: { TEST_KEY: 'fixture-value' }, fetchImpl: async (_url, options) => {
       const body = JSON.parse(options.body);
       const role = body.tools?.find(tool => tool.function?.name === 'native_delegate')?.function.parameters.properties.role;
@@ -1306,6 +1308,25 @@ test('Studio session roles add built-ins, stay private to their session and surv
   await start();
   await initialize('custom');
   await run('custom', 'after-restart', ['explore', 'general', 'reviewer']);
+  await service.close();
+  service = undefined;
+
+  const leadUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1';
+  await start(leadUrl);
+  assert.equal((await initialize('routed', { childRoles: routeMindExecutor })).error, undefined);
+  await run('routed', 'auto-turn', ['routemind-executor']);
+  await service.close();
+  service = undefined;
+
+  await start();
+  assert.equal((await initialize('routed')).error, undefined);
+  await run('routed', 'fixed-turn', ['explore', 'general']);
+  await service.close();
+  service = undefined;
+
+  await start(leadUrl);
+  assert.equal((await initialize('routed', { childRoles: routeMindExecutor })).error, undefined);
+  await run('routed', 'return-to-auto', ['routemind-executor']);
 });
 
 test('compaction uses its admitted provider and budget while task requests use the primary binding', async t => {

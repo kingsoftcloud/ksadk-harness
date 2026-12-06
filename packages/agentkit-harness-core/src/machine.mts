@@ -168,7 +168,8 @@ export function scopedInitialEditAfterCutoff(snapshot: RunSnapshot, config: RunC
 export function scopedActionRetry(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
   const retry = snapshot.context.scopedActionRetry;
   return !!retry && typeof retry === 'object' && !Array.isArray(retry) && retry.wireRejected !== true
-    && config.profile.providerFamily === 'openai-chat' && snapshot.continuations === 2
+    && retry.goalRevision === snapshot.goalRevision && retry.workspaceRevision === snapshot.workspaceRevision
+    && config.profile.providerFamily === 'openai-chat' && snapshot.continuations === (retry.continuation ?? 2)
     && tools.length === 1 && tools[0]?.name === 'edit_workspace_file' && !!scopedInitialEditAfterCutoff(snapshot, config);
 }
 
@@ -1054,6 +1055,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? scopedInitialEditAfterCutoff(snapshot, config) : null;
         const repeatRepairPath = focusedAction ? repeatInitialPath ?? currentScopedRepairPath(snapshot, config) : undefined;
         const executorTarget = !repeat && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
+        // Use the existing direct-action adapter after the first metered stall
+        // when the isolated executor already has everything needed to edit.
+        const earlyScopedAction = executorTarget && snapshot.continuations === 0
+          && config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+          && snapshot.context.executorInitialRead === snapshot.workspaceRevision
+          && config.profile.providerFamily === 'openai-chat' && config.profile.providerCompatibilityPolicy?.rule === 'kspmas-gateway'
+          && config.profile.thinkingMode === undefined && reasoningOnlyCutoff(result, false)
+          && result.usage.outputTokens === attemptedBudget && currentWorkspaceCheckNeedsRepair(snapshot, config);
+        const previousScopedAction = snapshot.context.scopedActionRetry;
+        const alreadyTried = previousScopedAction && typeof previousScopedAction === 'object' && !Array.isArray(previousScopedAction)
+          && previousScopedAction.continuation === 1 && previousScopedAction.goalRevision === snapshot.goalRevision
+          && previousScopedAction.workspaceRevision === snapshot.workspaceRevision;
+        const directActionPath = earlyScopedAction ? executorTarget : alreadyTried ? null : repeatInitialPath;
         const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
           kind: 'output_limit_reasoning_observation',
           content: repeatInitialPath ? 'Use the complete source already read from ' + JSON.stringify(repeatInitialPath)
@@ -1089,8 +1103,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           : undefined;
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
           ...(verifiedCutoffRepair ? { context: { ...(base.context ?? snapshot.context), verifiedCutoffRepair } } : {}),
-          ...(repeatInitialPath ? { context: { ...(base.context ?? snapshot.context), scopedActionRetry: {
-            goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: repeatInitialPath,
+          ...(directActionPath ? { context: { ...(base.context ?? snapshot.context), scopedActionRetry: {
+            goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: directActionPath,
+            ...(earlyScopedAction ? { continuation: 1 } : {}),
           } } } : {}) };
       }
       if (snapshot.continuations >= continuationLimit) {

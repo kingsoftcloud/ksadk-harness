@@ -1658,6 +1658,9 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, undefined, false, false, false, true, false, true],
   [true, false, false, false, undefined, false, false, false, false, false, 'reused'],
   [true, false, false, false, undefined, false, false, false, false, false, false, true],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-accepted'],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-rejected'],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-ignored'],
 ])
 test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence}, duplicateDelegate=${duplicateDelegate})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
@@ -1676,6 +1679,12 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   }
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const outsideScope = childFails === 'outsideScope';
+  const earlyAction = typeof initialEvidence === 'string' && initialEvidence.startsWith('early-');
+  function reasoningCutoff() {
+    const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
+    return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  }
   let childRunId, parentCalls = 0, childCalls = 0;
   let review, trimmedNarrative, patchPages = '';
   const write = n => ['write_workspace_file', { path: 'solution.cjs', content: source(n), overwrite: true }];
@@ -1702,7 +1711,18 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             }));
             assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
               ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
+            if (earlyAction) return reasoningCutoff();
             action = initialEvidence === 'reused' ? ['run_command', { command }] : write(42);
+          } else if (earlyAction) {
+            assert.ok(childCalls === 2 || childCalls === 3 && initialEvidence !== 'early-accepted');
+            assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.deepEqual(request.thinking, childCalls === 2 ? { type: 'disabled' } : undefined);
+            assert.equal(request.tool_choice, childCalls === 3 && initialEvidence === 'early-rejected' ? 'auto' : 'required');
+            if (childCalls === 2 && initialEvidence === 'early-ignored') return reasoningCutoff();
+            if (childCalls === 2 && initialEvidence === 'early-rejected')
+              return Response.json({ error: { message: 'Fixture gateway rejected the switch.' } }, { status: 400 });
+            action = ['edit_workspace_file', { path: 'solution.cjs', old_text: source(1), new_text: source(42) }];
           } else {
             assert.equal(initialEvidence, 'reused');
             assert.equal(childCalls, 2);
@@ -1727,9 +1747,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
             assert.ok(request.messages.some(message => message.content?.includes?.('1 !== 42')));
           }
-          const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
-            usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
-          return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+          return reasoningCutoff();
         } else if (cutoffSource && childCalls === (secondCutoff ? 4 : 3) || secondCutoff === 'rejected' && childCalls === 5) {
           const request = JSON.parse(options.body);
           assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
@@ -1861,7 +1879,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, initialEvidence === 'reused' ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
+    assert.equal(childCalls, earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
+      : initialEvidence === 'reused' ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
       : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
   } else if (outsideScope) {
     assert.equal(childCalls, 6);

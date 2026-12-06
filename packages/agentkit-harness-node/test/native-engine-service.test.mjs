@@ -1778,13 +1778,25 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           } else if (retryDraft) {
             assert.ok(request.messages.some(message => message.content?.includes?.('2 !== 42')));
             if (childCalls === 2) return Response.json({ error: { message: 'Provider rejected the first executor repair.' } }, { status: 400 });
-            assert.equal(childCalls, 3);
-            assert.ok(request.messages.some(message => {
-              if (message.role !== 'tool') return false;
-              const receipt = JSON.parse(message.content);
-              return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(2);
-            }));
-            action = write(42);
+            if (childCalls === 3) {
+              assert.ok(request.messages.some(message => {
+                if (message.role !== 'tool') return false;
+                const receipt = JSON.parse(message.content);
+                return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(2);
+              }));
+              action = ['run_command', { command: 'node diagnostic.cjs' }];
+            } else {
+              assert.equal(childCalls, 4);
+              const feedback = request.messages.findIndex(message => message.content?.includes?.(
+                'The isolated executor cannot run that diagnostic command.'));
+              assert.ok(feedback >= 3);
+              const [issued, denied, read] = request.messages.slice(feedback - 3, feedback);
+              assert.deepEqual(issued.tool_calls.map(call => call.function.name), ['run_command', 'read_workspace_file']);
+              assert.deepEqual([denied.tool_call_id, read.tool_call_id], issued.tool_calls.map(call => call.id));
+              assert.equal(JSON.parse(read.content).path, 'solution.cjs');
+              assert.ok(!request.tools.some(tool => tool.function.name === 'run_command'));
+              action = write(42);
+            }
           } else {
             assert.equal(initialEvidence, 'reused');
             assert.equal(childCalls, 2);
@@ -1918,6 +1930,9 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           content: 'Patch available.' };
       if (duplicateDelegate && action?.[0] === 'native_delegate')
         delta.tool_calls.push({ ...delta.tool_calls[0], index: 1, id: id + '-duplicate' });
+      if (retryDraft && child && childCalls === 3)
+        delta.tool_calls.push({ index: 1, type: 'function', id: id + '-read',
+          function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'solution.cjs' }) } });
       const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
         usage: { prompt_tokens: 10, completion_tokens: 5 } };
       return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -1941,8 +1956,9 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     const approval = runtime.pendingApproval(result, runtime.load('parent').configuration);
     if (approval.childRunId) childRunId = approval.childRunId;
     approvals.push(approval.tool);
+    const deniedDiagnostic = retryDraft && approval.tool === 'run_command' && approval.subject === 'node diagnostic.cjs';
     runtime.submit('parent', { commandId: 'approve-' + approvals.length, kind: 'submit_interaction',
-      payload: { interactionId: approval.interactionId, decision: 'allow' } });
+      payload: { interactionId: approval.interactionId, decision: deniedDiagnostic ? 'deny' : 'allow' } });
     result = await runtime.run('parent');
   }
   assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls,
@@ -1964,7 +1980,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, retryDraft ? 3 : earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
+    assert.equal(childCalls, retryDraft ? 4 : earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
       : initialEvidence === 'reused' || stalledHeaders ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
       : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
   } else if (outsideScope) {
@@ -1989,7 +2005,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
   assert.deepEqual(approvals, retryDraft ? [
-    'run_command', 'write_workspace_file', 'run_command', 'write_workspace_file', 'run_command', 'native_child_merge', 'run_command',
+    'run_command', 'write_workspace_file', 'run_command', 'run_command', 'write_workspace_file', 'run_command', 'native_child_merge', 'run_command',
   ] : failedBeforePatch ? ['run_command', 'write_workspace_file', 'run_command']
     : [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
     ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),

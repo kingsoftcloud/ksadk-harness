@@ -1439,9 +1439,6 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
         || call.name === TODO_WRITE && isTodoCall(config, call) && config.modelSurface?.verificationProjection === 'readable-evidence/v1'
         ? { toolOutcome: result.status } : {}),
       ...(definition?.contextRetention === 'persistent' ? { persistent: true } : {}) });
-    if (deniedDiagnostic) updated.messages.push({ role: 'user', kind: 'model_feedback',
-      content: 'The isolated executor cannot run that diagnostic command. Use permitted file reads or edits for the repair. '
-        + 'The host will run the declared acceptance command for the changed revision.' });
     if (updated.toolDiscovery && call.name === TOOL_SEARCH && result.status === 'ok'
       && result.content && typeof result.content === 'object' && !Array.isArray(result.content)) {
       const names = result.content.tool_names;
@@ -1478,7 +1475,17 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
       if (!previous) updated.artifactRefs.push(artifact);
     }
   }
-  return { pendingIntent: null, pendingTools: snapshot.pendingTools.slice(calls.length), usage: updated.usage,
+  const pendingTools = snapshot.pendingTools.slice(calls.length);
+  // A provider tool-call message must be followed by all of its receipts
+  // before an instruction can enter the transcript.
+  if (!pendingTools.length && updated.context.executorDiagnosticDeniedGoal === snapshot.goalRevision
+    && updated.context.executorDiagnosticFeedbackGoal !== snapshot.goalRevision) {
+    updated.context.executorDiagnosticFeedbackGoal = snapshot.goalRevision;
+    updated.messages.push({ role: 'user', kind: 'model_feedback',
+      content: 'The isolated executor cannot run that diagnostic command. Use permitted file reads or edits for the repair. '
+        + 'The host will run the declared acceptance command for the changed revision.' });
+  }
+  return { pendingIntent: null, pendingTools, usage: updated.usage,
     ...(updated.recoveryRetriesUsed !== snapshot.recoveryRetriesUsed ? { recoveryRetriesUsed: updated.recoveryRetriesUsed } : {}),
     ...(browserIsolated ? { preparedContext: updated.preparedContext, contextState: updated.contextState,
       candidate: updated.candidate, verification: updated.verification, finalText: updated.finalText } : {}),

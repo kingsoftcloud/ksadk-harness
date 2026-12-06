@@ -381,6 +381,7 @@ for (const protocol of ['openai-chat', 'openai-responses']) for (const streaming
 test('HTTP throttling preserves the reported token quota unit without copying the gateway body', async () => {
   for (const [message, expected] of [
     ['TPM (Tokens Per Minute) limit exceeded. PRIVATE_PROVIDER_BYTES', 'tokens_per_minute'],
+    ['模型服务返回 429（TPM）', 'tokens_per_minute'],
     ['RPM or TPM rate limit exceeded. PRIVATE_PROVIDER_BYTES', undefined],
     ['Too many requests. PRIVATE_PROVIDER_BYTES', undefined],
   ]) {

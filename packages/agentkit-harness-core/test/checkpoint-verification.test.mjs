@@ -853,7 +853,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'cutoff'], ['fixed', 'retry-crosses-reserve'], ['fixed', 'hard-deadline'], ['fixed', 'committed-repair-crosses-reserve'],
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
-  ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
+  ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
@@ -862,6 +862,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
+  const tokensPerMinute = scenario === 'balanced-input-limit-token-minute';
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection;
@@ -949,8 +950,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.deepEqual(receipts, [0, 1]);
         assert.ok(request.messages.some(message => message.callId === 'support-read'));
         return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit', retryAfterMs: 1,
-          failureDiagnostic: { contract: 'model-failure-diagnostic/v4', protocol: 'openai-chat', phase: 'http-error',
-            code: 'http_rate_limit', httpStatus: 429, gateway: { type: 'IPM Ratelimit' } } };
+          failureDiagnostic: { contract: tokensPerMinute ? 'model-failure-diagnostic/v5' : 'model-failure-diagnostic/v4',
+            protocol: 'openai-chat', phase: 'http-error', code: 'http_rate_limit', httpStatus: 429,
+            gateway: tokensPerMinute ? { rateLimitUnit: 'tokens_per_minute' } : { type: 'IPM Ratelimit' } } };
       }
       if (draftCutoff && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);

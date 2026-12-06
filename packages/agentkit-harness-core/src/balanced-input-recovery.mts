@@ -19,8 +19,9 @@ function recoveryPath(snapshot: RunSnapshot, config: RunConfiguration): string |
 export function beginBalancedInputRecovery(snapshot: RunSnapshot, config: RunConfiguration, result: ModelResult,
   digest: (value: unknown) => string): RunSnapshot['context'] | undefined {
   const counted = snapshot.preparedContext?.admission?.countedInputTokens;
+  const throttle = result.failureDiagnostic?.gateway;
   if (result.kind !== 'provider_retryable_error' || result.failureKind !== 'rate_limit'
-    || result.failureDiagnostic?.gateway?.type !== 'IPM Ratelimit' || !counted
+    || (throttle?.type !== 'IPM Ratelimit' && throttle?.rateLimitUnit !== 'tokens_per_minute') || !counted
     || balancedInputRecovery(snapshot, config) || !recoveryPath(snapshot, config)) return undefined;
   const revision = snapshot.workspaceRevision!;
   const sourceCallId = 'balanced-recovery-source-' + digest([snapshot.runId, snapshot.goalRevision, revision]).slice(0, 24);

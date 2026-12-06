@@ -1,4 +1,5 @@
 import type { Message, RunSnapshot, Usage, VerificationReport } from './contracts.mjs';
+import type { ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 
 export interface RoutingAdvisorEvidence {
@@ -68,11 +69,17 @@ export function routingAdvisorChecks(report: VerificationReport): RoutingAdvisor
     .slice(0, 4).map(check => ({ id: check.id, summary: check.safeSummary!.trim().slice(0, 900) }));
 }
 
+export function routingAdvisorInferenceStalled(evidence: ExecutionRoutingEvidence): boolean {
+  return evidence.pureCutoffsWithoutProgress >= 2
+    || evidence.pureCutoffsWithoutProgress === 1 && (evidence.failure?.failedEdits ?? 0) > 0;
+}
+
 export function routingAdvisorHasStalled(snapshot: RunSnapshot, diagnosticDigest: string): boolean {
   const routing = snapshot.executionRoutingEvidence;
   if (!routing || routing.goalRevision !== snapshot.goalRevision) return false;
   const diagnostic = routing.failure?.advisorDiagnostic;
-  return routing.pureCutoffsWithoutProgress >= 2 || diagnostic?.repeated === true && diagnostic.digest === diagnosticDigest;
+  return routing.pureCutoffsWithoutProgress >= 2 || diagnostic?.digest === diagnosticDigest
+    && (diagnostic.repeated || routingAdvisorInferenceStalled(routing));
 }
 
 export function routingConsultationEvidence(snapshot: RunSnapshot): RoutingAdvisorEvidence | null {
@@ -81,7 +88,7 @@ export function routingConsultationEvidence(snapshot: RunSnapshot): RoutingAdvis
   const report = snapshot.verification;
   // A stalled inference leaves the independently checked revision intact.
   // Waiting for another edit and failed check defeats advice at this boundary.
-  const stalledOnCurrentCheck = routing?.boundary === 'reasoning-cutoff' && routing.pureCutoffsWithoutProgress >= 2;
+  const stalledOnCurrentCheck = routing?.boundary === 'reasoning-cutoff' && routingAdvisorInferenceStalled(routing);
   if (!failure || report?.status !== 'failed' || routing.goalRevision !== snapshot.goalRevision
     || routing.boundary !== 'verification-failure' && !stalledOnCurrentCheck
     || snapshot.phase !== 'preparing_context' || snapshot.pendingIntent || snapshot.pendingInteraction

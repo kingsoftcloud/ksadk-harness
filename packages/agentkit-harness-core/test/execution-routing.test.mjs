@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
-import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
+import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from '../dist/execution-routing-advisor.mjs';
 import { requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -373,6 +373,29 @@ test('routing evidence distinguishes repeated diagnostics on distinct revisions 
   snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress = 2;
   assert.equal(routingAdvisorHasStalled(snapshot, 'current-check'), true);
   assert.equal(routingAdvisorHasStalled({ ...snapshot, goalRevision: snapshot.goalRevision + 1 }, repeated), false);
+});
+
+test('advice can use the latest check after both a failed edit and a reasoning cutoff', () => {
+  const { snapshot } = fixture();
+  const report = { status: 'failed', workspaceRevision: 'current', failureFingerprint: 'a-different-failure',
+    checks: [{ id: 'test', status: 'failed', verificationMethod: 'deterministic', repairable: true,
+      evidenceRefs: ['checked'], safeSummary: 'The scoped file has a syntax error.' }] };
+  const checks = routingAdvisorChecks(report), diagnostic = digest(checks);
+  const routing = { goalRevision: snapshot.goalRevision, boundary: 'reasoning-cutoff', operationKey: 'cutoff',
+    pureCutoffsWithoutProgress: 1, passedChecks: [], failure: { fingerprint: report.failureFingerprint,
+      workspaceRevision: 'current', failedEdits: 1, advisorDiagnostic: { digest: diagnostic, repeated: false } } };
+  const current = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'current', verification: report,
+    executionRoutingEvidence: routing };
+  assert.deepEqual(routingConsultationEvidence(current)?.checks, checks);
+  assert.equal(routingAdvisorHasStalled(current, diagnostic), true);
+  assert.equal(routingAdvisorHasStalled(current, 'earlier-diagnostic'), false);
+  const noFailedEdit = { ...current, executionRoutingEvidence: { ...routing, failure: { ...routing.failure, failedEdits: 0 } } };
+  assert.equal(routingConsultationEvidence(noFailedEdit), null);
+  assert.equal(routingAdvisorHasStalled(noFailedEdit, diagnostic), false);
+  assert.equal(routingConsultationEvidence({ ...current, workspaceRevision: 'unverified-edit' }), null);
+  assert.equal(routingConsultationEvidence({ ...current, verification: { ...report, status: 'passed' } }), null);
+  assert.equal(routingAdvisorHasStalled({ ...current, executionRoutingEvidence: { ...routing,
+    boundary: 'verification-failure' } }, diagnostic), true);
 });
 
 test('takeover recognizes a resolved preflight without permitting an unresolved or changed operation', async () => {

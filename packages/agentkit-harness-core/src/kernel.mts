@@ -26,7 +26,7 @@ import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewR
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
@@ -1836,7 +1836,7 @@ export class NativeKernel {
         && firstAdviceMs > 0 && firstAdviceMs <= MAX_ADVISOR_FIRST_ADVICE_MS
         ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length,
           modelCalls: batch.snapshot.usage.modelCalls, toolCalls: snapshot.usage.toolCalls,
-          beforeStalledRepair: routing.pureCutoffsWithoutProgress >= 2 } } : {}) };
+          beforeStalledRepair: routingAdvisorInferenceStalled(routing) } } : {}) };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
     const capture = (result: Exclude<PendingRoutingConsultation['result'], undefined>) => {

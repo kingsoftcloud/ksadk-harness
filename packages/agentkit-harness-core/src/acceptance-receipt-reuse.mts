@@ -1,5 +1,5 @@
 import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult, WorkspaceObservation } from './contracts.mjs';
-import { workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
 import { WORKSPACE_CHANGE_CONTRACT } from './workspace-change.mjs';
 
 function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration, command: string) {
@@ -34,7 +34,8 @@ export function acceptanceReuseCommand(snapshot: RunSnapshot, config: RunConfigu
 }
 
 /** Resolve only an original terminal command receipt cited by the current verifier. */
-export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, command: string): ToolResult | undefined {
+export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, command: string,
+  digest: (value: unknown) => string): ToolResult | undefined {
   const { snapshot, configuration } = record;
   const args = rootAcceptanceArguments(call, configuration, command);
   if (!args || acceptanceReuseCommand(snapshot, configuration, call) !== command) return;
@@ -46,6 +47,9 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
     && item.status === status);
   if (!check) return;
   const cited = new Set(check.evidenceRefs);
+  const initialCommandId = configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+    && snapshot.context.executorInitialRead === snapshot.workspaceRevision && args.timeout == null
+    ? workspaceAcceptanceCallId(snapshot, command, digest) : undefined;
   for (const event of record.events) {
     if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId || !cited.has(event.eventId)) continue;
     const operationKey = event.payload.operationKey;
@@ -53,7 +57,8 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
     const calls = original?.payload.calls as ToolCall[] | undefined;
     const previous = calls?.length === 1 ? calls[0] : undefined;
     const previousArgs = previous && rootAcceptanceArguments(previous, configuration, command);
-    if (!previous || !previousArgs || previous.callId === call.callId || previousArgs.timeout !== args.timeout) continue;
+    if (!previous || !previousArgs || previous.callId === call.callId
+      || previousArgs.timeout !== args.timeout && previous.callId !== initialCommandId) continue;
     const receipt = record.receipts.find(item => item.operationKey === operationKey && item.status === 'committed');
     const results = receipt?.result.results as ToolResult[] | undefined;
     const result = results?.length === 1 ? results[0] : undefined;

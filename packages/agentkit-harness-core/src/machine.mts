@@ -266,6 +266,30 @@ function planBalancedRecoverySource(snapshot: RunSnapshot, config: RunConfigurat
     [{ kind: 'context.balanced_recovery_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
+function initialExecutorEvidencePath(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+  const binding = config.hostVerification, owner = config.childOwnerBinding;
+  return binding?.executorInitialEvidence === 'declared-scope/v1' && binding.executorTarget
+    && owner?.role === 'routemind-executor' && owner.deliveryMode === 'foreground'
+    && snapshot.goalRevision === 0 && snapshot.usage.modelCalls === 0 && snapshot.workspaceRevision
+    && snapshot.workspaceObservationStatus === 'captured' && !snapshot.workspaceModifiedPaths.length
+    && !snapshot.planMode?.active && !snapshot.queuedGuidance.length && !snapshot.pendingGuidanceIds?.length
+    && !wallDeliveryOnly(snapshot, config) && boundWorkspaceReceiptDelivery(snapshot, config) ? binding.executorTarget : null;
+}
+
+function planInitialExecutorSource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string, path: string): CommitBatch | null {
+  if (snapshot.context.executorInitialRead !== undefined || toolRoom(snapshot, config) <= 1 || modelRoom(snapshot, config) <= 0) return null;
+  const reader = advertisedTools(snapshot, config, policies).find(tool => tool.name === 'read_workspace_file'
+    && tool.readOnly && tool.contextRole === 'workspace_read' && !(config.sourceReadPolicy && tool.sourceObservationPolicy));
+  if (!reader) return null;
+  const call = focusedSourceCall(reader, 'executor-source-' + digest([snapshot.runId, path]).slice(0, 24), path, 24_000);
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    context: { ...snapshot.context, executorInitialRead: snapshot.workspaceRevision },
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.executor_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
 export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration, policies = new NativePolicyRegistry()) {
   if (initialPlanPending(snapshot, config) || responseContinuationPending(snapshot, config)) return [];
   if (policies.forRun(config).review.reviewPending(snapshot)) return policies.forRun(config).review.deliveryReviewTools(snapshot, config);
@@ -534,6 +558,13 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       && !policies.forRun(config).review.reviewPending(snapshot)) {
       const remainingModelCalls = modelRoom(snapshot, config);
       const reserved = deadlineAcceptance !== null || remainingModelCalls <= config.limits.finalizationReserveModelCalls || wallDeliveryOnly(snapshot, config);
+      const initialPath = !deadlineAcceptance && initialExecutorEvidencePath(snapshot, config);
+      if (initialPath) {
+        const source = planInitialExecutorSource(snapshot, config, policies, digest, initialPath);
+        if (source) return source;
+      }
+      const initialCheck = !!initialPath && snapshot.context.executorInitialRead === snapshot.workspaceRevision
+        && snapshot.messages.some(message => completeWorkspaceSource(message, initialPath));
       // A reasoning-only response supplies no new observation. For a workspace
       // delivery, obtain the declared acceptance evidence before asking again.
       const repair = snapshot.context.repairAcceptancePending;
@@ -544,7 +575,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
           ? repair.toolCall === snapshot.usage.toolCalls : repair.modelCall === snapshot.usage.modelCalls)
         && (repair.beforeWorkspaceRevision === undefined || repair.beforeWorkspaceRevision !== snapshot.workspaceRevision);
       const recoveryCheck = config.outputRecoveryPolicy === 'response-boundary/v9'
-        && (snapshot.reasoningStallRetry || !!justRepaired || capabilities.workspaceAcceptance === 'merged_patch')
+        && (initialCheck || snapshot.reasoningStallRetry || !!justRepaired || capabilities.workspaceAcceptance === 'merged_patch')
         && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
         && workspaceReceiptDeliveryRequested(snapshot, config);
       const candidate = checkpointCandidate(snapshot, config, digest, reserved || recoveryCheck);
@@ -553,9 +584,16 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       const check = capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
         && (reserved || recoveryCheck || remainingModelCalls <= config.limits.verificationReserveModelCalls)
         && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
-      if (check) return transition(snapshot, { phase: 'executing_tools', pendingTools: [check], preparedContext: null,
-        messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [check] }] },
-      [{ kind: 'verification.command_scheduled', payload: { callId: check.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+      if (check) {
+        // Reserve the rest of the child window for editing and the final check.
+        const remainingMs = snapshot.executionBudgetObservation?.wallMsRemaining ?? config.limits.maxWallMs ?? 160_000;
+        const initialTimeout = Math.max(1, Math.min(20, Math.floor(remainingMs / 1_000 / 8)));
+        const call = initialCheck ? { ...check, arguments: { ...check.arguments, timeout: initialTimeout } } : check;
+        const definition = config.tools.find(tool => tool.name === call.name)!;
+        if (!toolInputRejection(definition, call)) return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+          messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+        [{ kind: 'verification.command_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+      }
       if (!deadlineAcceptance && remainingModelCalls <= 0 && workspaceReceiptRepairPending(snapshot, config)) {
         const reason = 'delivery_repair_budget_exhausted';
         return transition(snapshot, { phase: 'paused', resumePhase: 'preparing_context', reason, outcome: null },
@@ -1191,8 +1229,11 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     if (result.workspaceChangedPaths?.length || workspaceChangeUnobserved(result)) {
       updated.workspaceDirtySinceCheckpoint = true;
       updated.lastWorkspaceMutationToolCall = updated.usage.toolCalls;
+      const initialExecutorPatch = config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+        && snapshot.context.executorInitialRead === snapshot.workspaceRevision && result.workspaceChangedPaths?.length === 1
+        && result.workspaceChangedPaths[0] === config.hostVerification.executorTarget;
       if (config.outputRecoveryPolicy === 'response-boundary/v9' && result.status === 'ok'
-        && (call.name === 'edit_workspace_file' || call.name === 'write_workspace_file') && workspaceReceiptRepairPending(snapshot, config))
+        && workspaceFileMutation(call.name) && (initialExecutorPatch || workspaceReceiptRepairPending(snapshot, config)))
         updated.context = { ...updated.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: updated.usage.modelCalls } };
     }

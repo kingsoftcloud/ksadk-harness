@@ -194,7 +194,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
   const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name),
     ...(parentDeliveryReserve ? { readWorkspacePatch } : {}) });
-  function executorVerificationBinding(parentConfig, isolated, bindTarget = true) {
+  function executorVerificationBinding(parentConfig, isolated, { bindTarget = true, initialEvidence } = {}) {
     const goal = parentConfig.contract.objective;
     if (!isolated || !boundWorkspaceReceiptDelivery({ goal }, parentConfig)) return undefined;
     const targets = explicitRepairTargets(goal);
@@ -203,7 +203,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       || !executorCommand || executorCommand.trim() !== executorCommand || executorCommand.length > 1024) return undefined;
     return { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'], contextSourceId: null,
       bindingDigest: 'sha256:' + hash([parentConfig.hostVerification, executorCommand, targets[0], isolated.binding]), executorCommand,
-      ...(bindTarget ? { executorTarget: targets[0] } : {}) };
+      ...(bindTarget ? { executorTarget: targets[0] } : {}), ...(initialEvidence ? { executorInitialEvidence: initialEvidence } : {}) };
   }
   function executorVerifier(parentConfig, workspace, isolated, binding) {
     const target = explicitRepairTargets(parentConfig.contract.objective)[0];
@@ -311,8 +311,11 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       const parent = parentDeliveryReserve && role.name === 'routemind-executor' && foreground
         && args.continuation_of === undefined && !output && !contract.acceptance?.length && available.commandResource
         && bound.tools.some(tool => tool.name === 'run_command') ? store.authority(request.parent.scope, request.parent.runId) : null;
+      const explicitScope = parent && /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+)/im.test(parent.snapshot.goal);
       const executorBinding = parent && parent.snapshot.goal === parent.configuration.contract.objective
-        ? executorVerificationBinding(parent.configuration, isolated) : undefined;
+        ? executorVerificationBinding(parent.configuration, isolated, {
+          initialEvidence: explicitScope && outputRecoveryPolicy === 'response-boundary/v9' ? 'declared-scope/v1' : undefined,
+        }) : undefined;
       if (executorBinding) contract.acceptance = [{ id: 'verify-executor-workspace', required: true,
         verifierRef: executorBinding.verifierRef, verifierVersion: executorBinding.verifierVersion,
         verificationMethod: 'deterministic', description: 'Run the original required check on the isolated implementation.' }];
@@ -419,7 +422,10 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       invariant(!bound?.isolatedWrite || configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
       const executorBinding = configuration.hostVerification?.executorCommand
-        ? executorVerificationBinding(parent.configuration, isolated, configuration.hostVerification.executorTarget !== undefined) : undefined;
+        ? executorVerificationBinding(parent.configuration, isolated, {
+          bindTarget: configuration.hostVerification.executorTarget !== undefined,
+          initialEvidence: configuration.hostVerification.executorInitialEvidence,
+        }) : undefined;
       invariant(!configuration.hostVerification?.executorCommand
         || canonical(executorBinding ?? null) === canonical(configuration.hostVerification),
         'studio_native_executor_verification_binding_changed');

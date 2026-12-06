@@ -1896,7 +1896,7 @@ export class NativeKernel {
           if (calls.length === 1 && !intent.payload.interaction && definition.workspaceChangePolicy === 'observed-command/v1'
             && this.ports.workspace) {
             const command = acceptanceReuseCommand(snapshot, configuration, call);
-            const reuse = command && acceptanceReceiptToReuse(this.store.load(snapshot.scope, snapshot.runId), call, command);
+            const reuse = command && acceptanceReceiptToReuse(this.store.load(snapshot.scope, snapshot.runId), call, command, this.digest);
             if (reuse) {
               const current = await this.ports.workspace.observe(context).catch(() => null);
               context.signal.throwIfAborted();

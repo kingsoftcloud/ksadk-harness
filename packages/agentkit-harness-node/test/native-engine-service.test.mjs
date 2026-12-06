@@ -1644,7 +1644,7 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch, initialEvidence] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
   [false, false, true, false], [false, false, 'outsideScope', false], [true, false, false, true],
   [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
@@ -1654,8 +1654,11 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, 'solution.cjs', false, false, 'rejected'],
   [true, false, false, false, 'solution.cjs', false, false, false, true],
   [true, false, false, false, undefined, false, false, false, false, true],
+  [true, false, false, false, undefined, false, false, false, false, true, true],
+  [true, false, false, false, undefined, false, false, false, true, false, true],
+  [true, false, false, false, undefined, false, false, false, false, false, 'reused'],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1687,7 +1690,25 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       const child = url.includes('%3Aexecutor/');
       let action;
       if (child) {
-        if (++childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs',
+        childCalls++;
+        if (initialEvidence) {
+          const request = JSON.parse(options.body);
+          if (childCalls === 1) {
+            assert.ok(request.messages.some(message => {
+              if (message.role !== 'tool') return false;
+              const receipt = JSON.parse(message.content);
+              return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(1);
+            }));
+            assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
+              ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
+            action = initialEvidence === 'reused' ? ['run_command', { command }] : write(42);
+          } else {
+            assert.equal(initialEvidence, 'reused');
+            assert.equal(childCalls, 2);
+            assert.ok(request.messages.some(message => message.content?.includes?.('workspace_acceptance_receipt_reused')));
+            action = write(42);
+          }
+        } else if (childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs',
           ...(largePatch ? { max_chars: 60_000, include_line_numbers: false } : {}) }];
         else if (outsideScope) {
           action = [write(42), ['write_workspace_file', { path: 'extra.txt', content: 'outside scope' }],
@@ -1809,7 +1830,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
         status, reason: receipt ? 'acceptance_command_' + status : 'acceptance_command_not_observed', safeSummary: status, evidenceRefs: receipt ? [receipt.eventId] : [] };
     } });
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
-  runtime.start({ runId: 'parent', objective: 'Fix solution.cjs.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+  const goal = initialEvidence ? 'Only modify solution.cjs.' : 'Fix solution.cjs.';
+  runtime.start({ runId: 'parent', objective: goal + '\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
     durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
       verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null } });
   let result = await runtime.run('parent');
@@ -1836,7 +1858,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, secondCutoff === 'rejected' ? 5 : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
+    assert.equal(childCalls, initialEvidence === 'reused' ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
+      : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
   } else if (outsideScope) {
     assert.equal(childCalls, 6);
     assert.equal(existsSync(join(workspace, 'extra.txt')), false);
@@ -1850,7 +1873,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, [...(cutoffSource ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
+  assert.deepEqual(approvals, [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
     ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),

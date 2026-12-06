@@ -329,6 +329,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     invariant(target === undefined || !!verifier.executorCommand && typeof target === 'string'
       && target.length <= 1024 && !target.includes('\\') && !/[\u0000-\u001f]/.test(target)
       && target.split('/').every(part => part && part !== '.' && part !== '..'), 'invalid_executor_target');
+    invariant(verifier.executorInitialEvidence === undefined || verifier.executorInitialEvidence === 'declared-scope/v1'
+      && typeof target === 'string' && !!verifier.executorCommand, 'invalid_executor_initial_evidence');
     const scopePath = verifier.workspaceScopePath;
     invariant(scopePath === undefined || verifier.verifierRef === 'engine.workspace-command-receipt'
       && ['1', '2'].includes(verifier.verifierVersion) && typeof scopePath === 'string' && scopePath.length <= 1024

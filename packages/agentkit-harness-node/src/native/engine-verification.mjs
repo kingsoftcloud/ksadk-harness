@@ -275,7 +275,9 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const scopedPatch = snapshot.workspaceModifiedPaths.length === 1 && currentRevision && verifyScope(path, workspaceRevision);
       // After a cutoff, a delegated repair may need to observe the failure on
       // its starting revision before it can produce the first scoped patch.
-      const baseline = candidate.purpose === 'checkpoint' && snapshot.reasoningStallRetry && snapshot.continuations === 1
+      const initial = binding.executorInitialEvidence === 'declared-scope/v1' && snapshot.usage.modelCalls === 0
+        && snapshot.context.executorInitialRead === workspaceRevision;
+      const baseline = candidate.purpose === 'checkpoint' && (initial || snapshot.reasoningStallRetry && snapshot.continuations === 1)
         && typeof binding.executorTarget === 'string' && snapshot.workspaceModifiedPaths.length === 0 && currentRevision;
       const passed = receipt?.exit_code === 0 && scopedPatch;
       const failed = receipt != null && receipt.exit_code !== 0;

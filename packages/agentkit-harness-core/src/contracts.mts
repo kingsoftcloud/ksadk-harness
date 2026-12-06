@@ -156,6 +156,7 @@ export interface HostVerificationBinding {
   evidenceTools: string[]; contextSourceId: string | null;
   executorCommand?: string;
   executorTarget?: string;
+  executorInitialEvidence?: 'declared-scope/v1';
   workspaceScopePath?: string;
 }
 export interface TaskContract {

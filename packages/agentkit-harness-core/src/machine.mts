@@ -1,4 +1,5 @@
-import { advanceBalancedInputRecovery, balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery, scopedEditToolChoice } from './balanced-input-recovery.mjs';
+import { advanceBalancedInputRecovery, balancedInputRecovery, balancedRepairToolChoice, beginBalancedInputRecovery,
+  markBalancedDraftFollowup, scopedEditToolChoice } from './balanced-input-recovery.mjs';
 import { emptyUsage } from './contracts.mjs';
 import { advanceDirectoryProgress } from './directory-progress.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Message, ModelResult, ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, Usage } from './contracts.mjs';
@@ -1147,7 +1148,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         messages: [...snapshot.messages, { role: 'user', kind: 'response_continuation_feedback',
           content: 'No visible continuation was returned. The interrupted text response is still pending. Return only its missing text suffix.' }] };
       const next = continuation();
+      const draftFollowup = next.mode === 'task_resume' && result.outputBoundary === 'assistant-text/v1'
+        && result.text.trim() && !result.toolCalls.length
+        ? markBalancedDraftFollowup({ ...snapshot, context: base.context ?? snapshot.context }, config) : undefined;
       return { ...base, phase: 'preparing_context', continuations: snapshot.continuations + 1,
+        ...(draftFollowup ? { context: draftFollowup } : {}),
         ...(scopedToolRecovery && next.mode !== 'suffix' ? { reasoningStallRetry: true } : {}), messages: next.messages };
     }
     case 'context_overflow':

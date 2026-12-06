@@ -702,6 +702,8 @@ export interface ModelRequest extends PortContext {
   reasoningActionRecovery?: true;
   /** The first workspace repair request immediately after a reasoning cutoff. */
   reasoningCutoffRetry?: true;
+  /** First repair using matching advisor evidence after repeated reasoning cutoffs. */
+  advisedRepairRetry?: true;
   /** Second scoped attempt after another reasoning-only cutoff. */
   scopedActionRetry?: true;
   purpose?: 'task' | 'compaction' | 'delivery_review';

@@ -541,6 +541,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
   test(`a calibrated advisor can join the next repair at a verified boundary (${response})`, { timeout: 3000 }, async () => {
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
+      outputRecoveryPolicy: 'response-boundary/v9',
       contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
         acceptance: [acceptance({ verifierRef })] },
       hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
@@ -565,6 +566,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
         } } };
     const store = new MemoryRunStore();
     const observed = [];
+    const adviceRetries = [];
     const applies = response === 'after-read' || response === 'rejected-tool' || response === 'stalled-before-repair';
     let answer;
     let calls = 0, revision = 'v1', checked = false, sent = false;
@@ -592,6 +594,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
         async countText() { return 100; }, async countRequest() { return 100; } } },
       model: { async generate(request) {
         const hasAdvice = request.messages.some(message => message.kind === 'routing_advisor_observation');
+        if (request.advisedRepairRetry) adviceRetries.push(calls + 1);
         if (++calls === 1) {
           if (stalled) {
             assert.equal(hasAdvice, applies);
@@ -641,6 +644,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
     store.release(scope, 'run', lease);
     const final = await kernel.runUntilIdle(scope, 'run');
     assert.equal(final.outcome, 'verified');
+    assert.deepEqual(adviceRetries, response === 'stalled-before-repair' ? [1] : []);
     assert.deepEqual(observed, ['consult', ...(stalled || response === 'rejected-tool' ? [] : ['read_workspace_file']),
       'edit_workspace_file', 'run_command']);
     assert.equal(final.executionRoutingAdvisor.consultations[0].status, applies ? 'completed' : 'unconfirmed');

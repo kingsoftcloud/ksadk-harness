@@ -212,7 +212,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       try { return !!fileWorkspaces.files.inspectTextChange(isolated.workspace, path, revision, false); } catch { return false; }
     } });
   }
-  function inspectChildPatch(parent, child) {
+  function inspectChildCheck(parent, child, path) {
     const { snapshot, configuration } = child;
     const { role, deliveryMode } = configuration.childOwnerBinding;
     const run = parent.snapshot, parentConfig = parent.configuration;
@@ -223,18 +223,41 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         && tool.approvalPolicy === undefined && !tool.hostApprovalRequired)
       || allowed !== null && !allowed.includes('read_workspace_file')
       || store.sessionHead(snapshot.scope, snapshot.sessionId)?.runId !== snapshot.runId
-      || snapshot.workspaceModifiedPaths.length !== 1 || run.workspaceModifiedPaths.length) return null;
-    const path = snapshot.workspaceModifiedPaths[0];
-    if (!namedRepairTarget(run, path)) return null;
+      || run.workspaceModifiedPaths.length || !namedRepairTarget(run, path)) return null;
     const expectedBinding = configuration.hostRecoveryBinding?.childWorkspace;
     if (!expectedBinding) return null;
     try {
       const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
       const receipt = observedExecutorCommand(child, routedLeadCommand(run.goal), bound.root);
-      if (!receipt) return null;
-      const change = fileWorkspaces.files.inspectTextChange(bound.workspace, path, snapshot.workspaceRevision);
-      return change ? { path, receipt, change } : null;
+      return receipt ? { bound, receipt } : null;
     } catch { return null; }
+  }
+  function inspectChildPatch(parent, child) {
+    const { snapshot } = child;
+    if (snapshot.workspaceModifiedPaths.length !== 1) return null;
+    const [path] = snapshot.workspaceModifiedPaths;
+    const check = inspectChildCheck(parent, child, path);
+    if (!check) return null;
+    try {
+      const change = fileWorkspaces.files.inspectTextChange(check.bound.workspace, path, snapshot.workspaceRevision);
+      return change ? { path, receipt: check.receipt, change } : null;
+    } catch { return null; }
+  }
+  function reviewChildBaseline(parent, child) {
+    const { snapshot, configuration } = child, run = parent.snapshot;
+    const binding = configuration.hostVerification;
+    if (binding?.executorInitialEvidence !== 'declared-scope/v1' || snapshot.workspaceModifiedPaths.length
+      || snapshot.workspaceObservationStatus !== 'captured' || run.workspaceObservationStatus !== 'captured'
+      || snapshot.workspaceDirtySinceCheckpoint || run.workspaceDirtySinceCheckpoint
+      || !snapshot.workspaceRevision || run.workspaceRevision !== snapshot.workspaceRevision
+      || snapshot.verification?.status !== 'failed' || snapshot.verification.workspaceRevision !== snapshot.workspaceRevision) return null;
+    const path = binding.executorTarget;
+    const check = inspectChildCheck(parent, child, path);
+    if (!check || check.bound.workspace.baseRevision !== snapshot.workspaceRevision
+      || check.receipt.exit_code === 0 || check.receipt.timed_out) return null;
+    return { path, child_check: check.receipt,
+      instruction: 'The declared check failed on the same recorded starting revision before the child made changes. '
+        + 'Use these diagnostics to guide the parent repair. Verify the changed parent workspace for delivery.' };
   }
   // Leave room for the child identity and acceptance receipt in the observation.
   const inlinePatch = diff => diff && canonical(diff).length <= 6_000;
@@ -267,7 +290,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         digest: hash(patch.change.diff), diff: patch.change.diff } : null;
   }
   const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store, parentDeliveryReserve,
-    ...(parentDeliveryReserve ? { reviewChild } : {}),
+    ...(parentDeliveryReserve ? { reviewChild, reviewChildBaseline } : {}),
     ...(childCapabilityPolicy ? { admitRequirements: args => admitChildCapabilities(
       [...bindings].map(([role, bound]) => ({ role, tools: bound.tools.map(tool => tool.name).sort() })), args.role, args.required_tools) } : {}),
     ...(childAllocationPolicy ? { childAllocationPolicy } : {}),

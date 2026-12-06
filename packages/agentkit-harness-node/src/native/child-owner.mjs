@@ -33,7 +33,7 @@ async function observeWhileLive(operation, signal) {
  * Host bindings; they provide already admitted models/tools/workspaces, never
  * an environment/profile fallback. This service does not advertise model tools.
  */
-export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve, reviewChild,
+export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve, reviewChild, reviewChildBaseline,
   childAllocationPolicy, admitRequirements, detachSignal, owner = `native-children-${randomUUID()}` }) {
   const parentScope = copy(scope), entries = new Map();
   scopeKey(parentScope);
@@ -190,14 +190,15 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
     check(terminal(record.snapshot.phase) && record.snapshot.phase !== 'interrupted' && !unsafeReceipt(record), 'child_receipt_unavailable');
     const parent = store.load(record.configuration.childOwnerBinding.parent.scope, record.configuration.childOwnerBinding.parent.runId);
     const review = reviewChild?.(parent, record);
+    const baseline = !review && reviewChildBaseline?.(parent, record);
     let content = {
       child_run_id: record.snapshot.runId, status: record.snapshot.phase, outcome: record.snapshot.outcome,
       reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' };
-    if (review) {
-      const reviewed = { ...content, workspace_review: review };
+    if (review || baseline) {
+      const reviewed = { ...content, ...(review ? { workspace_review: review } : { workspace_baseline: baseline }) };
       if (canonical(reviewed).length <= 8192) content = reviewed;
       else {
-        // The isolated diff is the review input. The complete prose result still lives in the child journal.
+        // The verified evidence fits before the optional prose from the child journal.
         const compact = { ...reviewed, result: '', result_truncated: true };
         if (canonical(compact).length <= 8192) content = compact;
       }

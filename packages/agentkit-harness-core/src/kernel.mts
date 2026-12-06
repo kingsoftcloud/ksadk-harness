@@ -89,7 +89,7 @@ type PendingRoutingConsultation = {
   evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
   revalidationDigest?: string;
   controller: AbortController;
-  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number; beforeStalledRepair: boolean };
+  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number; beforeStalledRepair: boolean; waited?: true };
   waitingForAdvice?: true;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
@@ -611,9 +611,9 @@ export class NativeKernel {
           continue;
         }
         const adviceWait = advisory.pending && this.advisorJoinWait(snapshot, config, advisory.pending);
-        if (adviceWait && advisory.pending) {
+        if (adviceWait && advisory.pending?.firstAdvice) {
           const pending = advisory.pending;
-          delete pending.firstAdvice;
+          advisory.pending.firstAdvice.waited = true;
           pending.waitingForAdvice = true;
           try { await this.waitForRunWake(key, adviceWait, controller.signal); }
           finally { delete pending.waitingForAdvice; }
@@ -1725,6 +1725,7 @@ export class NativeKernel {
         ...(pending?.revalidationDigest ? { context: { ...snapshot.context, pendingRepairAdvice: {
           goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
           fingerprint: pending.evidence.fingerprint, messageDigest: this.digest(message.content), focusNextAction: true,
+          ...(sameSubject && pending.firstAdvice?.beforeStalledRepair ? { repairAtModelCall: snapshot.usage.modelCalls } : {}),
         } } } : {}) } : {}),
     }, [{ kind: advice ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: {
       modelId: outstanding.modelId,
@@ -1746,7 +1747,7 @@ export class NativeKernel {
    * stalled repeatedly. Join only at a matching verified repair boundary. */
   private advisorJoinWait(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
     const firstAdvice = pending.firstAdvice;
-    if (!firstAdvice || pending.result !== undefined || snapshot.phase !== 'preparing_context'
+    if (!firstAdvice || firstAdvice.waited || pending.result !== undefined || snapshot.phase !== 'preparing_context'
       || snapshot.pendingIntent || snapshot.pendingTools.length || snapshot.pendingInteraction
       || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length || deadlineAcceptanceReason(snapshot)
       || snapshot.usage.modelCalls <= firstAdvice.modelCalls && !firstAdvice.beforeStalledRepair
@@ -1872,11 +1873,14 @@ export class NativeKernel {
         || scopedDraftEditPath(beforeCall, configuration) || recoveredEditRequired(beforeCall, configuration, tools))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
     const firstCutoffRetry = beforeCall.reasoningStallRetry === true && beforeCall.continuations === 1;
+    const hasAdvice = this.hasCurrentRepairAdvice(beforeCall, messages);
+    const firstAdvisedRepair = hasAdvice
+      && currentPendingRepairAdvice(beforeCall)?.repairAtModelCall === beforeCall.usage.modelCalls;
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
       && !(beforeCall.continuations === 2 && initialEditPath)
-      && (firstCutoffRetry || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
+      && (firstCutoffRetry || firstAdvisedRepair || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
-      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || this.hasCurrentRepairAdvice(beforeCall, messages));
+      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
     const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
       ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
       : undefined;
@@ -1884,6 +1888,7 @@ export class NativeKernel {
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
       ...(reasoningActionRecovery && firstCutoffRetry ? { reasoningCutoffRetry: true as const } : {}),
+      ...(reasoningActionRecovery && firstAdvisedRepair ? { advisedRepairRetry: true as const } : {}),
       ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
       ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),

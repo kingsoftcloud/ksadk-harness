@@ -1649,8 +1649,11 @@ test('only an eligible repair retry on the RouteMind balanced endpoint turns off
   const model = { name: 'auto', baseUrl: base + 'routemind-balanced%3Afirst%7Cep-first/v1' };
   const request = { reasoningActionRecovery: true, reasoningCutoffRetry: true, profile: { reasoningEffort: 'low', maxOutputTokens: 8192 } };
   assert.deepEqual(projectBalancedActionRecovery(request, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
+  const advised = { ...request, reasoningCutoffRetry: undefined, advisedRepairRetry: true };
+  assert.deepEqual(projectBalancedActionRecovery(advised, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
   for (const destination of [{ ...model, name: 'glm-5.4' }, { ...model, baseUrl: base + 'bound/v1' }]) {
     assert.equal(projectBalancedActionRecovery(request, destination), request);
+    assert.equal(projectBalancedActionRecovery(advised, destination), advised);
   }
   for (const other of [{ ...request, reasoningCutoffRetry: undefined },
     { ...request, routingModel: { modelId: 'glm-5.4', profileId: 'glm' } },
@@ -1688,6 +1691,8 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-rejected'],
   [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-ignored'],
   [true, false, false, false, undefined, false, false, false, false, false, 'headers-timeout'],
+  [false, false, true, false, undefined, false, false, false, false, false, 'baseline-rejected'],
+  [false, false, true, false, undefined, false, false, false, true, false, 'baseline-rejected'],
 ])
 test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence}, duplicateDelegate=${duplicateDelegate})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
@@ -1708,6 +1713,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   const outsideScope = childFails === 'outsideScope';
   const earlyAction = typeof initialEvidence === 'string' && initialEvidence.startsWith('early-');
   const stalledHeaders = initialEvidence === 'headers-timeout';
+  const failedBeforePatch = initialEvidence === 'baseline-rejected';
   function reasoningCutoff() {
     const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
       usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
@@ -1745,6 +1751,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             }));
             assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
               ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
+            if (failedBeforePatch)
+              return Response.json({ error: { message: 'Fixture provider rejected the first edit request.' } }, { status: 400 });
             if (stalledHeaders) return new Promise((_, reject) => {
               options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
             });
@@ -1837,6 +1845,16 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             assert.equal(delegate.workspace_review, undefined);
           } else if (childFails) assert.equal(delegate.status, 'failed');
           if (passes && !longResult) assert.equal(delegate.outcome, 'verified');
+          if (failedBeforePatch && !baselinePassing) {
+            const baseline = delegate.workspace_baseline;
+            assert.equal(baseline.path, 'solution.cjs');
+            assert.equal(baseline.child_check.command, command);
+            assert.equal(baseline.child_check.exit_code, 1);
+            assert.deepEqual(baseline.child_check.numeric_mismatches, ['1 !== 42']);
+            assert.equal(baseline.child_check.workspace_revision, runtime.load('parent').snapshot.workspaceRevision);
+            assert.equal(baseline.diff, undefined);
+            assert.equal(delegate.workspace_review, undefined);
+          } else assert.equal(delegate.workspace_baseline, undefined);
           review = delegate.workspace_review;
           trimmedNarrative = delegate.result_truncated;
           const tools = request.tools.map(tool => tool.function.name);
@@ -1926,6 +1944,9 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   } else if (outsideScope) {
     assert.equal(childCalls, 6);
     assert.equal(existsSync(join(workspace, 'extra.txt')), false);
+  } else if (failedBeforePatch) {
+    assert.equal(childCalls, 1);
+    assert.equal(review, undefined);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1936,7 +1957,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
+  assert.deepEqual(approvals, failedBeforePatch ? ['run_command', 'write_workspace_file', 'run_command']
+    : [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
     ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),

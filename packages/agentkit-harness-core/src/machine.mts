@@ -189,18 +189,6 @@ export function scopedActionRetry(snapshot: RunSnapshot, config: RunConfiguratio
     && tools.length === 1 && tools[0]?.name === 'edit_workspace_file' && !!scopedInitialEditAfterCutoff(snapshot, config);
 }
 
-function firstScopedActionAvailable(snapshot: RunSnapshot, config: RunConfiguration, path: string, result: ModelResult): boolean {
-  if (snapshot.continuations !== 0 || config.profile.providerFamily !== 'openai-chat'
-    || config.profile.providerCompatibilityPolicy?.rule !== 'kspmas-gateway' || config.profile.thinkingMode !== undefined
-    || result.usageReported !== true
-    || result.usage.outputTokens !== (snapshot.preparedContext?.admission?.maxOutputTokens ?? config.profile.maxOutputTokens)
-    || !currentWorkspaceCheckNeedsRepair(snapshot, config)) return false;
-  return config.childOwnerBinding
-    ? config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
-      && snapshot.context.executorInitialRead === snapshot.workspaceRevision
-    : config.profile.scopedDraftActionPolicy === undefined && config.hostVerification?.workspaceScopePath === path;
-}
-
 export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
   return workspaceRepairInDeliveryWindow(snapshot, config) || config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
@@ -1164,10 +1152,16 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? scopedInitialEditAfterCutoff(snapshot, config) : null;
         const repeatRepairPath = focusedAction ? repeatInitialPath ?? currentScopedRepairPath(snapshot, config) : undefined;
         const initialRepairTarget = !repeat && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
+        const scopedRepairReady = config.childOwnerBinding
+          ? config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+            && snapshot.context.executorInitialRead === snapshot.workspaceRevision
+          : config.profile.scopedDraftActionPolicy === undefined && config.hostVerification?.workspaceScopePath === initialRepairTarget;
         // Use the existing direct-action adapter as soon as the scoped repair
         // has complete source and a failed check for the current revision.
-        const earlyScopedAction = initialRepairTarget && reasoningOnlyCutoff(result, false)
-          && firstScopedActionAvailable(snapshot, config, initialRepairTarget, result);
+        const earlyScopedAction = initialRepairTarget && snapshot.continuations === 0 && scopedRepairReady
+          && config.profile.providerFamily === 'openai-chat' && config.profile.providerCompatibilityPolicy?.rule === 'kspmas-gateway'
+          && config.profile.thinkingMode === undefined && reasoningOnlyCutoff(result, false)
+          && result.usageReported === true && result.usage.outputTokens === attemptedBudget && currentWorkspaceCheckNeedsRepair(snapshot, config);
         const previousScopedAction = snapshot.context.scopedActionRetry;
         const alreadyTried = previousScopedAction && typeof previousScopedAction === 'object' && !Array.isArray(previousScopedAction)
           && previousScopedAction.continuation === 1 && previousScopedAction.goalRevision === snapshot.goalRevision
@@ -1232,18 +1226,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         messages: [...snapshot.messages, { role: 'user', kind: 'response_continuation_feedback',
           content: 'No visible continuation was returned. The interrupted text response is still pending. Return only its missing text suffix.' }] };
       const next = continuation();
-      // A partial tool call during a scoped repair can use the same action projection
-      // as a pure reasoning cutoff. The fragment still has no tool authority.
-      const retryTarget = scopedToolRecovery && next.mode !== 'suffix'
-        && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
-      const scopedAction = retryTarget && retryTarget === scopedToolRecovery
-        && firstScopedActionAvailable(snapshot, config, retryTarget, result);
       return { ...base, phase: 'preparing_context', continuations: snapshot.continuations + 1,
-        ...(scopedToolRecovery && next.mode !== 'suffix' ? { reasoningStallRetry: true } : {}),
-        ...(scopedAction ? { context: { ...(base.context ?? snapshot.context),
-          scopedActionRetry: { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
-            path: retryTarget, continuation: 1 } } } : {}),
-        messages: next.messages };
+        ...(scopedToolRecovery && next.mode !== 'suffix' ? { reasoningStallRetry: true } : {}), messages: next.messages };
     }
     case 'context_overflow':
       return { ...base, phase: 'compacting', context: { ...snapshot.context, preparedCursor: null } };

@@ -1233,7 +1233,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const expectedOutcome = deadlineExpired ? 'budget_exhausted' : 'verified';
   assert.equal(result.outcome, expectedOutcome, JSON.stringify({ reason: result.reason, receipts, requestsSeen,
     events: store.events(scope, 'run').slice(-12).map(event => event.kind) }));
-  if (firstScopedRecovery) assert.equal(Boolean(requestsSeen[repairRequest - 1].scopedActionRetry), completeFirstSource,
+  if (firstScopedRecovery) assert.equal(Boolean(requestsSeen[repairRequest - 1].scopedActionRetry), completeFirstSource && !firstScopedPartialTool,
     JSON.stringify(requestsSeen));
   if (firstScopedWireRejection) {
     assert.equal(requestsSeen[repairRequest].scopedActionRetry, undefined);

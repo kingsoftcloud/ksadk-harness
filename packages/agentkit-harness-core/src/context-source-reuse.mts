@@ -108,8 +108,8 @@ function supersededTakeoverPages(snapshot: RunSnapshot, config: RunConfiguration
   };
 }
 
-function terminalCommandOutput(message: Message, taskId: string): ObjectValue | null {
-  if (message.history || message.content.length < 384 || message.content.length > 128_000) return null;
+function terminalCommandOutput(message: Message, taskId: string, minimumLength = 384): ObjectValue | null {
+  if (message.history || message.content.length < minimumLength || message.content.length > 128_000) return null;
   try {
     const raw = parseNativeJson(message.content);
     const output = object(raw) && raw.status === 'ok' ? raw.content : raw;
@@ -135,6 +135,33 @@ function acceptanceTaskId(message: Message, call: ToolCall | undefined, command:
       && (result.status === 'completed' || result.status === 'failed') && result.evidence_incomplete === false
       && Number.isSafeInteger(result.exit_code) && typeof result.task_id === 'string' && result.task_id ? result.task_id : null;
   } catch { return null; }
+}
+
+/** A scoped repair that just read the complete failed check can use that
+ * receipt for its next action. Keep paging available for other work. */
+export function justReadFailedAcceptanceOutput(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || snapshot.backgroundCommands.some(item => !item.notified)) return false;
+  const last = snapshot.messages.slice().reverse()
+    .find(message => !message.history && (message.role === 'tool' || message.role === 'assistant'));
+  if (last?.role !== 'tool' || last.name !== 'read_command_output' || last.toolOutcome !== 'ok') return false;
+  const calls = new Map(snapshot.messages.filter(message => !message.history && message.role === 'assistant')
+    .flatMap(message => (message.toolCalls ?? []).map(call => [call.callId, call] as const)));
+  const log = last.callId ? calls.get(last.callId) : undefined;
+  const task = log?.arguments.task_id;
+  if (log?.name !== 'read_command_output' || typeof task !== 'string'
+    || (log.arguments.stdout_cursor ?? 0) !== 0 || (log.arguments.stderr_cursor ?? 0) !== 0) return false;
+  if (!terminalCommandOutput(last, task, 0)) return false;
+  return snapshot.messages.some(message => {
+    if (message.name !== 'run_command' || !message.callId || message.content.length > 128_000
+      || acceptanceTaskId(message, calls.get(message.callId), command) !== task) return false;
+    try {
+      const raw = parseNativeJson(message.content);
+      const result = object(raw) && raw.status === 'ok' ? raw.content : raw;
+      return object(result) && result.status === 'failed' && object(result.workspace_observation)
+        && result.workspace_observation.status === 'captured' && result.workspace_observation.revision === snapshot.workspaceRevision;
+    } catch { return false; }
+  });
 }
 
 /** Keep the current check's evidence and preview only older accepted results.

@@ -1367,6 +1367,29 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   assert.ok(!modelToolCatalog(checkFailedAgain, scoped).some(tool => tool.name === 'run_command'));
   assert.ok(modelToolCatalog({ ...checkFailedAgain, workspaceRevision: 'v3' }, scoped)
     .some(tool => tool.name === 'run_command'), 'A check for an old revision cannot restrict the next repair.');
+  const checkCommand = { name: 'run_command', callId: 'acceptance', arguments: { command: 'npm test' } };
+  const logRead = { name: 'read_command_output', callId: 'log', arguments: { task_id: 'completed-check' } };
+  const logOutput = { ok: true, task_id: 'completed-check', status: 'failed', exit_code: 1,
+    stdout: 'First assertion failed.', stderr: '', stdout_cursor: 23, stderr_cursor: 0,
+    evidence_incomplete: false, output_may_be_truncated: false };
+  const withLog = (call, output) => ({ ...checkFailedAgain, messages: [...checkFailedAgain.messages,
+    { role: 'assistant', content: '', toolCalls: [checkCommand] },
+    { role: 'tool', name: checkCommand.name, callId: checkCommand.callId, toolOutcome: 'ok',
+      content: JSON.stringify({ command: 'npm test', task_id: 'completed-check', status: 'failed', exit_code: 1,
+        backend: 'sandbox/local_process', evidence_incomplete: false,
+        workspace_observation: { status: 'captured', revision: 'v2' } }) },
+    { role: 'assistant', content: '', toolCalls: [call] },
+    { role: 'tool', name: call.name, callId: call.callId, toolOutcome: 'ok', content: JSON.stringify(output) },
+  ] });
+  const logScope = { ...scoped, tools: [...scoped.tools, tool({ name: 'read_command_output' })] };
+  const logAvailable = run => modelToolCatalog(run, logScope).some(tool => tool.name === 'read_command_output');
+  assert.equal(logAvailable(checkFailedAgain), true);
+  assert.equal(logAvailable(withLog(logRead, logOutput)), false);
+  assert.equal(logAvailable(withLog(logRead, { ...logOutput, output_may_be_truncated: true })), true);
+  assert.equal(logAvailable(withLog({ ...logRead, arguments: { ...logRead.arguments, stdout_cursor: 23 } }, logOutput)), true);
+  const earlierRecovery = { ...withLog(logRead, logOutput), context: { ...admitted.context,
+    reasoningRepairGoalRevision: failed.goalRevision } };
+  assert.equal(logAvailable(earlierRecovery), true, 'Already persisted recovery requests keep their tool catalog.');
   const claiming = { ...nextTakeover, usage: { ...nextTakeover.usage, modelCalls: 3 } };
   const rejectedScope = reduceModel(claiming, proposed('tests.js'), scoped, 0, 0, digest);
   assert.deepEqual(rejectedScope.pendingTools, []);

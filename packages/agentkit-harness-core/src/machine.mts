@@ -24,7 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
+import { hasCompletePagedWorkspaceSource, justReadFailedAcceptanceOutput, returnedToDefault } from './context-source-reuse.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -346,8 +346,13 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     if (edit && snapshot.reasoningStallRetry && snapshot.continuations > 0 && snapshot.continuations <= 2)
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
-    if (edits.length) return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
-      ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file' || tool.name === 'read_command_output'))];
+    if (edits.length) {
+      const useRecordedCheck = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+        && justReadFailedAcceptanceOutput(snapshot, config);
+      return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
+        ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
+          || !useRecordedCheck && tool.name === 'read_command_output'))];
+    }
   }
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
     || snapshot.executionRoutingTakeover?.active?.repairModelCalls !== undefined) && workspaceReceiptRepairPending(snapshot, config);
@@ -945,7 +950,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         && paths.includes(config.hostVerification?.workspaceScopePath ?? '')
         && result.toolCalls.every(call => call.name === 'edit_workspace_file');
       if (recoveredSourceEdit || (executorTarget || scopedRepairPath) && result.toolCalls.every(call => workspaceFileMutation(call.name))) {
-        base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
+        base.context = { ...snapshot.context, ...(recoveredSourceEdit ? { recoveredSourceRepairGoal: snapshot.goalRevision } : {}),
+          repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }
       if ((recoveredSourceEdit || beforeCall.reasoningStallRetry && beforeCall.continuations === 1)

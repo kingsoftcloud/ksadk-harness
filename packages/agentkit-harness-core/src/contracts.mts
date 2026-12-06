@@ -703,6 +703,8 @@ export interface ModelRequest extends PortContext {
   purpose?: 'task' | 'compaction' | 'delivery_review';
   /** Task generation before the first tool dispatch in this Run, including provider retries. */
   beforeFirstTool?: true;
+  /** Optional transport budget before the response headers arrive. */
+  responseHeadersTimeoutMs?: number;
   profile: ModelProfile; messages: Message[]; tools: ToolDefinition[]; finalizationOnly: boolean;
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   maxInlineImageBytes: number;

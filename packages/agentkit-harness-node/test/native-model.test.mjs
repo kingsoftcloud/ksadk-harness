@@ -71,15 +71,26 @@ test('repetitive thinking is cut off before the provider finishes, without claim
   assert.equal(result.text, '');
 });
 
-test('transport observation distinguishes waiting for headers from a silent response stream', async () => {
+for (const headersOnly of [false, true]) test(`transport observation records a timeout before headers (separate deadline=${headersOnly})`, async () => {
   await withServer(async () => { await sleep(150);return { headers: SSE_HEADERS, body: sseDone() }; }, async server => {
     const port = makePort({ port: server.port, protocol: 'openai-chat' });
-    const result = await port.generate(makeRequest({ profile: makeProfile({ requestTimeoutMs: 60 }) }));
+    const result = await port.generate({ ...makeRequest({ profile: makeProfile({ requestTimeoutMs: headersOnly ? 1000 : 60 }) }),
+      ...(headersOnly ? { responseHeadersTimeoutMs: 60 } : {}) });
     assert.equal(result.failureKind, 'request_timeout');assert.equal(result.transportObservation.phase, 'headers');
     assert.equal(result.transportObservation.headersMs, null);assert.equal(result.transportObservation.lastByteMs, null);
     assert.equal(result.transportObservation.bodyBytes, 0);assert.ok(result.transportObservation.elapsedMs >= 50);
     assert.doesNotMatch(JSON.stringify(result.transportObservation), /fake-key|http:|localhost/);
   });
+});
+
+test('a response header deadline does not cut off an established stream', async () => {
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS,
+    body: [{ delay: 160 }, sse(ochunk({ content: 'Answer' }, 'stop')), sseDone()] }),
+  { ...makeRequest({ profile: makeProfile({ streaming: true, streamTimeoutPolicy: 'idle/v1', requestTimeoutMs: 1000 }) }),
+    responseHeadersTimeoutMs: 120 });
+  assert.equal(result.kind, 'final_candidate');
+  assert.equal(result.text, 'Answer');
+  assert.ok(result.transportObservation.elapsedMs >= 160);
 });
 
 test('thinking display HTTP: OpenAI display and private replay are independent', async t => {

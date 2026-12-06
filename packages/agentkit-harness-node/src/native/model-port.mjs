@@ -116,6 +116,11 @@ export function createNativeModelPort({
       const combined = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
       let overallTimer = null;
       const overallMs = Number(request.profile?.requestTimeoutMs);
+      const headersMs = request.responseHeadersTimeoutMs;
+      const headersTimer = Number.isSafeInteger(headersMs) && headersMs > 0 && headersMs <= 0x7fffffff
+        && (!(overallMs > 0) || headersMs < overallMs)
+        ? setTimeout(() => internal.abort(new IdleTimeout()), headersMs) : null;
+      headersTimer?.unref?.();
       if (Number.isFinite(overallMs) && overallMs > 0) {
         overallTimer = setTimeout(() => internal.abort(new IdleTimeout()), overallMs);
         overallTimer.unref?.();
@@ -138,6 +143,8 @@ export function createNativeModelPort({
         if (request.signal?.aborted) throw error;
         if (internal.signal.aborted) return withFailure(retryableResult('request_timeout'), binding, 'headers', 'stream_timeout');
         return withFailure(retryableResult(sanitizeFailureKind(error, 'network_error')), binding, 'headers', 'transport_error');
+      } finally {
+        clearTimer(headersTimer);
       }
 
       // 4. Dispatch. The overall timer stays armed through body reads so a

@@ -1946,6 +1946,16 @@ export class NativeKernel {
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);
+        if (!review && !request.finalizationOnly && snapshot.providerErrors === 0
+          && configuration.childOwnerBinding?.role === 'routemind-executor'
+          && configuration.childOwnerBinding.deliveryMode === 'foreground'
+          && configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+          && configuration.limits.maxWallMs !== null && modelRoom(snapshot, configuration) > 0) {
+          // Keep a retry opportunity when the first connection never starts
+          // responding. A started stream keeps its usual idle and wall limits.
+          const time = configuration.limits.maxWallMs - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration);
+          if (time > 1) request.responseHeadersTimeoutMs = Math.floor(time / 2);
+        }
         const now = Date.now();
         request.messages = request.messages.filter(message => {
           const expired = expiredHostContribution(message, configuration, now);

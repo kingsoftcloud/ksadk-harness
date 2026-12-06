@@ -303,7 +303,7 @@ function planBalancedRecoverySource(snapshot: RunSnapshot, config: RunConfigurat
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   if (!reader || !namedRepairTarget(snapshot, recovery.path)) return null;
-  const call = focusedSourceCall(reader, recovery.sourceCallId, recovery.path);
+  const call = focusedSourceCall(reader, recovery.sourceCallId, recovery.path, 24_000);
   if (toolInputRejection(reader, call)) return null;
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     messages: [...snapshot.messages, { role: 'assistant', kind: 'balanced_recovery_source', content: '', toolCalls: [call] }] },

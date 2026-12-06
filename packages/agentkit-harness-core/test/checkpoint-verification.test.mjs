@@ -932,6 +932,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-noop-edit'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
+  ['fixed', 'balanced-input-limit-source-tail'],
   ['fixed', 'first-scoped-recovery'], ['fixed', 'first-scoped-recovery-partial-source'],
   ['fixed', 'first-scoped-recovery-partial-tool'],
   ['fixed', 'first-scoped-recovery-wire-rejection'],
@@ -943,6 +944,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
+  const sourceTail = scenario === 'balanced-input-limit-source-tail';
   const firstScopedRecovery = scenario.startsWith('first-scoped-recovery');
   const firstScopedPartialTool = scenario === 'first-scoped-recovery-partial-tool';
   const firstScopedWireRejection = scenario === 'first-scoped-recovery-wire-rejection';
@@ -983,7 +985,10 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         providerCompatibilityPolicy: { contract: 'provider-compat/v9', rule: 'kspmas-gateway' } } : {}),
       ...(inputLimited ? { maxRateLimitRetries: 3 } : {}) },
     ...(inputLimited ? { providerRecoveryPolicy: 'provider-recovery/v3', rateLimitRetryPolicy: 'short-exponential/v2' } : {}),
-    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read',
+      ...(sourceTail ? { parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: {
+        path: { type: 'string' }, include_line_numbers: { type: 'boolean' }, max_chars: { type: 'integer', maximum: 100_000 },
+      } } } : {}) }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
       triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
@@ -1189,6 +1194,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       if (inputLimited && action.name === 'read_workspace_file') {
         const { path } = action.arguments;
         if (action.callId !== 'support-read' && !action.callId.startsWith('original-support-')) recoveryReads++;
+        if (sourceTail && path === 'module.js')
+          assert.deepEqual(action.arguments, { path: 'module.js', include_line_numbers: false, max_chars: 24_000 });
         return { status: 'ok', content: { ok: true, path,
           content: path === 'module.js' ? `1 | module.exports = ${revision};` + (oversizedRead ? 'large source '.repeat(2000) : '')
             : reuseSupport && path === 'support.js' ? '1 | check the expected value'

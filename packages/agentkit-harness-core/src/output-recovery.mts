@@ -15,6 +15,11 @@ export function reasoningStall(result: ModelResult): boolean {
 
 export { reasoningOnlyCutoff } from './model-failure.mjs';
 
+export function reasoningWindowRoute(snapshot: RunSnapshot, config: RunConfiguration, digest: Digest): string {
+  const active = snapshot.executionRoutingTakeover?.active;
+  return digest([config.profile.compatibilityDigest, active?.profileId ?? null, active?.modelId ?? null]);
+}
+
 export function reasoningStallRetryTokens(maxOutputTokens: number): number {
   return Math.max(1, Math.min(8192, Math.floor(maxOutputTokens / 2)));
 }

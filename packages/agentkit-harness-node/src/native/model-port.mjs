@@ -217,8 +217,12 @@ async function streamResponse(response, request, binding, emit, internal, stream
   let visibleOutput = false;
   let sinceCheck = 0;
   let repetition = false;
+  const window = request.reasoningOnlyWindowMs;
+  const reasoningDeadline = Number.isSafeInteger(window) && window > 0 ? performance.now() + window : Infinity;
+  let reasoningWindowElapsed = false;
   const observeReasoning = text => {
     if (reasoning === null) return;
+    if (reasoningDeadline !== Infinity && text.trim() && performance.now() >= reasoningDeadline) reasoningWindowElapsed = true;
     reasoning = (reasoning + text).slice(-1024);
     sinceCheck += text.length;
     if (reasoning.length === 1024 && sinceCheck >= 128) {
@@ -252,11 +256,12 @@ async function streamResponse(response, request, binding, emit, internal, stream
       frameIndex++;
       observation.frame();
       state.consume(frame, observe);
-      if (repetition && reasoning !== null && !state.done && !state.refused) {
-        abort(new Error('reasoning_repetition'));
+      if ((repetition || reasoningWindowElapsed) && reasoning !== null && !state.done && !state.refused) {
+        const code = repetition ? 'reasoning_repetition' : 'reasoning_window_elapsed';
+        abort(new Error(code));
         return failed({ kind: 'output_limit', text: '', toolCalls: [], usage: emptyUsage(), usageReported: false,
           textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
-          reasoningOutputObserved: 'provider-thinking/v1' }, 'reasoning_repetition');
+          reasoningOutputObserved: 'provider-thinking/v1' }, code);
       }
       if (idlePolicy) emit({ kind: 'activity', text: '' });
       if (state.done) break;
@@ -399,7 +404,7 @@ function protocolCode(error) {
 }
 function withFailure(result, binding, phase, code, fields = {}) {
   if (!['provider_terminal_error', 'provider_retryable_error', 'policy_abort', 'malformed_tool_call'].includes(result.kind)
-    && !(result.kind === 'output_limit' && ['reasoning_repetition', 'stream_frame_limit', 'stream_output_limit'].includes(code))
+    && !(result.kind === 'output_limit' && ['reasoning_repetition', 'reasoning_window_elapsed', 'stream_frame_limit', 'stream_output_limit'].includes(code))
     && !(result.kind === 'context_overflow' && fields.gateway)) return result;
   const protocol = ['openai-chat', 'openai-responses', 'anthropic-messages'].includes(binding?.protocol) ? binding.protocol : 'unknown';
   return { ...result, failureDiagnostic: { contract: fields.gateway?.rateLimitUnit ? 'model-failure-diagnostic/v5'

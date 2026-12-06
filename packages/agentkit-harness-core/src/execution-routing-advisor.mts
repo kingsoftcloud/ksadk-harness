@@ -79,9 +79,14 @@ export function routingConsultationEvidence(snapshot: RunSnapshot): RoutingAdvis
   const routing = snapshot.executionRoutingEvidence;
   const failure = routing?.failure;
   const report = snapshot.verification;
-  if (!failure || !report || routing.goalRevision !== snapshot.goalRevision || routing.boundary !== 'verification-failure'
+  // A stalled inference leaves the independently checked revision intact.
+  // Waiting for another edit and failed check defeats advice at this boundary.
+  const stalledOnCurrentCheck = routing?.boundary === 'reasoning-cutoff' && routing.pureCutoffsWithoutProgress >= 2;
+  if (!failure || report?.status !== 'failed' || routing.goalRevision !== snapshot.goalRevision
+    || routing.boundary !== 'verification-failure' && !stalledOnCurrentCheck
     || snapshot.phase !== 'preparing_context' || snapshot.pendingIntent || snapshot.pendingInteraction
-    || snapshot.toolReconciliation || snapshot.workspaceRevision !== failure.workspaceRevision
+    || snapshot.toolReconciliation || snapshot.pendingTools.length || snapshot.workspaceDirtySinceCheckpoint
+    || snapshot.workspaceRevision !== failure.workspaceRevision
     || report.failureFingerprint !== failure.fingerprint || report.workspaceRevision !== failure.workspaceRevision) return null;
   const checks = routingAdvisorChecks(report);
   if (!checks.length) return null;

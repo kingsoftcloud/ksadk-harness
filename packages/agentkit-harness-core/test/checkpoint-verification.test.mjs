@@ -843,12 +843,13 @@ test(`${partialTool ? 'Truncated tool arguments' : 'Reasoning-only cutoff'} reco
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 
-for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair', 'changed-repeated']) {
+for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair', 'changed-repeated', 'two-cutoffs']) {
   test(`async scoped advice uses a freshly verified diagnostic (${scenario})`, async () => {
     const repeatChangedDiagnostic = scenario === 'changed-repeated', readThenRepair = scenario === 'read-then-repair';
-    const immediate = scenario === 'immediate' || readThenRepair;
+    const twoCutoffs = scenario === 'two-cutoffs';
+    const immediate = scenario === 'immediate' || readThenRepair || twoCutoffs;
     const unchangedDiagnostic = scenario !== 'changed' && !repeatChangedDiagnostic;
-    const passingRevision = repeatChangedDiagnostic ? 7 : 4;
+    const passingRevision = twoCutoffs ? 1 : repeatChangedDiagnostic ? 7 : 4;
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
       outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
@@ -869,9 +870,20 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair',
       model: { async generate(request) {
         requests++;
         if (requests === 1) return call('read_workspace_file');
-        if (requests === 2) return { ...finish(), kind: 'output_limit', text: '',
-          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
-          usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        if (requests === 2 || twoCutoffs && requests === 3) {
+          assert.equal(consultations, 0);
+          return { ...finish(), kind: 'output_limit', text: '',
+            textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1', usageReported: true,
+            usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        }
+        if (twoCutoffs) {
+          assert.equal(consultations, 1);
+          assert.equal(revision, 0);
+          assert.deepEqual(tested, [0]);
+          assert.ok(request.messages.some(message => message.kind === 'routing_advisor_observation'));
+          return { ...call('edit_workspace_file'),
+            toolCalls: [{ callId: 'edit-after-advice', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+        }
         const expectedConsultations = revision < 2 ? 0 : repeatChangedDiagnostic && revision >= 4 ? 2 : 1;
         assert.equal(consultations, expectedConsultations);
         const adviceIsCurrent = immediate ? revision === 2 : unchangedDiagnostic && revision === 3 || repeatChangedDiagnostic && revision === 4;
@@ -923,10 +935,10 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair',
       } },
     }, routingAdvisor: {
       async select(_runId, evidence) {
-        assert.equal(evidence.workspaceRevision, consultations === 0 ? 'v2' : 'v4');
+        assert.equal(evidence.workspaceRevision, twoCutoffs ? 'v0' : consultations === 0 ? 'v2' : 'v4');
         assert.equal(evidence.priorConsultations, consultations);
         assert.equal(evidence.priorAdvisorModelId, consultations ? 'advisor' : undefined);
-        assert.equal(evidence.checks[0].summary, consultations === 0 ? '8 !== 14' : '12 !== 14');
+        assert.equal(evidence.checks[0].summary, twoCutoffs ? '4 !== 14' : consultations === 0 ? '8 !== 14' : '12 !== 14');
         return { modelId: 'advisor' };
       },
       consult() {
@@ -941,7 +953,7 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair',
     assert.equal(result.outcome, 'verified', JSON.stringify({ requests, tested, consultations, reason: result.reason,
       events: store.events(scope, 'run').filter(event => event.kind.startsWith('routing.advisor')).map(event => event.payload) }));
     assert.equal(consultations, repeatChangedDiagnostic ? 2 : 1);
-    assert.equal(retriedAdvice, immediate);
+    assert.equal(retriedAdvice, immediate && !twoCutoffs);
     assert.equal(inspected, readThenRepair);
     assert.deepEqual(tested, Array.from({ length: passingRevision + 1 }, (_, index) => index));
     assert.deepEqual(result.executionRoutingAdvisor.consultations.map(entry => entry.status),
@@ -950,8 +962,8 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'read-then-repair',
     const advice = result.messages.find(message => message.kind === 'routing_advisor_observation');
     if (scenario !== 'changed') {
       assert.deepEqual(JSON.parse(advice.content).subject, { goalRevision: result.goalRevision,
-        workspaceRevision: `v${immediate ? 2 : repeatChangedDiagnostic ? 4 : 3}`, failureFingerprint: 'required-command',
-        diagnosticDigest: digest([{ id: 'test', summary: repeatChangedDiagnostic ? '12 !== 14' : '8 !== 14' }]) });
+        workspaceRevision: `v${twoCutoffs ? 0 : immediate ? 2 : repeatChangedDiagnostic ? 4 : 3}`, failureFingerprint: 'required-command',
+        diagnosticDigest: digest([{ id: 'test', summary: twoCutoffs ? '4 !== 14' : repeatChangedDiagnostic ? '12 !== 14' : '8 !== 14' }]) });
     }
   });
 }
@@ -970,7 +982,8 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'first-scoped-recovery-partial-tool'],
   ['fixed', 'first-scoped-recovery-wire-rejection'],
   ['fixed', 'first-scoped-recovery-thinking-ineffective'],
-  ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
+  ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered'],
+  ['fixed', 'verified-second-cutoff-local-window']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
@@ -989,6 +1002,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport;
   const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
+  const localReasoningWindow = scenario.endsWith('-local-window');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const unchangedEdit = scenario === 'balanced-input-limit-noop-edit';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection || unchangedEdit;
@@ -1075,6 +1089,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         ...call('run_command'), toolCalls: [{ callId: 'existing-check', name: 'run_command', arguments: { command: 'npm test' } }],
       };
       if (requests === cutoffRequest && cutoff) {
+        if (localReasoningWindow) assert.equal(request.reasoningOnlyWindowMs, undefined);
         elapsed = needsFollowup ? 85_835 : scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
         return { ...finish(), kind: 'output_limit', text: firstScopedPartialTool ? 'I found the failing branch.' : '',
           textCommitVersion: 'provider-finished-text/v1',
@@ -1089,6 +1104,14 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (secondCutoff && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);
+        if (localReasoningWindow) {
+          assert.ok(request.reasoningOnlyWindowMs >= 10_000 && request.reasoningOnlyWindowMs < 80_000);
+          elapsed += request.reasoningOnlyWindowMs;
+          return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
+            outputBoundary: 'no-visible-output/v1', usageReported: false, reasoningOutputObserved: 'provider-thinking/v1',
+            failureDiagnostic: { contract: 'model-failure-diagnostic/v1', protocol: 'openai-chat',
+              phase: 'stream', code: 'reasoning_window_elapsed' } };
+        }
         elapsed = 152_220;
         const metered = !scenario.endsWith('-unmetered');
         return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
@@ -1098,6 +1121,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (secondCutoff && requests === cutoffRecoveryRequest) {
         assert.deepEqual(receipts, [0, 1]);
+        if (localReasoningWindow) assert.equal(request.reasoningOnlyWindowMs, undefined);
         assert.deepEqual(request.toolChoice, scenario.endsWith('-unmetered') ? undefined
           : { type: 'function', function: { name: 'edit_workspace_file' } });
         assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);

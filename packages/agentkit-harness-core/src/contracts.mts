@@ -711,6 +711,8 @@ export interface ModelRequest extends PortContext {
   beforeFirstTool?: true;
   /** Optional transport budget before the response headers arrive. */
   responseHeadersTimeoutMs?: number;
+  /** Yield this streamed attempt only while the provider is still producing reasoning alone. */
+  reasoningOnlyWindowMs?: number;
   profile: ModelProfile; messages: Message[]; tools: ToolDefinition[]; finalizationOnly: boolean;
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   maxInlineImageBytes: number;

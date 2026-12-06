@@ -17,7 +17,7 @@ import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
 import { prepareChildLifecycle, unsettledChildren } from './child-runtime.mjs';
 import { toolResourceUsage, toolUsageIncomplete } from './tool-resource-usage.mjs';
-import { completeContinuation, outputRecoveryMode, reasoningOnlyCutoff, reasoningStall, reasoningStallRetryTokens, restartContinuation } from './output-recovery.mjs';
+import { completeContinuation, outputRecoveryMode, reasoningOnlyCutoff, reasoningStall, reasoningStallRetryTokens, reasoningWindowRoute, restartContinuation } from './output-recovery.mjs';
 import { fullBudgetOutputRecovery, recoveryViewPending, responseBoundaryRecovery, responseContinuationPending, responseScopedOutputRestarts } from './response-continuation.mjs';
 import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStreak, guardedToolErrorAction,
   refuseUndiagnosedToolAction, reserveDiagnosticTrial, toolErrorRecoveryBoundary, toolErrorRecoveryEnabled,
@@ -804,6 +804,8 @@ export function validateModelResult(input: ModelResult): ModelResult {
   invariant(!failure || ['provider_terminal_error', 'provider_retryable_error', 'policy_abort', 'malformed_tool_call'].includes(result.kind)
     || result.kind === 'output_limit' && result.outputBoundary === 'no-visible-output/v1'
       && failure.phase === 'stream' && failure.code === 'reasoning_repetition'
+    || result.kind === 'output_limit' && result.reasoningOutputObserved === 'provider-thinking/v1'
+      && result.usageReported === false && failure.phase === 'stream' && failure.code === 'reasoning_window_elapsed'
     || result.kind === 'output_limit' && failure.phase === 'stream'
       && ['stream_frame_limit', 'stream_output_limit'].includes(failure.code)
     || result.kind === 'context_overflow' && failure.httpStatus === 400
@@ -887,10 +889,12 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
   const sealedUnmeteredThinking = config.outputRecoveryPolicy === 'response-boundary/v9' && emptyCutoff
     && result.textCommitVersion === 'provider-finished-text/v1' && result.usageReported === false
     && result.reasoningOutputObserved === 'provider-thinking/v1' && !result.failureDiagnostic;
+  const yieldedReasoning = config.outputRecoveryPolicy === 'response-boundary/v9'
+    && result.failureDiagnostic?.code === 'reasoning_window_elapsed';
   const stalled = config.outputRecoveryPolicy === 'response-boundary/v4' && reasoningStall(result)
     || repetitionRecovery && result.failureDiagnostic?.code === 'reasoning_repetition'
     || adaptiveRecovery && (reasoningOnlyCutoff(result, observedThinkingRecovery) || snapshot.reasoningStallRetry && emptyCutoff)
-    || sealedUnmeteredThinking;
+    || sealedUnmeteredThinking || yieldedReasoning;
   const truncatedToolArguments = config.outputRecoveryPolicy === 'response-boundary/v9'
     && result.outputBoundary === 'tool-call/v1' && result.toolCalls.length === 0;
   const scopedToolRecovery = truncatedToolArguments && snapshot.continuations < 2
@@ -1208,9 +1212,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
                 : 'The previous response stopped during reasoning before taking action. '
                 + (fullBudgetRecovery ? 'Continue from the last committed state. ' : '')
                 + 'Take the next useful tool action now, or answer directly if the task is complete.' }];
+        const meteredScopedCutoff = config.outputRecoveryPolicy === 'response-boundary/v9' && reasoningOnlyCutoff(result, false)
+          && !!config.hostVerification?.workspaceScopePath && canRequestReasoningRepair(snapshot, config, config.tools);
+        const previousWindow = snapshot.context.reasoningWindow;
+        const route = meteredScopedCutoff || yieldedReasoning ? reasoningWindowRoute(snapshot, config, digest) : null;
+        const alreadyYielded = previousWindow && typeof previousWindow === 'object' && !Array.isArray(previousWindow)
+          && previousWindow.goalRevision === snapshot.goalRevision && previousWindow.route === route
+          && previousWindow.yieldedRevision === snapshot.workspaceRevision;
+        const reasoningWindow = meteredScopedCutoff || yieldedReasoning
+          ? { goalRevision: snapshot.goalRevision, route,
+            ...(yieldedReasoning || alreadyYielded ? { yieldedRevision: snapshot.workspaceRevision } : {}) } : undefined;
         const verifiedCutoffRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
           && config.profile.providerFamily === 'openai-chat' && config.contextPolicy?.enabled
-          && !snapshot.continuations && reasoningStall(result)
+          && !snapshot.continuations && (reasoningStall(result) || yieldedReasoning)
           && snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
           && !config.childOwnerBinding && !snapshot.executionRoutingTakeover?.pending
           && snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId
@@ -1220,11 +1234,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls }
           : undefined;
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
-          ...(verifiedCutoffRepair ? { context: { ...(base.context ?? snapshot.context), verifiedCutoffRepair } } : {}),
-          ...(directActionPath ? { context: { ...(base.context ?? snapshot.context), scopedActionRetry: {
-            goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: directActionPath,
-            ...(earlyScopedAction ? { continuation: 1 } : {}),
-          } } } : {}) };
+          ...(reasoningWindow || verifiedCutoffRepair || directActionPath ? { context: { ...(base.context ?? snapshot.context),
+            ...(reasoningWindow ? { reasoningWindow } : {}),
+            ...(verifiedCutoffRepair ? { verifiedCutoffRepair } : {}),
+            ...(directActionPath ? { scopedActionRetry: {
+              goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: directActionPath,
+              ...(earlyScopedAction ? { continuation: 1 } : {}),
+            } } : {}),
+          } } : {}) };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first

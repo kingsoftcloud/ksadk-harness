@@ -91,6 +91,31 @@ test('an answer arriving in the same frame as repeated hidden reasoning is prese
   assert.ok(events.every(event => event.kind !== 'thinking'));
 });
 
+for (const output of ['none', 'text', 'tool']) test(`a reasoning window yields only while there is no visible output (${output})`, async () => {
+  const delta = { reasoning_content: 'A distinct thought that arrives after the window.' };
+  if (output === 'text') delta.content = 'Delivered.';
+  if (output === 'tool') delta.tool_calls = [{ index: 0, id: 'repair-1', type: 'function',
+    function: { name: 'read', arguments: '{}' } }];
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: [
+    sse(ochunk({ reasoning_content: 'First thought.' })), { delay: 65 },
+    sse(ochunk(delta)), sse(ochunk({}, output === 'tool' ? 'tool_calls' : 'stop')), sseDone(),
+  ] }), { ...makeRequest({ tools: [makeTool('read')], profile: makeProfile({ providerThinkingDisplay: false }) }),
+    reasoningOnlyWindowMs: 25 });
+  if (output === 'none') {
+    assert.equal(result.kind, 'output_limit');
+    assert.equal(result.failureDiagnostic.code, 'reasoning_window_elapsed');
+    assert.equal(result.usageReported, false);
+    assert.equal(result.providerReplay, undefined);
+    assert.deepEqual(result.toolCalls, []);
+  } else if (output === 'text') {
+    assert.equal(result.kind, 'final_candidate');
+    assert.equal(result.text, 'Delivered.');
+  } else {
+    assert.equal(result.kind, 'tool_calls');
+    assert.equal(result.toolCalls[0].callId, 'repair-1');
+  }
+});
+
 test('hidden reasoning recovery resumes after the committed tool result', async () => {
   let generations = 0;
   let executions = 0;

@@ -46,7 +46,7 @@ import type { ContextCounters } from './context-planning.mjs';
 import { collectContextContributions, contextSourceUnavailable, expiredHostContribution } from './context-contributions.mjs';
 import { validateInstructionScopes } from './instruction-scopes.mjs';
 import { refreshContextSources } from './context-source-refresh.mjs';
-import { outputRestartPayload, reasoningStallRetryTokens } from './output-recovery.mjs';
+import { outputRestartPayload, reasoningStallRetryTokens, reasoningWindowRoute } from './output-recovery.mjs';
 import { fullBudgetOutputRecovery, responseContinuationPending } from './response-continuation.mjs';
 import { reduceTurnInput } from './turn-input.mjs';
 import { modelStreamCapture } from './model-stream.mjs';
@@ -1969,6 +1969,22 @@ export class NativeKernel {
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);
+        const window = snapshot.context.reasoningWindow;
+        if (!review && intent.payload.purpose === undefined && !request.finalizationOnly
+          && configuration.outputRecoveryPolicy === 'response-boundary/v9' && request.profile.streaming !== false
+          && snapshot.continuations === 0
+          && !request.reasoningCutoffRetry && !request.scopedActionRetry && !request.advisedRepairRetry
+          && configuration.limits.maxWallMs !== null && modelRoom(snapshot, configuration) > 0
+          && window && typeof window === 'object' && !Array.isArray(window)
+          && window.goalRevision === snapshot.goalRevision && window.yieldedRevision !== snapshot.workspaceRevision
+          && window.route === reasoningWindowRoute(snapshot, configuration, this.digest)
+          && !!configuration.hostVerification?.workspaceScopePath && snapshot.workspaceObservationStatus === 'captured'
+          && !snapshot.workspaceDirtySinceCheckpoint && canRequestReasoningRepair(snapshot, configuration, request.tools)) {
+          const available = configuration.limits.maxWallMs - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration);
+          // Keep most of the available time for the next concrete action and its check.
+          const thinkingWindow = Math.floor(available / 3);
+          if (thinkingWindow >= 10_000) request.reasoningOnlyWindowMs = thinkingWindow;
+        }
         if (!review && !request.finalizationOnly && snapshot.providerErrors === 0
           && configuration.childOwnerBinding?.role === 'routemind-executor'
           && configuration.childOwnerBinding.deliveryMode === 'foreground'

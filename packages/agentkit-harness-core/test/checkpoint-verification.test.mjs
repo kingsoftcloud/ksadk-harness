@@ -805,6 +805,8 @@ test(`${partialTool ? 'Truncated tool arguments' : 'Reasoning-only cutoff'} reco
   assert.deepEqual(requests.map(request => request.reasoningActionRecovery),
     exerciseReview ? [undefined, undefined, true, true, undefined, undefined, true]
       : [undefined, undefined, checkOriginal ? true : undefined, ...(requiredEdits === 2 ? [true] : []), ...(offScopeWrite ? [true] : [])]);
+  assert.deepEqual(requests.map(request => request.reasoningCutoffRetry),
+    requests.map((_, index) => checkOriginal && index === 2 ? true : undefined));
   assert.deepEqual(requests[2].tools.map(tool => tool.name), ['edit_workspace_file']);
 });
 

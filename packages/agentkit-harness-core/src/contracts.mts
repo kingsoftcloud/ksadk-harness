@@ -700,6 +700,8 @@ export interface ModelRequest extends PortContext {
   disableRoutingSummaryThinking?: true;
   /** A workspace repair request during recovery from a reasoning cutoff. */
   reasoningActionRecovery?: true;
+  /** The first workspace repair request immediately after a reasoning cutoff. */
+  reasoningCutoffRetry?: true;
   /** Second scoped attempt after another reasoning-only cutoff. */
   scopedActionRetry?: true;
   purpose?: 'task' | 'compaction' | 'delivery_review';

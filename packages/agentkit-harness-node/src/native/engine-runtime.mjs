@@ -124,7 +124,7 @@ export function studioRouteMindBalanced(model) {
 
 /** The StarFlow balanced endpoint implements this switch before routing. */
 export function projectBalancedActionRecovery(request, model) {
-  if (!request.reasoningActionRecovery || request.routingModel || request.finalizationOnly
+  if (!request.reasoningCutoffRetry || request.routingModel || request.finalizationOnly
     || request.profile.thinkingMode !== undefined || !studioRouteMindBalanced(model)) return request;
   const { reasoningEffort: _effort, ...profile } = request.profile;
   return { ...request, profile: { ...profile, thinkingMode: 'disabled' } };

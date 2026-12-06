@@ -1647,12 +1647,12 @@ test('only an eligible repair retry on the RouteMind balanced endpoint turns off
   const { projectBalancedActionRecovery } = await import('../src/native/engine-runtime.mjs');
   const base = 'http://127.0.0.1:1234/agentkit/models/';
   const model = { name: 'auto', baseUrl: base + 'routemind-balanced%3Afirst%7Cep-first/v1' };
-  const request = { reasoningActionRecovery: true, profile: { reasoningEffort: 'low', maxOutputTokens: 8192 } };
+  const request = { reasoningActionRecovery: true, reasoningCutoffRetry: true, profile: { reasoningEffort: 'low', maxOutputTokens: 8192 } };
   assert.deepEqual(projectBalancedActionRecovery(request, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
   for (const destination of [{ ...model, name: 'glm-5.4' }, { ...model, baseUrl: base + 'bound/v1' }]) {
     assert.equal(projectBalancedActionRecovery(request, destination), request);
   }
-  for (const other of [{ ...request, reasoningActionRecovery: undefined },
+  for (const other of [{ ...request, reasoningCutoffRetry: undefined },
     { ...request, routingModel: { modelId: 'glm-5.4', profileId: 'glm' } },
     { ...request, profile: { ...request.profile, thinkingMode: 'enabled' } }]) {
     assert.equal(projectBalancedActionRecovery(other, model), other);

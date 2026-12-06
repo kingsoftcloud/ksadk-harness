@@ -1870,10 +1870,10 @@ export class NativeKernel {
       && (initialEditPath || focusedReceiptRepair(beforeCall, configuration)
         || scopedDraftEditPath(beforeCall, configuration) || recoveredEditRequired(beforeCall, configuration, tools))
       && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+    const firstCutoffRetry = beforeCall.reasoningStallRetry === true && beforeCall.continuations === 1;
     const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
       && !(beforeCall.continuations === 2 && initialEditPath)
-      && (beforeCall.reasoningStallRetry && beforeCall.continuations === 1
-        || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
+      && (firstCutoffRetry || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
       && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || this.hasCurrentRepairAdvice(beforeCall, messages));
     const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
@@ -1882,6 +1882,7 @@ export class NativeKernel {
     const automaticRepair = !review && !intent.payload.finalizationOnly
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
+      ...(reasoningActionRecovery && firstCutoffRetry ? { reasoningCutoffRetry: true as const } : {}),
       ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
       ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),

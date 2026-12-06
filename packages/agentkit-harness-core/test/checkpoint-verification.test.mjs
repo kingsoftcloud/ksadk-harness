@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
+import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -14,6 +14,39 @@ const call = name => ({ ...finish(), kind: 'tool_calls', text: '', toolCalls: [{
 const stopHook = { hookId: 'stop', sourceRef: 'host://stop', bindingDigest: `sha256:${'a'.repeat(64)}`,
   executionPolicyDigest: `sha256:${'b'.repeat(64)}`, readOnly: true, events: ['Stop'], timeoutMs: 100,
   maxInputBytes: 64000, maxOutputBytes: 64000, failureMode: 'block' };
+
+test('a denied diagnostic redirects only the bound executor and preserves host acceptance', () => {
+  const verifierRef = 'engine.workspace-command-receipt', verifierVersion = '3';
+  const hostVerification = { verifierRef, verifierVersion, bindingDigest: 'sha256:' + 'a'.repeat(64),
+    evidenceTools: ['run_command'], contextSourceId: null, executorCommand: 'npm test', executorTarget: 'module.js',
+    executorInitialEvidence: 'declared-scope/v1' };
+  const parent = fixture().snapshot;
+  const binding = { contract: 'agentkit.native-child-owner/v1', deliveryMode: 'foreground', parent,
+    parentOperationKey: 'delegate', parentToolCallId: 'delegate-1', parentExecutionFence: 1,
+    childRequestDigest: digest('executor'), role: 'routemind-executor', maxModelCalls: 5, maxToolCalls: 10 };
+  const diagnostic = { callId: 'diagnostic', name: 'run_command', arguments: { command: 'python3 diagnostic.py' } };
+  const result = { status: 'error', content: { ok: false, error_type: 'policy_denied' } };
+  const options = { hostVerification, contract: { objective: 'Repair module.js.', acceptance: [acceptance({ verifierRef, verifierVersion })] },
+    outputRecoveryPolicy: 'response-boundary/v9', limits: { maxModelCalls: 5, maxToolCalls: 10 },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }), tool({ name: 'read_workspace_file' }),
+      tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false })] };
+  for (const childOwnerBinding of [binding, undefined]) {
+    const { config, snapshot } = fixture({ ...options, childOwnerBinding });
+    const current = { ...snapshot, pendingTools: [diagnostic] };
+    const changes = reduceTools(current, [result], [diagnostic], { operationKey: 'diagnose' }, config, digest);
+    const next = { ...current, ...changes, phase: 'preparing_context' };
+    assert.equal(modelToolCatalog(next, config).some(tool => tool.name === 'run_command'), !childOwnerBinding);
+    assert.ok(modelToolCatalog(next, config).some(tool => tool.name === 'edit_workspace_file'));
+    if (!childOwnerBinding) continue;
+    assert.match(next.messages.at(-1).content, /host will run the declared acceptance command/);
+    const repeat = { ...finish(), kind: 'tool_calls', text: '', toolCalls: [{ ...diagnostic, callId: 'repeat' }] };
+    assert.deepEqual(reduceModel({ ...next, usage: { ...next.usage, modelCalls: 1 } }, repeat, config, 0, 0, digest).pendingTools, []);
+    const afterEdit = { ...next, workspaceRevision: 'edited', verification: { status: 'unverified',
+      contractRevision: config.contract.revision, workspaceDependency: 'required', workspaceRevision: 'edited',
+      checks: [{ verifierId: verifierRef, repairable: true, status: 'not_run', evidenceRefs: ['new-revision'] }] } };
+    assert.deepEqual(pendingAcceptanceTool(afterEdit, config, digest)?.arguments, { command: 'npm test' });
+  }
+});
 
 test('automatic acceptance budgets use two distinct, confirmed revisions of the declared command', () => {
   const verifierRef = 'engine.workspace-command-receipt', check = acceptance({ verifierRef });

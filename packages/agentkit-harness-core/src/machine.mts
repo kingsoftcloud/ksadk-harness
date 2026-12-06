@@ -327,12 +327,14 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   if (policies.forRun(config).review.reviewPending(snapshot)) return policies.forRun(config).review.deliveryReviewTools(snapshot, config);
   const submission = finalSubmissionTool(config);
   const deadlineRepair = workspaceRepairInDeliveryWindow(snapshot, config);
+  const diagnosticsDenied = snapshot.context.executorDiagnosticDeniedGoal === snapshot.goalRevision;
   const tools = finalizationOnly(snapshot, config) || toolRoom(snapshot, config) <= 0 ? []
     : browserTaskTools(snapshot, config, wallDeliveryOnly(snapshot, config) && !deadlineRepair
       && !webObservationDue(snapshot, config) && !webVerificationOnly(snapshot, config)
       ? config.tools.flatMap(tool => { const reader = scopedDeliveryReader(tool, snapshot); return reader ? [reader]
-        : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools).filter(tool => config.contract.allowedToolNames === null
-      || config.contract.allowedToolNames.includes(tool.name));
+        : tool.deliveryWrite || policies.forRun(config).delivery.isDeliveryCall(config, tool) ? [tool] : []; }) : config.tools)
+      .filter(tool => (!diagnosticsDenied || tool.name !== 'run_command')
+        && (config.contract.allowedToolNames === null || config.contract.allowedToolNames.includes(tool.name)));
   const executorTarget = scopedInitialEditAfterCutoff(snapshot, config);
   const executorEdit = executorTarget && tools.find(tool => tool.name === 'edit_workspace_file');
   if (executorTarget && executorEdit)
@@ -446,6 +448,8 @@ export function modelToolCatalog(snapshot: RunSnapshot, config: RunConfiguration
   if (scopedInitialEditAfterCutoff(snapshot, config) || currentScopedRepairPath(snapshot, config) || focusedReceiptRepair(snapshot, config)) {
     return advertisedTools(snapshot, config, policies);
   }
+  if (snapshot.context.executorDiagnosticDeniedGoal === snapshot.goalRevision)
+    return discoveryModelTools(snapshot, config, advertisedTools(snapshot, config, policies));
   if ((config.profile.toolCatalogPolicy !== 'stable-task/v1' && config.profile.providerToolSearchPolicy !== 'anthropic-deferred/v1')
     || policies.forRun(config).review.reviewPending(snapshot)) return discoveryModelTools(snapshot, config, advertisedTools(snapshot, config, policies));
   const submission = finalSubmissionTool(config);
@@ -1404,6 +1408,15 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     if (result.sourceObservationState === 'unread' && call.name === 'read_workspace_file' && updated.context.recoveryRepairRead) {
       delete updated.context.recoveryRepairRead;
     }
+    const boundExecutor = config.childOwnerBinding?.role === 'routemind-executor'
+      && config.childOwnerBinding.deliveryMode === 'foreground'
+      && config.hostVerification?.executorInitialEvidence === 'declared-scope/v1';
+    const deniedDiagnostic = boundExecutor && call.name === 'run_command'
+      && call.arguments.command !== config.hostVerification?.executorCommand && result.status === 'error'
+      && result.content && typeof result.content === 'object' && !Array.isArray(result.content)
+      && (result.content.error_type === 'policy_denied' || (result.content.executed === false
+        && ['approval_unavailable', 'approval_rejected', 'policy_denied'].includes(String(result.content.code))));
+    if (deniedDiagnostic) updated.context.executorDiagnosticDeniedGoal = snapshot.goalRevision;
     updated.messages.push({ ...projectToolResultContext(result, config),
       role: 'tool', callId: call.callId, name: call.name,
       ...(config.contextPolicy?.pruneToolResults || config.contextPolicy?.sourceReusePolicy
@@ -1411,6 +1424,9 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
         || call.name === TODO_WRITE && isTodoCall(config, call) && config.modelSurface?.verificationProjection === 'readable-evidence/v1'
         ? { toolOutcome: result.status } : {}),
       ...(definition?.contextRetention === 'persistent' ? { persistent: true } : {}) });
+    if (deniedDiagnostic) updated.messages.push({ role: 'user', kind: 'model_feedback',
+      content: 'The isolated executor cannot run that diagnostic command. Use permitted file reads or edits for the repair. '
+        + 'The host will run the declared acceptance command for the changed revision.' });
     if (updated.toolDiscovery && call.name === TOOL_SEARCH && result.status === 'ok'
       && result.content && typeof result.content === 'object' && !Array.isArray(result.content)) {
       const names = result.content.tool_names;

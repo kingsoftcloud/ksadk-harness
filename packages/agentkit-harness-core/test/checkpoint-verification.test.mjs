@@ -933,6 +933,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'balanced-input-limit-noop-edit'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'first-scoped-recovery'], ['fixed', 'first-scoped-recovery-partial-source'],
+  ['fixed', 'first-scoped-recovery-partial-tool'],
   ['fixed', 'first-scoped-recovery-wire-rejection'],
   ['fixed', 'first-scoped-recovery-thinking-ineffective'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
@@ -943,6 +944,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
   const firstScopedRecovery = scenario.startsWith('first-scoped-recovery');
+  const firstScopedPartialTool = scenario === 'first-scoped-recovery-partial-tool';
   const firstScopedWireRejection = scenario === 'first-scoped-recovery-wire-rejection';
   const firstScopedThinkingIneffective = scenario === 'first-scoped-recovery-thinking-ineffective';
   const firstScopedFallback = firstScopedWireRejection || firstScopedThinkingIneffective;
@@ -1036,9 +1038,16 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       };
       if (requests === cutoffRequest && cutoff) {
         elapsed = needsFollowup ? 85_835 : scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
-        return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
-          outputBoundary: 'no-visible-output/v1', usageReported: true,
-          usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } };
+        return { ...finish(), kind: 'output_limit', text: firstScopedPartialTool ? 'I found the failing branch.' : '',
+          textCommitVersion: 'provider-finished-text/v1',
+          outputBoundary: firstScopedPartialTool ? 'tool-call/v1' : 'no-visible-output/v1', usageReported: true,
+          usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: firstScopedPartialTool ? 7760 : 8192 } };
+      }
+      if (firstScopedPartialTool && requests === repairRequest) {
+        const journal = store.load(scope, 'run').snapshot.messages;
+        assert.ok(journal.some(message => message.kind === 'continuation_fragment' && message.content === 'I found the failing branch.'));
+        assert.ok(request.messages.some(message => message.kind === 'continuation_observation'
+          && message.content.includes('was not executed')));
       }
       if (secondCutoff && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);

@@ -1,4 +1,5 @@
 import { balancedInputRecovery } from './balanced-input-recovery.mjs';
+import { isApprovalDenialReason } from './approval-outcome.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
   ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage } from './contracts.mjs';
@@ -34,13 +35,23 @@ const emptyState = (): ContextPlanningState => ({ history: null, compaction: nul
   compactionsWithoutProgress: 0, progressDigest: null, lastModelCall: 0 });
 export const contextMessageRef = (message: Message, index: number, digest: (value: unknown) => string): string => `message:${index}:${digest(message)}`;
 
+function nonMutatingRepairReceipt(message: Message, config: RunConfiguration): boolean {
+  if (message.history) return false;
+  if (message.toolOutcome === 'ok') return config.tools.some(tool => tool.name === message.name && tool.readOnly);
+  if (message.toolOutcome !== 'error' || message.content.length > 16_384) return false;
+  try {
+    const result = JSON.parse(message.content);
+    return result?.executed === false && isApprovalDenialReason(result.code);
+  } catch { return false; }
+}
+
 function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string) {
   const retired = new Map<string, string>();
-  let currentDraft: { id: string; content: string } | undefined;
+  let currentDraft: { id: string; content: string; index: number } | undefined;
   if (config.outputRecoveryPolicy === 'response-boundary/v9' && config.hostVerification?.workspaceScopePath
     && boundWorkspaceReceiptDelivery(snapshot, config)) {
     const canRetainDiagnosis = !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
-      && snapshot.verificationToolCalls === snapshot.usage.toolCalls
+      && !snapshot.workspaceDirtySinceCheckpoint
       && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length
       && !snapshot.executionRoutingTakeover?.pending && snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId;
     let afterCheck = -1;
@@ -68,11 +79,21 @@ function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, di
       currentDraft = undefined;
       if (fragment.content.length > 512 || fragment.content.includes('```')) continue;
       const end = [...fragment.content.matchAll(/[。！？]|[.!?](?=\s|$)/gu)].at(-1);
-      if (end !== undefined) currentDraft = { id, content: fragment.content.slice(0, end.index + 1) };
+      if (end !== undefined) currentDraft = { id, content: fragment.content.slice(0, end.index + 1), index: index - 1 };
     }
-    if (afterCheck >= 0 && snapshot.messages.slice(afterCheck + 1).some(message => message.role === 'tool'
-      || message.role === 'user' && (message.inputId !== undefined || !message.kind
-        || message.kind === 'user_input' || message.kind === 'guidance'))) currentDraft = undefined;
+    if (currentDraft) {
+      const following = snapshot.messages.slice(afterCheck + 1);
+      const receipts = following.filter(message => message.role === 'tool');
+      const draftOffset = currentDraft.index - afterCheck - 1;
+      // Read-only observations and denied effects can precede the diagnosis
+      // without making the current workspace check stale.
+      if (snapshot.verificationToolCalls === null || receipts.length !== snapshot.usage.toolCalls - snapshot.verificationToolCalls
+        || receipts.length && snapshot.workspaceObservationStatus !== 'captured'
+        || receipts.some(message => !nonMutatingRepairReceipt(message, config))
+        || following.slice(draftOffset + 1).some(message => message.role === 'tool')
+        || following.some(message => message.role === 'user' && (message.inputId !== undefined || !message.kind
+          || message.kind === 'user_input' || message.kind === 'guidance'))) currentDraft = undefined;
+    }
   }
   // This affects the counted request only. The original fragment remains
   // visible in the journal, and sealed response suffixes keep their text.

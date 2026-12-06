@@ -1013,6 +1013,7 @@ test('a short interrupted diagnosis only carries forward for the currently faile
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
     tools: [tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'read_workspace_file', readOnly: true }),
       tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
   });
   const diagnosis = 'The parser ends the object at the end of a string.';
@@ -1029,8 +1030,21 @@ test('a short interrupted diagnosis only carries forward for the currently faile
     messages: [...snapshot.messages, checked, fragment, observation] };
   const counters = { countRequest: async (messages, tools) => count(messages, tools), countText: async text => Math.ceil(text.length / 4) };
   const laterGuidance = { role: 'user', kind: 'guidance', content: 'The task has changed.' };
+  const toolPair = (id, name, toolOutcome, content) => [
+    { role: 'assistant', content: '', toolCalls: [{ callId: id, name, arguments: {} }] },
+    { role: 'tool', name, callId: id, toolOutcome, content: JSON.stringify(content) },
+  ];
+  const read = toolPair('read', 'read_workspace_file', 'ok', { content: 'Source excerpt' });
+  const denied = toolPair('denied', 'run_command', 'error', { code: 'approval_unavailable', executed: false });
+  const command = toolPair('command', 'run_command', 'ok', { exit_code: 0 });
+  const afterObservations = (...observations) => ({ ...current, workspaceObservationStatus: 'captured',
+    usage: { ...current.usage, toolCalls: observations.length },
+    messages: [...snapshot.messages, checked, ...observations.flat(), fragment, observation] });
   for (const [state, retained] of [[current, true], [{ ...current, workspaceRevision: 'v2' }, false],
-    [{ ...current, messages: [...current.messages, laterGuidance] }, false]]) {
+    [{ ...current, messages: [...current.messages, laterGuidance] }, false],
+    [afterObservations(read, denied), true], [afterObservations(read, command), false],
+    [{ ...afterObservations(read, denied), workspaceDirtySinceCheckpoint: true }, false],
+    [{ ...afterObservations(read), messages: [...current.messages, ...read] }, false]]) {
     const result = await planNativeContext(state, config, config.tools, counters, digest, false, false);
     assert.equal(result.action, 'ready', result.reason);
     assert.equal(result.admission.maxOutputTokens, config.profile.maxOutputTokens);

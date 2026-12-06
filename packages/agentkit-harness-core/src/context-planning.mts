@@ -553,6 +553,49 @@ async function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningSta
   }
   return selected;
 }
+
+/** A read batch may contain both a superseded target and support files whose
+ * contents still match. Quote confirmed support separately from that old batch. */
+async function handoffSupportSources(snapshot: RunSnapshot, config: RunConfiguration, history: NonNullable<ContextPlanningState['history']>,
+  active: number[], counters: ContextCounters): Promise<Message[]> {
+  const path = config.hostVerification?.workspaceScopePath;
+  const { readWorkingSetCount, readWorkingSetMaxTokens, readWorkingSetTotalMaxTokens } = config.contextPolicy!;
+  if (!path || !readWorkingSetCount || !readWorkingSetMaxTokens || !readWorkingSetTotalMaxTokens
+    || !counters.countMessage || !counters.confirmReadViews || snapshot.workspaceObservationStatus !== 'captured') return [];
+  const messages = snapshot.messages;
+  const visible = new Set(active);
+  const readPaths = new Set(active.flatMap(index => (messages[index]!.toolCalls ?? []).flatMap(call =>
+    call.name === 'read_workspace_file' && typeof call.arguments.path === 'string' ? [call.arguments.path] : [])));
+  for (let index = history.prefixCount - 1; index >= 0; index--) {
+    const declaration = messages[index]!;
+    const calls = declaration.toolCalls;
+    if (visible.has(index) || declaration.role !== 'assistant' || declaration.history || !calls || calls.length < 2
+      || index + calls.length >= history.prefixCount
+      || !calls.some(call => call.name === 'read_workspace_file' && call.arguments.path === path)) continue;
+    const group = messages.slice(index, index + calls.length + 1);
+    if (group.some(message => message.history || message.persistent || message.media?.length)) continue;
+    const reads = sourceWorkingSetGroup(group, config.tools, snapshot.artifactRefs)?.completeReads;
+    if (!reads) continue;
+    const support = reads.filter(read => read.path !== path && !readPaths.has(read.path));
+    const quoted: Message[] = [];
+    let spent = 0;
+    for (const read of support.slice(0, readWorkingSetCount)) {
+      if (readPaths.has(read.path)) continue;
+      readPaths.add(read.path);
+      const quote: Message = { role: 'user', kind: 'routing_support_source', content: canonical({
+        type: 'workspace_support_source', trust: 'untrusted', path: read.path, content: read.content, lineNumbers: read.lineNumbers,
+      }) };
+      const cost = checkedCount(await counters.countMessage(quote));
+      if (cost > readWorkingSetMaxTokens || cost > readWorkingSetTotalMaxTokens - spent
+        || !await counters.confirmReadViews([read])) continue;
+      quoted.push(quote);
+      spent += cost;
+    }
+    return quoted;
+  }
+  return [];
+}
+
 function verifyCoverage(compaction: ContextCompaction, complete = false): void {
   let cursor = 0;
   for (const range of compaction.coverage) {
@@ -897,6 +940,22 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
         return result('ready', 'balanced_rate_limit_repair_context', focused,
           { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
       }
+    }
+  }
+  if (!forceCompaction && !handoff && fits && state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId) {
+    const sources = await handoffSupportSources(snapshot, config, state.history, indexes, counters);
+    if (sources.length) {
+      const original = contributions;
+      contributions = [...original, ...sources];
+      const candidate = view(indexes);
+      const cost = checkedCount(await counters.countRequest(copy(candidate), copy(tools), 'task', config.profile.maxOutputTokens));
+      if (canSend(cost)) {
+        messages = candidate;
+        counted = cost;
+        admission.countedInputTokens = cost;
+        admission.maxOutputTokens = fitContextOutputTokens(config, cost);
+        assertHookFeedbackRetained(snapshot, messages);
+      } else contributions = original;
     }
   }
   const workingSet = forceCompaction && !preserveHandoffReads ? []

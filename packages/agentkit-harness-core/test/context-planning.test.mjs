@@ -906,6 +906,61 @@ test('scoped takeover retains only budgeted complete support reads rechecked on 
   }
 });
 
+test('a bounded takeover recovers confirmed support from an omitted mixed read batch', async t => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = setup(t, {
+    contract: { objective: 'Fix target.js.', acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    contextPolicy: { readWorkingSetCount: 6, readWorkingSetMaxTokens: 350, readWorkingSetTotalMaxTokens: 650 },
+  });
+  const sources = { 'target.js': 'old target', 'public.json': 'current input', 'test.js': 'stale test' };
+  const files = Object.entries(sources);
+  const batch = { role: 'assistant', content: '', toolCalls: files.map(([path]) => ({
+    callId: path, name: 'read_workspace_file', arguments: { path },
+  })) };
+  const read = ([path, text]) => ({ role: 'tool', name: 'read_workspace_file', callId: path, toolOutcome: 'ok',
+    content: canonical({ ok: true, path, content: '1 | ' + text, partial: false, truncated: false,
+      total_lines: 1, read_range: { start: 1, end: 1 } }) });
+  const old = [...snapshot.messages, batch, ...files.map(read)];
+  const state = { ...snapshot, phase: 'preparing_context', workspaceObservationStatus: 'captured', workspaceRevision: 'edited',
+    messages: [...old, { role: 'assistant', content: '', toolCalls: [{
+      callId: 'fresh-target', name: 'read_workspace_file', arguments: { path: 'target.js' },
+    }] }, { ...read(['target.js', 'current target']), callId: 'fresh-target' }],
+    contextState: { history: { prefixCount: old.length, prefixDigest: digest(old), contractDigest: digest(config.contract),
+      tokenizerDigest: config.contextPolicy.tokenizerDigest, retainedRefs: snapshot.messages.map((message, index) =>
+        contextMessageRef(message, index, digest)), summary: 'A failed check still needs repair.' },
+    compaction: null, compactions: 1, compactionsWithoutProgress: 0, lastModelCall: 1 },
+    executionRoutingTakeover: { active: { budgetRunId: snapshot.runId, limits: { maxInputTokens: 1000 } } } };
+  const unchanged = structuredClone(state);
+  const checked = [];
+  const counters = {
+    countRequest: async (messages, tools) => count(messages, tools),
+    countText: async text => Math.ceil(text.length / 4),
+    countMessage: async message => Math.ceil(canonical(message).length / 4),
+    async confirmReadViews([view]) {
+      checked.push(view.path);
+      return view.path === 'public.json' && view.content === '1 | current input';
+    },
+  };
+  const projected = await planNativeContext(state, config, config.tools, counters, digest, false, false);
+  assert.equal(projected.action, 'ready', projected.reason);
+  assert.deepEqual(checked, ['public.json', 'test.js']);
+  assert.deepEqual(projected.messages.filter(message => message.kind === 'routing_support_source').map(message => JSON.parse(message.content)),
+    [{ type: 'workspace_support_source', trust: 'untrusted', path: 'public.json', content: '1 | current input', lineNumbers: true }]);
+  assert.ok(projected.messages.some(message => message.callId === 'fresh-target'));
+  assert.ok(!projected.messages.some(message => /old target|stale test/.test(message.content)));
+  validateContextMessages(projected.messages);
+  assert.deepEqual(state, unchanged);
+  assert.equal(projected.admission.countedInputTokens, await counters.countRequest(projected.messages, config.tools));
+  const limited = await planNativeContext(state, config, config.tools, counters, digest, false, false, [], undefined,
+    { request: projected.admission.countedInputTokens - 1 });
+  assert.equal(limited.action, 'ready', limited.reason);
+  assert.ok(!limited.messages.some(message => message.kind === 'routing_support_source'));
+});
+
 for (const scenario of ['workspace-repair', 'suffix', 'unbound', 'uncertified']) {
   test(`planning preserves the journal while projecting only a scoped repair cutoff (${scenario})`, async t => {
     const verifierRef = 'engine.workspace-command-receipt';

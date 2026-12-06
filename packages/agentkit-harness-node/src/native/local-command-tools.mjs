@@ -355,6 +355,14 @@ export function createNativeLocalCommandTools(options = {}) {
     async execute(request, observations) {
       const sourceRunId = request?.runId;
       const { launchedCommand, ...result } = await transport.execute(request, observations);
+      const content = result.content;
+      if (result.status === 'ok' && content?.ok === true && content.task_id
+        && ['run_command', 'read_command_output'].includes(request.call.name)
+        && TERMINAL.has(content.status) && content.status !== 'unknown'
+        && content.evidence_incomplete === false && content.output_may_be_truncated === false) {
+        result.content = { ...content, instruction: 'The command is terminal and there is no more retained output at these cursors. '
+          + 'Use the recorded outcome and exit code. Read an earlier cursor only if you need to revisit earlier output.' };
+      }
       return { ...result, ...(launchedCommand ? { backgroundCommandRef: { ...launchedCommand, sourceRunId } } : {}) };
     } });
 }

@@ -912,6 +912,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
   ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-followup-revision'],
+  ['fixed', 'balanced-input-limit-reuse-support'], ['fixed', 'balanced-input-limit-support-too-large'],
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
@@ -921,7 +922,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
-  const followupRevision = scenario === 'balanced-input-limit-followup-revision';
+  const reuseSupport = scenario === 'balanced-input-limit-reuse-support' || scenario === 'balanced-input-limit-support-too-large';
+  const supportTooLargeOnWire = scenario === 'balanced-input-limit-support-too-large';
+  const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport;
   const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
@@ -953,24 +956,45 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1', enabled: true, pruneToolResults: true,
       triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
-      maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2 },
+      maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2,
+      ...(reuseSupport ? { readWorkingSetCount: 6, readWorkingSetMaxTokens: 350, readWorkingSetTotalMaxTokens: 650 } : {}) },
     limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 235_000 },
   });
   const store = new MemoryRunStore();
   const receipts = [];
+  const supportPaths = ['module.js', 'support.js', 'stale.js', 'large.js'];
+  const supportChecks = [];
+  const checkSupport = request => {
+    if (!reuseSupport) return;
+    const quotes = request.messages.filter(message => message.kind === 'routing_support_source').map(message => JSON.parse(message.content));
+    assert.deepEqual(quotes.map(quote => quote.path), supportTooLargeOnWire ? [] : ['support.js']);
+    if (quotes.length) assert.equal(quotes[0].content, '1 | check the expected value');
+    assert.ok(!request.messages.some(message => message.callId === 'original-support-0'));
+    assert.ok(supportChecks.includes('support.js') && supportChecks.includes('stale.js'));
+    assert.ok(!supportChecks.includes('large.js'));
+  };
   const requestsSeen = [];
   let elapsed = 0, revision = 0, requests = 0, recoveryReads = 0;
   const kernel = new NativeKernel({ store, owner: 'late-routed-repair', digest, monotonicNow: () => elapsed, ports: {
     workspace: { async observe() { return { status: 'ok', revision: 'v' + revision, changedPaths: [] }; },
-      async confirmReadViews() { return !changedSource; } },
+      async confirmReadViews({ views }) {
+        if (reuseSupport) supportChecks.push(...views.map(view => view.path));
+        return !changedSource && views.every(view => view.path !== 'stale.js');
+      } },
     context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'fixture/v1',
       countRequest: async ({ messages }) => inputLimited
-        ? messages.reduce((count, message) => count + Math.ceil(message.content.length / 4), 20) : 20,
-      countText: async () => 10 } },
+        ? messages.reduce((count, message) => count + Math.ceil(message.content.length / 4)
+          + (supportTooLargeOnWire && message.kind === 'routing_support_source' ? 20_000 : 0), 20) : 20,
+      countText: async () => 10,
+      countMessage: async ({ message }) => Math.ceil(message.content.length / 4) } },
     model: { async generate(request) {
       requestsSeen.push({ tools: request.tools.map(tool => tool.name), choice: request.toolChoice });
       if (++requests === 1) {
         if (!cutoff) elapsed = 211_000;
+        if (reuseSupport) return { ...call('read_workspace_file'),
+          toolCalls: supportPaths.map((path, index) => ({
+            callId: 'original-support-' + index, name: 'read_workspace_file', arguments: { path },
+          })) };
         if (inputLimited) return { ...call('read_workspace_file'),
           toolCalls: [{ callId: 'support-read', name: 'read_workspace_file', arguments: { path: 'support.js' } }] };
         return call('read_workspace_file');
@@ -1011,7 +1035,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       }
       if (inputLimited && requests === repairRequest + 1) {
         assert.deepEqual(receipts, [0, 1]);
-        assert.ok(request.messages.some(message => message.callId === 'support-read'));
+        assert.ok(request.messages.some(message => message.callId === (reuseSupport ? 'original-support-1' : 'support-read')));
         return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit', retryAfterMs: 1,
           failureDiagnostic: { contract: tokensPerMinute ? 'model-failure-diagnostic/v5' : 'model-failure-diagnostic/v4',
             protocol: 'openai-chat', phase: 'http-error', code: 'http_rate_limit', httpStatus: 429,
@@ -1047,6 +1071,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'read_workspace_file'
           && message.content.includes('module.exports = 2;')));
         assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
+        checkSupport(request);
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'third-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
@@ -1070,6 +1095,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);
           assert.equal(store.events(scope, 'run').filter(event => event.kind === 'context.balanced_recovery_source_scheduled').length,
             Number(balanced));
+          checkSupport(request);
         }
         assert.ok(request.tools.some(tool => tool.name === 'edit_workspace_file'
           && tool.parameters.properties.path.enum[0] === 'module.js'));
@@ -1104,10 +1130,12 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
     tools: { async execute({ call: action }) {
       if (inputLimited && action.name === 'read_workspace_file') {
         const { path } = action.arguments;
-        if (action.callId !== 'support-read') recoveryReads++;
+        if (action.callId !== 'support-read' && !action.callId.startsWith('original-support-')) recoveryReads++;
         return { status: 'ok', content: { ok: true, path,
           content: path === 'module.js' ? `1 | module.exports = ${revision};` + (oversizedRead ? 'large source '.repeat(2000) : '')
-            : 'old support text '.repeat(1000),
+            : reuseSupport && path === 'support.js' ? '1 | check the expected value'
+              : reuseSupport && path === 'stale.js' ? '1 | this file has since changed'
+                : 'old support text '.repeat(1000),
           partial: incompleteRead && path === 'module.js', truncated: false,
           read_range: { start: 1, end: 1 }, total_lines: 1 } };
       }

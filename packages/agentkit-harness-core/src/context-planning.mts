@@ -554,10 +554,9 @@ async function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningSta
   return selected;
 }
 
-/** A read batch may contain both a superseded target and support files whose
- * contents still match. Quote confirmed support separately from that old batch. */
-async function handoffSupportSources(snapshot: RunSnapshot, config: RunConfiguration, history: NonNullable<ContextPlanningState['history']>,
-  active: number[], counters: ContextCounters): Promise<Message[]> {
+/** Quote unchanged support separately from old reads of a superseded target. */
+async function confirmedSupportSources(snapshot: RunSnapshot, config: RunConfiguration, prefixCount: number,
+  active: number[], counters: ContextCounters, allowance = Infinity): Promise<Message[]> {
   const path = config.hostVerification?.workspaceScopePath;
   const { readWorkingSetCount, readWorkingSetMaxTokens, readWorkingSetTotalMaxTokens } = config.contextPolicy!;
   if (!path || !readWorkingSetCount || !readWorkingSetMaxTokens || !readWorkingSetTotalMaxTokens
@@ -566,34 +565,36 @@ async function handoffSupportSources(snapshot: RunSnapshot, config: RunConfigura
   const visible = new Set(active);
   const readPaths = new Set(active.flatMap(index => (messages[index]!.toolCalls ?? []).flatMap(call =>
     call.name === 'read_workspace_file' && typeof call.arguments.path === 'string' ? [call.arguments.path] : [])));
-  for (let index = history.prefixCount - 1; index >= 0; index--) {
+  const quoted: Message[] = [];
+  const budget = Math.min(readWorkingSetTotalMaxTokens, allowance);
+  let spent = 0, considered = 0;
+  for (let index = prefixCount - 1; index >= 0 && considered < readWorkingSetCount && spent < budget; index--) {
     const declaration = messages[index]!;
+    if (declaration.role === 'user' && !declaration.history && declaration.content === snapshot.goal) break;
     const calls = declaration.toolCalls;
     if (visible.has(index) || declaration.role !== 'assistant' || declaration.history || !calls || calls.length < 2
-      || index + calls.length >= history.prefixCount
+      || index + calls.length >= prefixCount
       || !calls.some(call => call.name === 'read_workspace_file' && call.arguments.path === path)) continue;
     const group = messages.slice(index, index + calls.length + 1);
     if (group.some(message => message.history || message.persistent || message.media?.length)) continue;
     const reads = sourceWorkingSetGroup(group, config.tools, snapshot.artifactRefs)?.completeReads;
     if (!reads) continue;
-    const support = reads.filter(read => read.path !== path && !readPaths.has(read.path));
-    const quoted: Message[] = [];
-    let spent = 0;
-    for (const read of support.slice(0, readWorkingSetCount)) {
-      if (readPaths.has(read.path)) continue;
+    for (const read of reads) {
+      if (considered >= readWorkingSetCount || spent >= budget) break;
+      if (read.path === path || readPaths.has(read.path)) continue;
       readPaths.add(read.path);
+      considered++;
       const quote: Message = { role: 'user', kind: 'routing_support_source', content: canonical({
         type: 'workspace_support_source', trust: 'untrusted', path: read.path, content: read.content, lineNumbers: read.lineNumbers,
       }) };
       const cost = checkedCount(await counters.countMessage(quote));
-      if (cost > readWorkingSetMaxTokens || cost > readWorkingSetTotalMaxTokens - spent
+      if (cost > readWorkingSetMaxTokens || cost > budget - spent
         || !await counters.confirmReadViews([read])) continue;
       quoted.push(quote);
       spent += cost;
     }
-    return quoted;
   }
-  return [];
+  return quoted;
 }
 
 function verifyCoverage(compaction: ContextCompaction, complete = false): void {
@@ -914,7 +915,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const refs = refsOf(snapshot.messages, digest), continuity = contextContinuity(snapshot, config, policies);
   let planningMessages = snapshot.messages;
   const prunedGroups = new Set<number>();
-  const view = (selected: number[], summary = state.history?.summary ?? '') => withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, contributions);
+  const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) =>
+    withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, additions);
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));
   let fits = canSend(counted);
   const admission: ContextAdmission = { sourceDigest: contextSourceDigest(snapshot, digest), toolsDigest: digest(tools),
@@ -933,9 +935,21 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       || snapshot.messages[group[0]!]!.kind !== 'balanced_recovery_source');
     const repair = await balancedRepairIndexes(snapshot, config, available, recoverySource, recovery.path, digest, counters.confirmReadViews);
     if (repair) {
-      const focused = view(repair.selected).map(message => compactBalancedRepairContinuity(message, snapshot, repair.acceptanceArtifacts));
-      const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
-      if (canSend(post) && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
+      const focus = (additions = contributions) => view(repair.selected, undefined, additions)
+        .map(message => compactBalancedRepairContinuity(message, snapshot, repair.acceptanceArtifacts));
+      const price = async (candidate: Message[]) =>
+        checkedCount(await counters.countRequest(copy(candidate), copy(tools), 'task', config.profile.maxOutputTokens));
+      let focused = focus(), post = await price(focused);
+      const minimumSaving = policy.pruneMinSavedTokens ?? 256;
+      if (canSend(post) && counted - post >= minimumSaving) {
+        // Preserve at least half of the reduction when restoring optional file context.
+        const ceiling = counted - Math.max(minimumSaving, Math.ceil((counted - post) / 2));
+        const sources = await confirmedSupportSources(snapshot, config, recoverySource[0]!, repair.selected, counters, ceiling - post);
+        if (sources.length) {
+          const candidate = focus([...contributions, ...sources]);
+          const cost = await price(candidate);
+          if (cost <= ceiling && canSend(cost)) { focused = candidate; post = cost; }
+        }
         assertHookFeedbackRetained(snapshot, focused);
         return result('ready', 'balanced_rate_limit_repair_context', focused,
           { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
@@ -943,7 +957,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     }
   }
   if (!forceCompaction && !handoff && fits && state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId) {
-    const sources = await handoffSupportSources(snapshot, config, state.history, indexes, counters);
+    const sources = await confirmedSupportSources(snapshot, config, state.history.prefixCount, indexes, counters);
     if (sources.length) {
       const original = contributions;
       contributions = [...original, ...sources];

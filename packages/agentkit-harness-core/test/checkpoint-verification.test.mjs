@@ -983,7 +983,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'first-scoped-recovery-wire-rejection'],
   ['fixed', 'first-scoped-recovery-thinking-ineffective'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered'],
-  ['fixed', 'verified-second-cutoff-local-window']])
+  ['fixed', 'verified-second-cutoff-local-window'], ['fixed', 'verified-second-cutoff-no-deadline']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
   const prematureDraft = scenario === 'premature-repair-draft';
@@ -1002,7 +1002,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport;
   const tokensPerMinute = scenario === 'balanced-input-limit-token-minute' || followupRevision;
   const secondCutoff = scenario.startsWith('verified-second-cutoff');
-  const localReasoningWindow = scenario.endsWith('-local-window');
+  const noDeadline = scenario.endsWith('-no-deadline');
+  const localReasoningWindow = noDeadline || scenario.endsWith('-local-window');
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const unchangedEdit = scenario === 'balanced-input-limit-noop-edit';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection || unchangedEdit;
@@ -1041,7 +1042,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       triggerRatio: 0.72, targetRatio: 0.45, summaryMaxTokens: 1000, maxCompactions: null,
       maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 2, maxSummaryRetries: 2,
       ...(reuseSupport ? { readWorkingSetCount: 6, readWorkingSetMaxTokens: 350, readWorkingSetTotalMaxTokens: 650 } : {}) },
-    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, effectTimeoutMs: 235_000 },
+    limits: { maxWallMs: noDeadline ? null : 240_000, finalizationReserveWallMs: noDeadline ? 0 : 30_000, effectTimeoutMs: 235_000 },
   });
   const store = new MemoryRunStore();
   const receipts = [];
@@ -1106,6 +1107,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.deepEqual(receipts, [0, 1]);
         if (localReasoningWindow) {
           assert.ok(request.reasoningOnlyWindowMs >= 10_000 && request.reasoningOnlyWindowMs < 80_000);
+          if (noDeadline) assert.equal(request.reasoningOnlyWindowMs, Math.floor(85_835 / 2));
           elapsed += request.reasoningOnlyWindowMs;
           return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
             outputBoundary: 'no-visible-output/v1', usageReported: false, reasoningOutputObserved: 'provider-thinking/v1',

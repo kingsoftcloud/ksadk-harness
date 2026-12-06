@@ -1123,7 +1123,7 @@ export class NativeKernel {
             request.messages, request.tools, request.profile, this.digest), this.digest);
           const settledAt = this.monotonicNow();
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
-            { elapsedMs: this.elapsed(snapshot, settledAt) });
+            { elapsedMs: this.elapsed(snapshot, settledAt), modelElapsedMs: settledAt - started });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
           if (['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
             if (request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
@@ -1974,15 +1974,17 @@ export class NativeKernel {
           && configuration.outputRecoveryPolicy === 'response-boundary/v9' && request.profile.streaming !== false
           && snapshot.continuations === 0
           && !request.reasoningCutoffRetry && !request.scopedActionRetry && !request.advisedRepairRetry
-          && configuration.limits.maxWallMs !== null && modelRoom(snapshot, configuration) > 0
+          && modelRoom(snapshot, configuration) > 0
           && window && typeof window === 'object' && !Array.isArray(window)
           && window.goalRevision === snapshot.goalRevision && window.yieldedRevision !== snapshot.workspaceRevision
           && window.route === reasoningWindowRoute(snapshot, configuration, this.digest)
           && !!configuration.hostVerification?.workspaceScopePath && snapshot.workspaceObservationStatus === 'captured'
           && !snapshot.workspaceDirtySinceCheckpoint && canRequestReasoningRepair(snapshot, configuration, request.tools)) {
-          const available = configuration.limits.maxWallMs - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration);
           // Keep most of the available time for the next concrete action and its check.
-          const thinkingWindow = Math.floor(available / 3);
+          const limit = configuration.limits.maxWallMs;
+          const thinkingWindow = limit === null
+            ? Math.floor(typeof window.sampleMs === 'number' ? window.sampleMs / 2 : 0)
+            : Math.floor((limit - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration)) / 3);
           if (thinkingWindow >= 10_000) request.reasoningOnlyWindowMs = thinkingWindow;
         }
         if (!review && !request.finalizationOnly && snapshot.providerErrors === 0

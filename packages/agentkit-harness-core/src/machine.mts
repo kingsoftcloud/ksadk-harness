@@ -843,7 +843,7 @@ export function validateModelResult(input: ModelResult): ModelResult {
 }
 export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: RunConfiguration, now: number, random: number,
   digest: (value: unknown) => string = canonical, responseId = `${snapshot.runId}:review:${snapshot.usage.modelCalls}`, policies = new NativePolicyRegistry(),
-  timing?: { elapsedMs: number }): Partial<RunSnapshot> {
+  timing?: { elapsedMs: number; modelElapsedMs?: number }): Partial<RunSnapshot> {
   const validated = validateModelResult(input);
   const result = validated.kind === 'tool_calls' && !policies.forRun(config).review.reviewPending(snapshot)
     ? { ...validated, toolCalls: resolveDiscoveredCalls(snapshot, config, validated.toolCalls) } : validated;
@@ -1216,12 +1216,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           && !!config.hostVerification?.workspaceScopePath && canRequestReasoningRepair(snapshot, config, config.tools);
         const previousWindow = snapshot.context.reasoningWindow;
         const route = meteredScopedCutoff || yieldedReasoning ? reasoningWindowRoute(snapshot, config, digest) : null;
-        const alreadyYielded = previousWindow && typeof previousWindow === 'object' && !Array.isArray(previousWindow)
-          && previousWindow.goalRevision === snapshot.goalRevision && previousWindow.route === route
-          && previousWindow.yieldedRevision === snapshot.workspaceRevision;
+        const previous = previousWindow && typeof previousWindow === 'object' && !Array.isArray(previousWindow)
+          && previousWindow.goalRevision === snapshot.goalRevision && previousWindow.route === route ? previousWindow : null;
+        const sampleMs = meteredScopedCutoff ? timing?.modelElapsedMs : previous?.sampleMs;
         const reasoningWindow = meteredScopedCutoff || yieldedReasoning
           ? { goalRevision: snapshot.goalRevision, route,
-            ...(yieldedReasoning || alreadyYielded ? { yieldedRevision: snapshot.workspaceRevision } : {}) } : undefined;
+            ...(typeof sampleMs === 'number' && Number.isFinite(sampleMs) && sampleMs > 0 ? { sampleMs } : {}),
+            ...(yieldedReasoning || previous?.yieldedRevision === snapshot.workspaceRevision
+              ? { yieldedRevision: snapshot.workspaceRevision } : {}) } : undefined;
         const verifiedCutoffRepair = config.outputRecoveryPolicy === 'response-boundary/v9'
           && config.profile.providerFamily === 'openai-chat' && config.contextPolicy?.enabled
           && !snapshot.continuations && (reasoningStall(result) || yieldedReasoning)

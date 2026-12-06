@@ -149,10 +149,10 @@ function acceptanceTaskId(message: Message, call: ToolCall | undefined, command:
   } catch { return null; }
 }
 
-/** Count only complete source reads made after the current failed check.
+/** Count only complete log and source reads made after the current failed check.
  * A new revision, another edit attempt, or different source bytes invalidates older reads. */
 export function failedAcceptanceRepairEvidence(snapshot: RunSnapshot, config: RunConfiguration, path: string) {
-  const none = { outputRead: false, repeatedSource: false };
+  const none = { outputRead: false, repeatedOutput: false, repeatedSource: false };
   const command = workspaceAcceptanceCommand(snapshot, config);
   if (!command || !snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
     || snapshot.backgroundCommands.some(item => !item.notified)) return none;
@@ -166,14 +166,23 @@ export function failedAcceptanceRepairEvidence(snapshot: RunSnapshot, config: Ru
   }
   if (!checkedTask) return none;
   const recent = snapshot.messages.slice(checkIndex + 1);
-  const outputRead = recent.some(message => {
-    if (message.role !== 'tool' || message.name !== 'read_command_output' || message.toolOutcome !== 'ok' || !message.callId) return false;
+  const completeLogs = new Map<string, string>();
+  let repeatedOutput = false;
+  for (const message of recent) {
+    if (message.role !== 'tool' || message.history) continue;
+    repeatedOutput = false;
+    if (message.name !== 'read_command_output' || message.toolOutcome !== 'ok' || !message.callId) continue;
     const log = calls.get(message.callId), task = log?.arguments.task_id;
-    return log?.name === 'read_command_output' && typeof task === 'string' && task === checkedTask
-      && (log.arguments.stdout_cursor ?? 0) === 0 && (log.arguments.stderr_cursor ?? 0) === 0
-      && terminalCommandOutput(message, task, 0) !== null;
-  });
-  if (!outputRead) return none;
+    if (log?.name !== 'read_command_output' || typeof task !== 'string' || task !== checkedTask
+      || (log.arguments.stdout_cursor ?? 0) !== 0 || (log.arguments.stderr_cursor ?? 0) !== 0) continue;
+    const output = terminalCommandOutput(message, task, 0);
+    if (!output) continue;
+    const key = canonical([output.stdout, output.stderr, output.stdout_cursor, output.stderr_cursor, output.exit_code]);
+    const previous = completeLogs.get(key);
+    if (previous === undefined) completeLogs.set(key, message.callId);
+    else repeatedOutput = previous !== message.callId;
+  }
+  if (!completeLogs.size) return none;
   let hash: string | null = null, completeReads = 0;
   for (const message of recent) {
     if (message.role !== 'tool' || message.history || !message.callId) continue;
@@ -192,7 +201,7 @@ export function failedAcceptanceRepairEvidence(snapshot: RunSnapshot, config: Ru
     }
     if (hash && page?.complete) completeReads++;
   }
-  return { outputRead, repeatedSource: completeReads >= 2 };
+  return { outputRead: true, repeatedOutput, repeatedSource: completeReads >= 2 };
 }
 
 /** Keep the current check's evidence and preview only older accepted results.

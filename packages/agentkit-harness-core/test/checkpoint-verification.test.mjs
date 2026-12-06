@@ -1458,6 +1458,22 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   const earlierRecovery = { ...withLog(logRead, logOutput), context: { ...admitted.context,
     reasoningRepairGoalRevision: failed.goalRevision } };
   assert.equal(logAvailable(earlierRecovery), true, 'Already persisted recovery requests keep their tool catalog.');
+  const anotherLog = (id, output, args = logRead.arguments) => [
+    { role: 'assistant', content: '', toolCalls: [{ ...logRead, callId: id, arguments: args }] },
+    { ...earlierRecovery.messages.at(-1), callId: id, content: JSON.stringify(output) },
+  ];
+  const readAgain = (...messages) => ({ ...earlierRecovery, messages: [...earlierRecovery.messages, ...messages.flat()] });
+  const repeatedLog = readAgain(anotherLog('repeat', logOutput));
+  const followingTools = modelToolCatalog(repeatedLog, logScope).map(tool => tool.name);
+  assert.equal(followingTools.includes('read_command_output'), false);
+  assert.ok(followingTools.includes('edit_workspace_file'));
+  assert.ok(followingTools.includes('read_workspace_file'));
+  assert.equal(logAvailable(readAgain(anotherLog(logRead.callId, logOutput))), true);
+  assert.equal(logAvailable(readAgain(anotherLog('partial', { ...logOutput, evidence_incomplete: true }))), true);
+  assert.equal(logAvailable(readAgain(anotherLog('changed', { ...logOutput, stderr: 'Additional diagnosis.' }))), true);
+  assert.equal(logAvailable(readAgain(anotherLog('page', logOutput, { ...logRead.arguments, stdout_cursor: 23 }))), true);
+  assert.equal(logAvailable(readAgain(anotherLog('repeat', logOutput), fullSource('support-read'))), true);
+  assert.equal(logAvailable({ ...repeatedLog, workspaceRevision: 'v3' }), true);
   const claiming = { ...nextTakeover, usage: { ...nextTakeover.usage, modelCalls: 3 } };
   const rejectedScope = reduceModel(claiming, proposed('tests.js'), scoped, 0, 0, digest);
   assert.deepEqual(rejectedScope.pendingTools, []);

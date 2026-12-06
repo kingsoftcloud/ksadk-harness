@@ -354,14 +354,17 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
     if (edits.length) {
-      const evidence = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+      const recoveredSource = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision;
+      const scopedRecovery = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision;
+      const evidence = recoveredSource || scopedRecovery
         ? failedAcceptanceRepairEvidence(snapshot, config, scopedRepairPath) : null;
-      if (edit && evidence?.repeatedSource && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls)
+      if (edit && recoveredSource && evidence?.repeatedSource && snapshot.context.repeatedRepairReadAt === snapshot.usage.modelCalls)
         return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+      const keepCommandLogs = !(recoveredSource && evidence?.outputRead || evidence?.repeatedOutput);
       const readers = tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
-        || !evidence?.outputRead && tool.name === 'read_command_output'));
+        || keepCommandLogs && tool.name === 'read_command_output'));
       return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
-        ...readers.map(tool => evidence?.repeatedSource && tool.name === 'read_workspace_file' ? {
+        ...readers.map(tool => recoveredSource && evidence?.repeatedSource && tool.name === 'read_workspace_file' ? {
           ...tool, description: tool.description + ' The complete contents of ' + JSON.stringify(scopedRepairPath)
             + ' are already available. Read a supporting file only if needed to explain the current failure.',
         } : tool)];

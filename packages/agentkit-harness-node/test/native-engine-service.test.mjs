@@ -1692,6 +1692,7 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-rejected'],
   [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-ignored'],
   [true, false, false, false, undefined, false, false, false, false, false, 'headers-timeout'],
+  [true, false, false, false, undefined, false, false, false, false, false, 'draft-resume'],
   [false, false, true, false, undefined, false, false, false, false, false, 'baseline-rejected'],
   [false, false, true, false, undefined, false, false, false, true, false, 'baseline-rejected'],
 ])
@@ -1714,6 +1715,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   const outsideScope = childFails === 'outsideScope';
   const earlyAction = typeof initialEvidence === 'string' && initialEvidence.startsWith('early-');
   const stalledHeaders = initialEvidence === 'headers-timeout';
+  const retryDraft = initialEvidence === 'draft-resume';
   const failedBeforePatch = initialEvidence === 'baseline-rejected';
   function reasoningCutoff() {
     const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
@@ -1758,7 +1760,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
               options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
             });
             if (earlyAction) return reasoningCutoff();
-            action = initialEvidence === 'reused' ? ['run_command', { command }] : write(42);
+            action = initialEvidence === 'reused' ? ['run_command', { command }] : write(retryDraft ? 2 : 42);
           } else if (earlyAction) {
             assert.ok(childCalls === 2 || childCalls === 3 && initialEvidence !== 'early-accepted');
             assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
@@ -1772,6 +1774,16 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           } else if (stalledHeaders) {
             assert.equal(childCalls, 2);
             assert.ok(request.messages.some(message => message.content?.includes?.('1 !== 42')));
+            action = write(42);
+          } else if (retryDraft) {
+            assert.ok(request.messages.some(message => message.content?.includes?.('2 !== 42')));
+            if (childCalls === 2) return Response.json({ error: { message: 'Provider rejected the first executor repair.' } }, { status: 400 });
+            assert.equal(childCalls, 3);
+            assert.ok(request.messages.some(message => {
+              if (message.role !== 'tool') return false;
+              const receipt = JSON.parse(message.content);
+              return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(2);
+            }));
             action = write(42);
           } else {
             assert.equal(initialEvidence, 'reused');
@@ -1834,7 +1846,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
         const request = JSON.parse(options.body);
         if (parentCalls === 1) {
           assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(1));
-          const result = request.messages.find(message => message.role === 'user'
+          const result = request.messages.findLast(message => message.role === 'user'
             && typeof message.content === 'string' && message.content.includes('"source":"child_result"'));
           const observation = JSON.parse(result.content);
           const delegate = JSON.parse(observation.result);
@@ -1933,7 +1945,12 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       payload: { interactionId: approval.interactionId, decision: 'allow' } });
     result = await runtime.run('parent');
   }
-  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls }));
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls,
+    ...(retryDraft ? { routing: runtime.events('parent', 0).filter(event => event.kind.startsWith('routing.')
+      || event.kind === 'tool.completed' || event.kind === 'effect.failure_observed')
+      .map(event => [event.kind, event.payload.name, event.payload.status,
+        event.payload.status === 'error' ? event.payload.content : null, event.payload.cause, event.payload.continuationOf]),
+    childDelivery: result.messages.filter(message => message.kind === 'background_child_observation').map(message => JSON.parse(message.content)) } : {}) }));
   if (passes) {
     assert.ok(review);
     assert.equal(review.path, 'solution.cjs');
@@ -1947,7 +1964,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
+    assert.equal(childCalls, retryDraft ? 3 : earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
       : initialEvidence === 'reused' || stalledHeaders ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
       : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
   } else if (outsideScope) {
@@ -1971,7 +1988,9 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, failedBeforePatch ? ['run_command', 'write_workspace_file', 'run_command']
+  assert.deepEqual(approvals, retryDraft ? [
+    'run_command', 'write_workspace_file', 'run_command', 'write_workspace_file', 'run_command', 'native_child_merge', 'run_command',
+  ] : failedBeforePatch ? ['run_command', 'write_workspace_file', 'run_command']
     : [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
     ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
@@ -1981,6 +2000,13 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     : passes ? reviewRead ? 3 : 2 : childFails ? 4 : 5);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(42));
   const events = runtime.events('parent', 0);
+  if (retryDraft) {
+    const childRuns = runtime.load('parent').snapshot.childRunIds;
+    assert.equal(childRuns.length, 2);
+    const resume = events.filter(event => event.kind === 'routing.executor_scheduled' && event.payload.continuationOf);
+    assert.equal(resume.length, 1);
+    assert.equal(resume[0].payload.continuationOf, childRuns[0]);
+  }
   if (duplicateDelegate) {
     const delegated = events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
     assert.deepEqual(delegated.map(event => event.payload.content.status), ['started', 'already_delegated']);

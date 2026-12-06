@@ -809,7 +809,7 @@ export interface SourceReadBudget {
   maxSourceUnits: number; maxResultUnits: number; maxResultBytes: number;
 }
 export type WorkspaceAcceptanceAdmission = 'ready' | 'merged_patch' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair'
-  | { kind: 'delegate_executor'; role: string; task: string };
+  | { kind: 'delegate_executor'; role: string; task: string; continuationOf?: string };
 
 export interface VerificationPort {
   workspaceAcceptance?(snapshot: RunSnapshot, configuration: RunConfiguration): WorkspaceAcceptanceAdmission;

@@ -431,6 +431,21 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       || delivery?.status === 'completed' && delivery.outcome !== 'verified'
         && (!delivery.workspace_review || delivery.workspace_review.draft_only === true);
     if ((merged || failed) && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
+      const executor = customRoles.find(role => role.name === 'routemind-executor');
+      const review = delivery?.workspace_review;
+      const supportsFollowup = configuration.tools.some(tool => tool.name === 'native_delegate'
+        && tool.parameters.properties?.continuation_of);
+      // A follow-up still needs time in its own window, with room after it
+      // for parent review and independent verification.
+      if (!merged && run.phase === 'preparing_context' && !run.planMode?.active && !run.queuedGuidance.length
+        && !run.pendingGuidanceIds?.length && !run.workspaceModifiedPaths.length
+        && run.context.executorRepairScheduledGoal !== run.goalRevision && executionTime >= 135_000
+        && supportsFollowup && executor && declaredWorkspaceScopePath(run.goal) === review?.path
+        && review?.draft_only === true && review.child_check?.exit_code > 0
+        && !review.child_check.timed_out && (review.diff || review.patch?.diff_digest)) {
+        return { kind: 'delegate_executor', role: executor.name, continuationOf: delivery.child_run_id,
+          task: 'Repair the existing isolated draft using the recorded failed check. Keep the changes that work, edit only the requested file, and verify the changed revision.' };
+      }
       const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
         && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));
       if (writeAdmitted && executionTime >= 25_000) return 'lead_repair';
@@ -445,6 +460,10 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       if (leadership && owner === children && request.call.name === 'native_delegate'
         && request.call.arguments.role === 'routemind-executor') {
         const run = store.authority(request.scope, request.runId).snapshot;
+        const continuation = request.call.arguments.continuation_of;
+        if (continuation !== undefined && !store.events(run.scope, run.runId).some(event => event.kind === 'routing.executor_scheduled'
+          && event.payload.callId === request.call.callId && event.payload.continuationOf === continuation))
+          return { status: 'error', content: { error_code: 'child_followup_not_scheduled', executed: false } };
         const declaration = run.messages.findLast(message => message.role === 'assistant'
           && message.toolCalls?.some(call => call.callId === request.call.callId));
         const first = declaration?.toolCalls?.find(call => call.name === 'native_delegate'
@@ -706,8 +725,9 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         ? { descriptions: roles.map(role => role.description || role.instructions.slice(0, 200)) } : undefined);
       if (leadership) {
         const delegate = delegationTools.find(tool => tool.name === 'native_delegate');
-        const { role, task } = delegate.parameters.properties;
-        delegate.parameters.properties = { role, task: { ...task, maxLength: 8000 } };
+        const { role, task, continuation_of } = delegate.parameters.properties;
+        delegate.parameters.properties = { role, task: { ...task, maxLength: 8000 },
+          continuation_of: { ...continuation_of, description: 'Reserved for an executor follow-up scheduled by the host.' } };
         delegate.description = 'Start the isolated executor and return its result. Pass only role and task. '
           + 'The executor receives the original brief separately. In task, describe the key implementation decision and risks in at most 1000 characters. '
           + 'Do not include the patch or repeat the brief.';

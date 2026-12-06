@@ -307,10 +307,12 @@ function planBalancedRecoverySource(snapshot: RunSnapshot, config: RunConfigurat
 
 function initialExecutorEvidencePath(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, owner = config.childOwnerBinding;
+  const inheritedDraft = owner?.continuationOf && snapshot.workspaceModifiedPaths.length === 1
+    && snapshot.workspaceModifiedPaths[0] === binding?.executorTarget;
   return binding?.executorInitialEvidence === 'declared-scope/v1' && binding.executorTarget
     && owner?.role === 'routemind-executor' && owner.deliveryMode === 'foreground'
     && snapshot.goalRevision === 0 && snapshot.usage.modelCalls === 0 && snapshot.workspaceRevision
-    && snapshot.workspaceObservationStatus === 'captured' && !snapshot.workspaceModifiedPaths.length
+    && snapshot.workspaceObservationStatus === 'captured' && (!snapshot.workspaceModifiedPaths.length || inheritedDraft)
     && !snapshot.planMode?.active && !snapshot.queuedGuidance.length && !snapshot.pendingGuidanceIds?.length
     && !wallDeliveryOnly(snapshot, config) && boundWorkspaceReceiptDelivery(snapshot, config) ? binding.executorTarget : null;
 }
@@ -583,15 +585,20 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     if (observation) return observation;
     const delegation = capabilities.workspaceAcceptance;
     if (!deadlineAcceptance && snapshot.phase === 'preparing_context' && typeof delegation === 'object'
-      && delegation.kind === 'delegate_executor' && snapshot.context.executorScheduledGoal !== snapshot.goalRevision
+      && delegation.kind === 'delegate_executor'
+      && snapshot.context[delegation.continuationOf ? 'executorRepairScheduledGoal' : 'executorScheduledGoal'] !== snapshot.goalRevision
       && !snapshot.planMode?.active && !snapshot.pendingTools.length
       && advertisedTools(snapshot, config, policies).some(tool => tool.name === 'native_delegate' && tool.childBudgetPolicy === 'delegate/v1')) {
-      const call = { callId: 'delegate-' + digest([snapshot.runId, snapshot.goalRevision]).slice(0, 32), name: 'native_delegate',
-        arguments: { role: delegation.role, task: delegation.task } };
+      const identity = delegation.continuationOf
+        ? [snapshot.runId, snapshot.goalRevision, delegation.continuationOf] : [snapshot.runId, snapshot.goalRevision];
+      const call = { callId: 'delegate-' + digest(identity).slice(0, 32), name: 'native_delegate',
+        arguments: { role: delegation.role, task: delegation.task,
+          ...(delegation.continuationOf ? { continuation_of: delegation.continuationOf } : {}) } };
       return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
-        context: { ...snapshot.context, executorScheduledGoal: snapshot.goalRevision },
+        context: { ...snapshot.context, [delegation.continuationOf ? 'executorRepairScheduledGoal' : 'executorScheduledGoal']: snapshot.goalRevision },
         messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
-      [{ kind: 'routing.executor_scheduled', payload: { callId: call.callId } }]);
+      [{ kind: 'routing.executor_scheduled', payload: { callId: call.callId,
+        ...(delegation.continuationOf ? { continuationOf: delegation.continuationOf } : {}) } }]);
     }
     const recovery = toolErrorRecoveryBoundary(snapshot, config, modelRoom(snapshot, config));
     if (recovery) return recovery;

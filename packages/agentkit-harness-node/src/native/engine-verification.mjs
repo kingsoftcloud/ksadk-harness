@@ -281,7 +281,7 @@ export function observedExecutorCommand(record, command, workspaceRoot) {
 
 /** The delegated check approves the isolated revision only. Parent publication
  * and verification have their own authorization and evidence. */
-export function executorVerificationPort({ store, workspace, isolated, verifyScope, binding }) {
+export function executorVerificationPort({ store, workspace, isolated, verifyScope, binding, priorFailure }) {
   return {
     available: configuration => canonical(configuration.hostVerification ?? null) === canonical(binding),
     verify(request) {
@@ -292,16 +292,20 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
       const record = store.load(scope, runId);
       const workspaceRevision = workspace.capture(request).revision;
       const currentRevision = workspaceRevision && workspaceRevision === candidate.workspaceRevision;
-      const { receipt, safeToSchedule } = currentRevision
+      const { receipt: currentReceipt, safeToSchedule } = currentRevision
         ? executorCommandEvidence(record, command, isolated.root) : { receipt: null, safeToSchedule: false };
+      // The failed check is evidence for the exact draft revision. It never
+      // certifies a new edit or schedules the original command again.
+      const receipt = currentReceipt ?? (currentRevision && priorFailure?.workspace_revision === workspaceRevision ? priorFailure : null);
       const [path] = snapshot.workspaceModifiedPaths;
       const scopedPatch = snapshot.workspaceModifiedPaths.length === 1 && currentRevision && verifyScope(path, workspaceRevision);
       // After a cutoff, a delegated repair may need to observe the failure on
       // its starting revision before it can produce the first scoped patch.
       const initial = binding.executorInitialEvidence === 'declared-scope/v1' && snapshot.usage.modelCalls === 0
         && snapshot.context.executorInitialRead === workspaceRevision;
+      const inheritedDraft = priorFailure?.workspace_revision === workspaceRevision && scopedPatch;
       const baseline = candidate.purpose === 'checkpoint' && (initial || snapshot.reasoningStallRetry && snapshot.continuations === 1)
-        && typeof binding.executorTarget === 'string' && snapshot.workspaceModifiedPaths.length === 0 && currentRevision;
+        && typeof binding.executorTarget === 'string' && (snapshot.workspaceModifiedPaths.length === 0 || inheritedDraft) && currentRevision;
       const passed = receipt?.exit_code === 0 && scopedPatch;
       const failed = receipt != null && receipt.exit_code !== 0;
       const needsCheck = safeToSchedule && (baseline || binding.executorTarget === path && scopedPatch);

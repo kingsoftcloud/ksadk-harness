@@ -410,7 +410,7 @@ export function classifyAnthropicStreamError(errorObj) {
 // Streaming state for the Anthropic Messages SSE protocol. Accumulates text,
 // thinking (with signatures), an assembled tool batch and usage across
 // content_block_* and message_* events. Frame errors throw ProtocolError.
-export function createAnthropicStreamState(profile, budget) {
+export function createAnthropicStreamState(profile, budget, observeReasoning) {
   const captureReplay = profile.providerReplayMode !== 'none';
   const emitThinking = profile.providerThinkingDisplay ?? profile.providerReplayMode !== 'none';
   return {
@@ -658,7 +658,10 @@ export function createAnthropicStreamState(profile, budget) {
       this.text = text;
       this.reasoning = reasoning;
       if (textDelta) emit({ kind: 'text', text: textDelta });
-      if (thinkingDelta && emitThinking) emit({ kind: 'thinking', text: thinkingDelta });
+      if (thinkingDelta) {
+        observeReasoning?.(thinkingDelta);
+        if (emitThinking) emit({ kind: 'thinking', text: thinkingDelta });
+      }
     },
 
     validateFinishedBlocks() {

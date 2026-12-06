@@ -207,11 +207,6 @@ async function streamResponse(response, request, binding, emit, internal, stream
   const profile = request.profile;
   const idlePolicy = profile.streaming !== false && profile.streamTimeoutPolicy === 'idle/v1';
   const budget = createModelStreamBudget(streamBounds.maxOutputBytes, streamBounds.maxBytes ?? MAX_TOOL_ARGUMENT_BYTES);
-  const state = binding.protocol === 'anthropic-messages'
-    ? createAnthropicStreamState(profile, budget)
-    : binding.protocol === 'openai-responses'
-      ? createResponsesStreamState(profile, budget)
-      : createOpenAIStreamTurn(profile, binding, budget);
   // Idle silence aborts the fetch via the internal controller so the pending
   // body read rejects cleanly instead of leaving an orphaned read to cancel.
   const abort = (reason) => internal.abort(reason);
@@ -222,21 +217,29 @@ async function streamResponse(response, request, binding, emit, internal, stream
   let visibleOutput = false;
   let sinceCheck = 0;
   let repetition = false;
+  const observeReasoning = text => {
+    if (reasoning === null) return;
+    reasoning = (reasoning + text).slice(-1024);
+    sinceCheck += text.length;
+    if (reasoning.length === 1024 && sinceCheck >= 128) {
+      sinceCheck = 0;
+      if (!reasoning.trim()) return;
+      for (let size = 1; size <= 64; size++) {
+        if (reasoning.slice(size) !== reasoning.slice(0, -size)) continue;
+        repetition = true;
+        break;
+      }
+    }
+  };
+  const state = binding.protocol === 'anthropic-messages'
+    ? createAnthropicStreamState(profile, budget, observeReasoning)
+    : binding.protocol === 'openai-responses'
+      ? createResponsesStreamState(profile, budget, observeReasoning)
+      : createOpenAIStreamTurn(profile, binding, budget, observeReasoning);
   const observe = event => {
     if ((event.kind === 'text' && event.text.trim()) || event.kind === 'tool_delta') {
-      visibleOutput = true; reasoning = null;
-    }
-    if (reasoning !== null && event.kind === 'thinking' && event.text) {
-      reasoning = (reasoning + event.text).slice(-1024);
-      sinceCheck += event.text.length;
-      if (reasoning.length === 1024 && sinceCheck >= 128) {
-        sinceCheck = 0;
-        for (let size = 1; size <= 64; size++) {
-          if (reasoning.slice(size) !== reasoning.slice(0, -size)) continue;
-          repetition = true;
-          break;
-        }
-      }
+      visibleOutput = true;
+      reasoning = null;
     }
     emit(event);
   };
@@ -249,10 +252,11 @@ async function streamResponse(response, request, binding, emit, internal, stream
       frameIndex++;
       observation.frame();
       state.consume(frame, observe);
-      if (repetition && reasoning !== null && !state.done) {
+      if (repetition && reasoning !== null && !state.done && !state.refused) {
         abort(new Error('reasoning_repetition'));
         return failed({ kind: 'output_limit', text: '', toolCalls: [], usage: emptyUsage(), usageReported: false,
-          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1' }, 'reasoning_repetition');
+          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+          reasoningOutputObserved: 'provider-thinking/v1' }, 'reasoning_repetition');
       }
       if (idlePolicy) emit({ kind: 'activity', text: '' });
       if (state.done) break;

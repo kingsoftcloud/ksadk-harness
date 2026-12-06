@@ -359,7 +359,7 @@ function chatReasoning(message, strict = true) {
 // assembled tool batch and reported usage across SSE frames. Mirrors
 // ksadk._StreamTurn. Frame errors throw ProtocolError; finalize preserves the
 // accumulated text/usage and classifies the attempt.
-export function createOpenAIStreamTurn(profile, binding, budget) {
+export function createOpenAIStreamTurn(profile, binding, budget, observeReasoning) {
   const compatibility = resolveProviderCompatibility(profile.providerCompatibilityPolicy, binding);
   const studioProxy = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/agentkit\/models\/[^/?#]+\/v1\/?$/.test(binding.baseUrl);
   const modern = compatibility?.modern === true;
@@ -475,7 +475,10 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       this.text += visibleText;
       const publicContent = projector.push(visibleText);
       if (publicContent) emit({ kind: 'text', text: publicContent });
-      if (reasoning && emitThinking) emit({ kind: 'thinking', text: reasoning });
+      if (reasoning) {
+        observeReasoning?.(reasoning);
+        if (emitThinking) emit({ kind: 'thinking', text: reasoning });
+      }
       try {
         if ('function_call' in delta) throw new ProtocolError('legacy function calls are unsupported');
         this.addToolFragments(delta.tool_calls, emit);

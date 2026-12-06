@@ -973,7 +973,7 @@ function createWireIdentity() {
 // throw ProtocolError; finalize preserves the accumulated text/usage and
 // classifies the attempt. One terminal event (response.completed/incomplete/
 // failed/error/cancelled) seals the attempt.
-export function createResponsesStreamState(profile, budget) {
+export function createResponsesStreamState(profile, budget, observeReasoning) {
   const captureReplay = profile.providerReplayMode !== 'none';
   const emitThinking = profile.providerThinkingDisplay ?? profile.providerReplayMode !== 'none';
   const toolItems = createResponsesToolCalls(budget);
@@ -1030,6 +1030,7 @@ export function createResponsesStreamState(profile, budget) {
       if (text) { this.text += text; emit({ kind: 'text', text }); }
       if (reasoning) {
         this.reasoning += reasoning;
+        observeReasoning?.(reasoning);
         if (emitThinking) emit({ kind: 'thinking', text: reasoning });
       }
       // Emit display-only tool argument fragments. The sealed batch in the

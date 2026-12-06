@@ -56,19 +56,95 @@ test('idle policy HTTP: comments cannot keep a silent provider alive', async () 
   assert.equal(result.transportObservation.lastFrameMs, null);assert.equal(result.transportObservation.lastOutputMs, null);
 });
 
-test('repetitive thinking is cut off before the provider finishes, without claiming usage', async () => {
-  const pattern = ' — **hmm';
-  const chunks = pattern.repeat(180).match(/.{1,23}/g);
-  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS,
-    body: [...chunks.map(part => sse(ochunk({ reasoning_content: part }))),
-      { delay: 200 }, sse(ochunk({ content: 'too late' }, 'stop')), sseDone()] }),
-  makeRequest({ profile: makeProfile({ providerThinkingDisplay: true }) }));
+test('repetitive thinking is stopped regardless of display without inventing usage', async t => {
+  const chunks = ' — **hmm'.repeat(180).match(/.{1,23}/g);
+  const handler = () => ({ headers: SSE_HEADERS, body: [
+    ...chunks.map(part => sse(ochunk({ reasoning_content: part }))),
+    { delay: 200 }, sse(ochunk({ content: 'too late' }, 'stop')), sseDone(),
+  ] });
+  for (const providerThinkingDisplay of [true, false]) await t.test(`display=${providerThinkingDisplay}`, async () => {
+    const request = makeRequest({ tools: [makeTool('edit_workspace_file')], profile: makeProfile({
+      providerThinkingDisplay, reasoningEffort: 'low',
+      providerCompatibilityPolicy: { contract: 'provider-compat/v7', rule: 'kspmas-gateway' },
+    }) });
+    const { result, events, requests } = await collect(null, 'openai-chat', handler, { ...request, scopedActionRetry: true });
+    assert.deepEqual(JSON.parse(requests[0].body).thinking, { type: 'disabled' });
+    assert.equal(result.kind, 'output_limit');
+    assert.equal(result.outputBoundary, 'no-visible-output/v1');
+    assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
+    assert.equal(result.reasoningOutputObserved, 'provider-thinking/v1');
+    assert.equal(result.scopedThinkingOffIneffective, true);
+    assert.equal(result.usageReported, false);
+    assert.equal(events.some(event => event.kind === 'thinking'), providerThinkingDisplay);
+    assert.deepEqual(result.toolCalls, []);
+    assert.equal(result.text, '');
+  });
+});
+
+test('an answer arriving in the same frame as repeated hidden reasoning is preserved', async () => {
+  const { result, events } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: [
+    sse(ochunk({ reasoning_content: ' — **hmm'.repeat(180), content: 'Answer' })),
+    sse(ochunk({}, 'stop')), sseDone(),
+  ] }), makeRequest({ profile: makeProfile({ providerThinkingDisplay: false }) }));
+  assert.equal(result.kind, 'final_candidate');
+  assert.equal(result.text, 'Answer');
+  assert.ok(events.every(event => event.kind !== 'thinking'));
+});
+
+test('hidden reasoning recovery resumes after the committed tool result', async () => {
+  let generations = 0;
+  let executions = 0;
+  const handler = () => {
+    const responses = [
+      [sse(ochunk({ tool_calls: [{ index: 0, id: 'read-1', type: 'function',
+        function: { name: 'read', arguments: '{}' } }] }, 'tool_calls')), sseDone()],
+      [sse(ochunk({ reasoning_content: ' — **hmm'.repeat(180) })), { delay: 200 }],
+      [sse(ochunk({ content: 'Delivered.' }, 'stop')), sseDone()],
+    ];
+    return { headers: SSE_HEADERS, body: responses[generations++] };
+  };
+  await withServer(handler, async server => {
+    const { config, snapshot } = coreFixture({
+      outputRecoveryPolicy: 'response-boundary/v9',
+      profile: makeProfile({ compatibilityDigest: 'hidden-reasoning-recovery/v1', requestTimeoutMs: 2000 }),
+      tools: [coreTool()],
+    });
+    const store = new MemoryRunStore();
+    store.create(config, snapshot);
+    const kernel = new NativeKernel({ store, digest: coreDigest, owner: 'hidden-reasoning-recovery', ports: {
+      model: makePort({ port: server.port, protocol: 'openai-chat' }),
+      tools: { execute: async () => { executions++; return { status: 'ok', content: 'Committed evidence' }; } },
+    } });
+    const result = await kernel.runUntilIdle(coreScope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.equal(result.finalText, 'Delivered.');
+    assert.equal(executions, 1);
+    assert.equal(server.requests.length, 3);
+    const retry = JSON.parse(server.requests[2].body);
+    const evidence = retry.messages.find(message => message.role === 'tool' && message.tool_call_id === 'read-1');
+    assert.match(JSON.stringify(evidence ?? null), /Committed evidence/);
+    const stopped = store.load(coreScope, 'run').receipts.find(receipt => receipt.result.failureDiagnostic?.code === 'reasoning_repetition');
+    assert.equal(stopped.result.usageReported, false);
+    assert.equal(stopped.result.providerReplay, undefined);
+  });
+});
+
+test('anthropic: repeated private thinking is detected without display or replay', async () => {
+  const { result, events } = await collect(null, 'anthropic-messages', () => ({ headers: SSE_HEADERS, body: [
+    ae('message_start', { type: 'message_start', message: { id: 'm1', model: 'fake-model', role: 'assistant',
+      usage: { input_tokens: 3, output_tokens: 0 } } }),
+    ae('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    ae('content_block_delta', { type: 'content_block_delta', index: 0, delta: {
+      type: 'thinking_delta', thinking: ' — **hmm'.repeat(180),
+    } }),
+    { delay: 200 },
+  ] }), makeRequest());
   assert.equal(result.kind, 'output_limit');
-  assert.equal(result.outputBoundary, 'no-visible-output/v1');
   assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
+  assert.equal(result.reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(result.providerReplay, undefined);
   assert.equal(result.usageReported, false);
-  assert.deepEqual(result.toolCalls, []);
-  assert.equal(result.text, '');
+  assert.ok(events.every(event => event.kind !== 'thinking'));
 });
 
 for (const headersOnly of [false, true]) test(`transport observation records a timeout before headers (separate deadline=${headersOnly})`, async () => {

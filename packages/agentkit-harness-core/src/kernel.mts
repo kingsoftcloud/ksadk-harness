@@ -1130,6 +1130,31 @@ export class NativeKernel {
           }
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
+          // A rejected inference has no new tool intent. Restore the original
+          // route and re-admit its request from the same journal, including any
+          // effects already committed by the recipient.
+          if (changes.phase === 'finalizing' && changes.reason === 'provider_terminal_error'
+            && (intent.payload.purpose === undefined || intent.payload.purpose === 'task') && !intent.payload.finalizationOnly
+            && result.failureDiagnostic?.phase === 'http-error' && result.failureDiagnostic.httpStatus === 400
+            && !result.text && !result.toolCalls.length && !result.usage.inputTokens && !result.usage.outputTokens && !result.usage.reasoningTokens
+            && routing?.budgetRunId === snapshot.runId && takeover && !takeover.pending
+            && !takeover.cutoffReturnAttempted && !takeover.repairBudgetReturnAttempted
+            && this.routingTakeover?.returnsToDefault?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
+            && roomToReturn && wallRemaining - (settledAt - started) > reserve
+            && configuration.contextPolicy?.enabled && !snapshot.contextState?.compaction
+            && !snapshot.pendingTools.length && !snapshot.pendingInteraction && !snapshot.toolReconciliation
+            && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length
+            && takeoverReceiptKeys(this.store.load(snapshot.scope, snapshot.runId))) {
+            changes = { ...changes, phase: 'preparing_context', reason: null, outcome: null, preparedContext: null,
+              executionRoutingTakeover: { evaluated: takeover.evaluated, repairBudgetReturnAttempted: true },
+              context: { ...(changes.context ?? snapshot.context), preparedCursor: null,
+                reasoningRepairGoalRevision: snapshot.goalRevision },
+              messages: [...(changes.messages ?? snapshot.messages), { role: 'user', kind: 'routing_handoff',
+                content: canonical({ type: 'routing_handoff', blocker: 'recipient_request_rejected',
+                  instruction: 'The original model has resumed. Use the current workspace and committed receipts. Take the next action without repeating completed effects.' }) }] };
+            facts.push({ kind: 'routing.return_activated', payload: { previousModelId: routing.modelId,
+              reason: 'recipient_request_rejected', contextReused: true } });
+          }
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
             // Counting cannot discard a known model result or trigger a second
             // generation. Cancellation/timeout closes this read-only quote only.

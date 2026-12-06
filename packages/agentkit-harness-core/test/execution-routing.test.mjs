@@ -39,14 +39,17 @@ const takeoverStreams = {
   'repair-budget-no-time': 'an exhausted takeover stays paused when the wall deadline cannot fit a handback',
   'repair-budget-no-room': 'an exhausted takeover stays paused when the outer model budget cannot fit a handback',
   'repair-budget-summary-failure': 'a failed handback summary restores the exhausted takeover state without replay',
+  'recipient-rejected': 'a rejected takeover request returns to the original model without repeating committed effects',
+  'recipient-auth': 'a takeover authentication failure keeps its terminal classification',
 };
 for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
   const repairBudget = stream.startsWith('repair-budget');
+  const rejected = stream === 'recipient-rejected', authFailure = stream === 'recipient-auth';
   const insufficient = stream === 'repair-budget-no-time' || stream === 'repair-budget-no-room';
   const summaryFailure = stream === 'repair-budget-summary-failure';
   const summaryRequired = summaryFailure || stream === 'repair-budget-summary-required';
   const lastSlot = stream === 'last-slot-activity';
-  const startsWithRead = stream === 'cutoff' || stream === 'paged-source' || lastSlot;
+  const startsWithRead = stream === 'cutoff' || stream === 'paged-source' || lastSlot || rejected || authFailure;
   const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source' || lastSlot;
   const verifierRef = 'engine.workspace-command-receipt';
   const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
@@ -107,7 +110,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const effects = [], checked = ['v1'];
   const store = new MemoryRunStore();
   const kernel = new NativeKernel({ store, digest, owner: 'cutoff-return', monotonicNow: () => clock,
-    routingTakeover: { enabled: () => true, returnsAfterCutoff: () => true, returnsToDefault: () => repairBudget,
+    routingTakeover: { enabled: () => true, returnsAfterCutoff: () => true, returnsToDefault: () => repairBudget || rejected || authFailure,
       async select() { routes++; return null; } },
     ports: {
       context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
@@ -133,6 +136,9 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
             return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
           }
+          if (rejected || authFailure) return { kind: 'provider_terminal_error', text: '', toolCalls: [], usage: emptyUsage(),
+            failureDiagnostic: { contract: 'model-failure-diagnostic/v1', phase: 'http-error', protocol: 'openai-chat',
+              httpStatus: authFailure ? 401 : 400, code: authFailure ? 'http_authentication' : 'http_client' } };
           if (stream !== 'cutoff') {
             if (!lastSlot) emit({ kind: 'thinking', text: 'Considering the failed check' });
             clock += 10_000;
@@ -177,6 +183,13 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   store.commit(scope, 'run', fixtureLease, 1, snapshot.revision, transition(snapshot, start, []));
   store.release(scope, 'run', fixtureLease);
   const result = await kernel.runUntilIdle(scope, 'run');
+  if (authFailure) {
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.reason, 'provider_terminal_error');
+    assert.equal(defaultCalls, 0);
+    assert.deepEqual(effects, ['read_workspace_file']);
+    return;
+  }
   if (insufficient || summaryFailure) {
     assert.equal(result.phase, 'paused');
     assert.equal(result.reason, 'delivery_repair_budget_exhausted');
@@ -195,17 +208,19 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(result.verification.workspaceRevision, 'v2');
   assert.deepEqual(effects, [...(repairBudget ? [] : ['read_workspace_file']), 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
-  assert.equal(summaries, stream === 'action' || stream === 'repair-budget' ? 0 : 1);
+  assert.equal(summaries, stream === 'action' || stream === 'repair-budget' || rejected ? 0 : 1);
   assert.equal(cutoffs, repairBudget ? 0 : startsWithRead ? 2 : 1);
   assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
   assert.equal(routes, 0);
   assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
-  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget ? undefined : true);
-  assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget ? true : undefined);
+  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget || rejected ? undefined : true);
+  assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget || rejected ? true : undefined);
   if (repairBudget) assert.equal(result.usage.modelCalls, summaryRequired ? 12 : 11);
   const events = store.events(scope, 'run');
   assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
   if (stream === 'repair-budget') assert.ok(events.some(event => event.kind === 'routing.return_activated' && event.payload.contextReused === true));
+  if (rejected) assert.ok(events.some(event => event.kind === 'routing.return_activated'
+    && event.payload.reason === 'recipient_request_rejected' && event.payload.contextReused === true));
   if (yieldsDuringStream) {
     const returned = events.find(event => event.kind === 'routing.return_requested');
     assert.equal(returned.payload.reason, 'first_action_window_exhausted');

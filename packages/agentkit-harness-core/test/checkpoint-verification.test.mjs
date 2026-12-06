@@ -1337,6 +1337,15 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
   const retryTools = modelToolCatalog(firstRetry, scoped);
   assert.deepEqual(retryTools.map(tool => tool.name), ['edit_workspace_file']);
   assert.deepEqual(retryTools[0].parameters.properties.path.enum, ['module.js']);
+  const afterSecondCutoff = { ...failed, continuations: 2, context: {} };
+  const deniedDiagnostic = reduceModel(afterSecondCutoff, { ...call('run_command'),
+    toolCalls: [{ name: 'run_command', callId: 'unavailable-diagnostic', arguments: { command: 'node diagnostic.js' } }] },
+  { ...scoped, toolAdmissionPolicy: 'discover-before-retry/v1' }, 0, 0, digest);
+  assert.deepEqual(deniedDiagnostic.pendingTools, []);
+  assert.equal(deniedDiagnostic.context?.reasoningRepairGoalRevision, afterSecondCutoff.goalRevision);
+  const afterDenial = { ...afterSecondCutoff, ...deniedDiagnostic };
+  assert.ok(!modelToolCatalog(afterDenial, scoped).some(tool => tool.name === 'run_command'));
+  assert.ok(modelToolCatalog(afterDenial, scoped).some(tool => tool.name === 'read_workspace_file'));
   const replacementOnly = { ...scoped, tools: scoped.tools.filter(tool => tool.name !== 'edit_workspace_file') };
   const replacement = modelToolCatalog(firstRetry, replacementOnly).find(tool => tool.name === 'write_workspace_file');
   assert.deepEqual(replacement.parameters.properties.path.enum, ['module.js']);

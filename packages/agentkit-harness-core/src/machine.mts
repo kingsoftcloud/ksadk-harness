@@ -911,6 +911,11 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       }
       const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 } };
       const tools = advertisedTools(beforeCall, config, policies);
+      const keepScopedRepair = beforeCall.reasoningStallRetry === true && !!config.hostVerification?.workspaceScopePath
+        && result.toolCalls.every(call => call.name === 'run_command')
+        && canRequestReasoningRepair(beforeCall, config, tools);
+      if (keepScopedRepair)
+        base.context = { ...(base.context ?? snapshot.context), reasoningRepairGoalRevision: snapshot.goalRevision };
       const executorTarget = scopedInitialEditAfterCutoff(beforeCall, config);
       const scopedRepairPath = currentScopedRepairPath(beforeCall, config) ?? firstReceiptRepairPath(beforeCall, config);
       const paths = executorTarget ? [executorTarget] : scopedRepairPath ? [scopedRepairPath]
@@ -947,7 +952,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
       const discovered = discovery ? { ...snapshot, toolDiscovery: discovery.state } : snapshot;
       if (discovery || result.toolCalls.some(call => !tools.some(tool => tool.name === call.name)
         || !discoveredCallExposed(snapshot, config, call))) {
-        const scopedRepairCommandUnavailable = !!scopedRepairPath && !tools.some(tool => tool.name === 'run_command');
+        const scopedRepairCommandUnavailable = (!!scopedRepairPath || keepScopedRepair) && !tools.some(tool => tool.name === 'run_command');
         const unbound = result.toolCalls.some(call => !(config.toolAdmissionPolicy ? tools : config.tools).some(tool => tool.name === call.name)
           || !discoveredCallExposed(discovered, config, call));
         const errors = snapshot.modelErrors + Number(unbound), exhausted = errors > config.profile.maxRetries;
@@ -981,7 +986,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }
-      if ((recoveredSourceEdit || beforeCall.reasoningStallRetry && beforeCall.continuations === 1)
+      if ((recoveredSourceEdit || !keepScopedRepair && beforeCall.reasoningStallRetry && beforeCall.continuations === 1)
         && canRequestReasoningRepair(beforeCall, config, tools)) {
         // An admitted action ends the cutoff streak. Keep the repair request
         // policy while the corrected workspace is still failing verification.

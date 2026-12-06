@@ -854,7 +854,7 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'premature-repair-draft'], ['fixed', 'repair-draft-cutoff'], ['fixed', 'balanced-draft-cutoff'],
   ['fixed', 'balanced-draft-cutoff-fallback'], ['fixed', 'balanced-input-limit'],
   ['fixed', 'balanced-input-limit-token-minute'], ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
-  ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
+  ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
@@ -867,7 +867,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const retryFocusedSelection = scenario === 'balanced-input-limit-retry';
   const oneExtraRequest = rejectedSelection || retryFocusedSelection;
   const incompleteRead = scenario.endsWith('partial-read');
+  const oversizedRead = scenario.endsWith('oversized-read');
   const changedSource = scenario.endsWith('changed-source');
+  const focusedQuotaRepair = balanced && !incompleteRead && !oversizedRead && !changedSource;
   const needsFollowup = scenario === 'committed-repair-crosses-reserve' || prematureDraft || draftCutoff || inputLimited || secondCutoff;
   const cutoffRequest = route === 'fixed' ? 3 : 2;
   const repairRequest = cutoff ? cutoffRequest + 1 : 2;
@@ -965,7 +967,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         if (rejectedSelection) return failedChoice;
       }
       if (inputLimited && requests === repairRequest + 2) {
-        assert.deepEqual(request.toolChoice, balanced && !incompleteRead && !changedSource
+        assert.deepEqual(request.toolChoice, focusedQuotaRepair
           ? { type: 'function', function: { name: 'edit_workspace_file' } } : undefined);
         if (rejectedSelection) return failedChoice;
         if (retryFocusedSelection) return { ...finish(), kind: 'provider_retryable_error', text: '', failureKind: 'rate_limit',
@@ -983,14 +985,16 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         assert.deepEqual(receipts, [0, 1]);
         if (inputLimited) {
           assert.equal(recoveryReads, Number(balanced));
-          assert.equal(request.messages.some(message => message.callId === 'support-read'), !balanced || incompleteRead || changedSource);
-          if (balanced) assert.ok(request.messages.some(message => message.role === 'tool'
-            && message.name === 'read_workspace_file' && message.content.includes('module.exports = 1;')));
+          assert.equal(request.messages.some(message => message.callId === 'support-read'), !focusedQuotaRepair);
+          assert.equal(request.messages.some(message => message.role === 'tool' && message.name === 'read_workspace_file'
+            && message.content.includes('module.exports = 1;')), focusedQuotaRepair);
+          if (balanced) assert.ok(state.messages.some(message => message.role === 'tool' && message.name === 'read_workspace_file'
+            && message.content.includes('module.exports = 1;')), 'The speculative source stays in the journal.');
           assert.ok(request.messages.some(message => message.role === 'tool' && message.name === 'run_command'));
           assert.ok(request.messages.some(message => message.kind === 'verification_observation'));
           const continuity = messages => JSON.parse(messages.filter(message => message.kind === 'execution_continuity_state').at(-1).content);
           assert.ok(continuity(state.messages).verification, 'The ledger keeps the actual verification observation');
-          assert.equal(Boolean(continuity(request.messages).verification), !balanced || incompleteRead || changedSource);
+          assert.equal(Boolean(continuity(request.messages).verification), !focusedQuotaRepair);
           assert.equal(request.profile.maxOutputTokens, config.profile.maxOutputTokens);
           assert.equal(store.events(scope, 'run').filter(event => event.kind === 'context.balanced_recovery_source_scheduled').length,
             Number(balanced));
@@ -1030,7 +1034,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         const { path } = action.arguments;
         if (action.callId !== 'support-read') recoveryReads++;
         return { status: 'ok', content: { ok: true, path,
-          content: path === 'module.js' ? '1 | module.exports = 1;' : ('old support text '.repeat(1000)),
+          content: path === 'module.js' ? '1 | module.exports = 1;' + (oversizedRead ? 'large source '.repeat(2000) : '')
+            : 'old support text '.repeat(1000),
           partial: incompleteRead && path === 'module.js', truncated: false,
           read_range: { start: 1, end: 1 }, total_lines: 1 } };
       }

@@ -263,7 +263,7 @@ function planBalancedRecoverySource(snapshot: RunSnapshot, config: RunConfigurat
   const call = focusedSourceCall(reader, recovery.sourceCallId, recovery.path);
   if (toolInputRejection(reader, call)) return null;
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
-    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+    messages: [...snapshot.messages, { role: 'assistant', kind: 'balanced_recovery_source', content: '', toolCalls: [call] }] },
     [{ kind: 'context.balanced_recovery_source_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 

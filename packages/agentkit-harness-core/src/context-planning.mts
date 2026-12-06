@@ -443,16 +443,13 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   }
   return best;
 }
-async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][],
-  digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']) {
-  const recovery = balancedInputRecovery(snapshot, config);
-  const command = recovery && workspaceAcceptanceCommand(snapshot, config);
-  if (!recovery || !command) return undefined;
+async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], source: number[],
+  path: string, digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']) {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command) return undefined;
   const messages = snapshot.messages;
-  const source = groups.find(group => group.some(index => messages[index]!.callId === recovery.sourceCallId));
-  if (!source) return undefined;
   const reads = sourceWorkingSetGroup(source.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
-  if (!reads || !reads.some(read => read.path === recovery.path) || confirmReadViews && !await confirmReadViews(reads)) return undefined;
+  if (!reads || !reads.some(read => read.path === path) || confirmReadViews && !await confirmReadViews(reads)) return undefined;
   const requiredCall = workspaceAcceptanceCallId(snapshot, command, digest);
   const receipt = groups.find(group => group.some(index => {
     const message = messages[index]!;
@@ -861,7 +858,16 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       return result('compact', 'context_summary_required');
     }
   }
-  const indexes = activeIndexes(snapshot, state, config, digest), groups = groupsOf(snapshot.messages, indexes);
+  const active = activeIndexes(snapshot, state, config, digest), activeGroups = groupsOf(snapshot.messages, active);
+  const handoff = snapshot.executionRoutingTakeover?.pending;
+  const recovery = !forceCompaction && !handoff && !state.compaction ? balancedInputRecovery(snapshot, config) : undefined;
+  const recoverySource = recovery && activeGroups.find(group => group.some(index =>
+    snapshot.messages[index]!.role === 'tool' && snapshot.messages[index]!.callId === recovery.sourceCallId));
+  // The host read is an input to the focused repair only. If it is incomplete
+  // or saves too little, keep the normal request at its pre-read size.
+  const groups = activeGroups.filter(group => group !== recoverySource
+    && snapshot.messages[group[0]!]!.kind !== 'balanced_recovery_source');
+  const indexes = groups.length === activeGroups.length ? active : groups.flat();
   const refs = refsOf(snapshot.messages, digest), continuity = contextContinuity(snapshot, config, policies);
   let planningMessages = snapshot.messages;
   const prunedGroups = new Set<number>();
@@ -872,7 +878,6 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     tokenizerId: policy.tokenizerId, tokenizerDigest: policy.tokenizerDigest, countedInputTokens: counted,
     maxOutputTokens: fitContextOutputTokens(config, counted), contextWindow: config.profile.contextWindow };
   assertHookFeedbackRetained(snapshot, messages);
-  const handoff = snapshot.executionRoutingTakeover?.pending;
   const preserveHandoffReads = Boolean(handoff?.limits);
   // After takeover, the new model can read or edit the target before the next
   // bounded request. Recheck the retained support reads when they compete for
@@ -880,8 +885,10 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const retainScopedSupport = preserveHandoffReads && !handoff?.returnToDefault
     || !fits && Boolean(state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId);
-  if (!forceCompaction && !handoff && !state.compaction) {
-    const repair = await balancedRepairIndexes(snapshot, config, groups, digest, counters.confirmReadViews);
+  if (recovery && recoverySource) {
+    const available = activeGroups.filter(group => group === recoverySource
+      || snapshot.messages[group[0]!]!.kind !== 'balanced_recovery_source');
+    const repair = await balancedRepairIndexes(snapshot, config, available, recoverySource, recovery.path, digest, counters.confirmReadViews);
     if (repair) {
       const focused = view(repair.selected).map(message => compactBalancedRepairContinuity(message, snapshot, repair.acceptanceArtifacts));
       const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));

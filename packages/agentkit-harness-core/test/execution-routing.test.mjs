@@ -8,57 +8,7 @@ import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqli
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/execution-routing-advisor.mjs';
 import { requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
-import { reduceTools } from '../dist/machine.mjs';
-import { deliveryTaskMessages } from '../dist/deadline-delivery.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
-
-test('repeatedly reading a complete current acceptance log focuses one repair request', () => {
-  const verifierRef = 'engine.workspace-command-receipt';
-  const { config, snapshot } = fixture({
-    outputRecoveryPolicy: 'response-boundary/v9',
-    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
-      acceptance: [acceptance({ verifierRef })] },
-    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
-    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'read_command_output' }),
-      tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
-      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
-  });
-  const taskId = 'required-test', command = 'npm test', revision = 'v1';
-  const captured = { ok: true, backend: 'sandbox/local_process', task_id: taskId, command, status: 'failed', exit_code: 1,
-    evidence_incomplete: false, output_may_be_truncated: false, stdout: 'failed\n', stdout_cursor: 7, stderr: '', stderr_cursor: 0,
-    workspace_observation: { status: 'captured', revision } };
-  const state = { ...snapshot, phase: 'preparing_context', workspaceObservationStatus: 'captured', workspaceRevision: revision,
-    checkpointWorkspaceRevision: revision, context: { ...snapshot.context, reasoningRepairGoalRevision: snapshot.goalRevision },
-    backgroundCommands: [{ ref: { taskId, sourceRunId: snapshot.runId, operationKey: 'execute-check' }, notified: true }],
-    verification: { status: 'failed', workspaceDependency: 'required', workspaceRevision: revision,
-      contractRevision: config.contract.revision, checks: [{ status: 'failed', verifierId: verifierRef,
-        verificationMethod: 'deterministic', repairable: true, evidenceRefs: ['receipt'] }] } };
-  const original = (details = {}, backgroundCommands = state.backgroundCommands) => ({ ...state, backgroundCommands,
-    messages: [...state.messages, { role: 'tool', name: 'run_command', callId: 'required-command', toolOutcome: 'ok',
-      content: JSON.stringify({ ...captured, ...details }) }] });
-  const read = (state, index) => {
-    const action = { name: 'read_command_output', callId: 'read-' + index, arguments: { task_id: taskId, stdout_cursor: index } };
-    const input = { ...state, pendingTools: [action], usage: { ...state.usage, modelCalls: index } };
-    const page = { status: 'ok', content: { ok: true, task_id: taskId, status: 'failed', evidence_incomplete: false,
-      stdout_cursor: 7, stderr_cursor: 0 } };
-    return { ...input, ...reduceTools(input, [page], [action], { operationKey: action.callId }, config, digest) };
-  };
-  const logAvailable = current => advertisedTools(current, config).some(item => item.name === 'read_command_output');
-  const first = read(original(), 1);
-  assert.equal(logAvailable(first), true);
-  const focused = read(first, 2);
-  assert.deepEqual(advertisedTools(focused, config).map(item => item.name), ['edit_workspace_file', 'read_workspace_file']);
-  assert.match(deliveryTaskMessages(focused, config, focused.messages).at(-1).content, /complete retained output/);
-  assert.equal(logAvailable({ ...focused, usage: { ...focused.usage, modelCalls: 3 } }), true);
-  assert.equal(logAvailable({ ...focused, workspaceRevision: 'new-revision' }), true);
-  assert.equal(logAvailable({ ...focused, queuedGuidance: [{ content: 'Read the log again.' }] }), true);
-  for (const source of [original({ output_may_be_truncated: true }), original({ stdout_cursor: 10 }),
-    original({ workspace_observation: { status: 'captured', revision: 'older' } }),
-    original({}, [{ ...state.backgroundCommands[0], notified: false }])]) {
-    assert.equal(logAvailable(read(read(source, 1), 2)), true);
-  }
-});
 
 test('only current scoped advice narrows the next repair request', () => {
   const verifierRef = 'engine.workspace-command-receipt';

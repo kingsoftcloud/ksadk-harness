@@ -32,6 +32,47 @@ function setup(t, { sqlite = false, contextPolicy = {}, ...overrides } = {}) {
 }
 const toolResponse = () => ({ ...final(''), kind: 'tool_calls', toolCalls: [{ callId: 'read-source', name: 'read', arguments: {} }] });
 
+test('input-rate recovery retains a model-requested failed check only for the current workspace revision', async t => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { snapshot, config } = setup(t, {
+    contract: { objective: 'Only modify module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    contextPolicy: { pruneToolResults: true },
+    profile: { ...fixture().config.profile, providerFamily: 'openai-chat', scopedDraftActionPolicy: 'required-tool/v1' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+  });
+  const source = { callId: 'balanced-recovery-source-fixture', name: 'read_workspace_file', arguments: { path: 'module.js' } };
+  const command = { callId: 'model-check', name: 'run_command', arguments: { command: 'npm test' } };
+  const failed = { role: 'user', kind: 'verification_observation', content: 'Expected 14, got 8.' };
+  Object.assign(snapshot, { workspaceRevision: 'v2', workspaceObservationStatus: 'captured', checkpointWorkspaceRevision: 'v2',
+    verification: { status: 'failed', workspaceRevision: 'v2', workspaceDependency: 'required',
+      contractRevision: config.contract.revision, checks: [{ verifierId: verifierRef, status: 'failed',
+        verificationMethod: 'deterministic', repairable: true, evidenceRefs: ['test-result'] }] } });
+  snapshot.context.balancedInputRecovery = { goalRevision: snapshot.goalRevision, revision: 'v2', sourceCallId: source.callId };
+  const receipt = (call, content) => ({ role: 'tool', callId: call.callId, name: call.name, toolOutcome: 'ok', content: canonical(content) });
+  const issued = call => ({ role: 'assistant', content: '', toolCalls: [call] });
+  const counters = { countRequest: async (messages, tools) => count(messages, tools), countText: async text => Math.ceil(text.length / 4) };
+  for (const revision of ['v2', 'v1']) {
+    const current = revision === 'v2';
+    const messages = [...snapshot.messages, { role: 'assistant', content: 'Earlier notes on the task. '.repeat(100) },
+      issued(command), receipt(command, { command: 'npm test', backend: 'sandbox/local_process', status: 'failed',
+        evidence_incomplete: false, exit_code: 1, workspace_observation: {
+          contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }), failed,
+      { ...issued(source), kind: 'balanced_recovery_source' }, receipt(source, { ok: true, path: 'module.js', content: '1 | module.exports = 8;',
+        partial: false, truncated: false, total_lines: 1, read_range: { start: 1, end: 1 } })];
+    const planned = await planNativeContext({ ...snapshot, messages }, config, config.tools, counters, digest, false, true);
+    assert.equal(planned.action, 'ready');
+    assert.equal(planned.reason === 'balanced_rate_limit_repair_context', current);
+    validateContextMessages(planned.messages);
+    assert.equal(planned.messages.some(message => message.callId === source.callId), current);
+    assert.ok(planned.messages.some(message => message.callId === command.callId));
+    assert.ok(planned.messages.some(message => message.content === failed.content));
+  }
+});
+
 test('only advice for the current failed check enters the model request and it stays out of the durable summary', async t => {
   const { snapshot, config } = setup(t);
   const advice = (workspaceRevision, diagnosis, summary = 'Expected 2, got 1') => ({ role: 'user', kind: 'routing_advisor_observation', content: canonical({

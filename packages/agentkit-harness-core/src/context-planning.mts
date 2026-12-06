@@ -478,15 +478,30 @@ async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfigura
   const reads = sourceWorkingSetGroup(source.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
   if (!reads || !reads.some(read => read.path === path) || confirmReadViews && !await confirmReadViews(reads)) return undefined;
   const requiredCall = workspaceAcceptanceCallId(snapshot, command, digest);
-  const receipt = groups.find(group => group.some(index => {
-    const message = messages[index]!;
-    return message.role === 'tool' && !message.history && message.callId === requiredCall && message.toolOutcome === 'ok';
-  }));
   const report = [...groups].reverse().find(group => group.some(index => {
     const message = messages[index]!;
     return message.role === 'user' && !message.history && message.kind === 'verification_observation';
   }));
-  if (!receipt || !report || receipt[0]! > report[0]!) return undefined;
+  if (!report) return undefined;
+  const receipt = [...groups].reverse().find(group => group[0]! < report[0]! && group.some(index => {
+    const message = messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command' || message.toolOutcome !== 'ok') return false;
+    if (message.callId === requiredCall) return true;
+    // An already-verified check may have been requested by the model.
+    // Keep it only when the command and captured revision are both exact.
+    const call = messages[group[0]!]!.toolCalls?.find(item => item.callId === message.callId);
+    if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background
+      || call.arguments.env || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') return false;
+    try {
+      const output = JSON.parse(message.content);
+      const observation = output?.workspace_observation;
+      return output?.backend === 'sandbox/local_process' && output.command === command && output.evidence_incomplete === false
+        && output.status === 'failed' && Number.isSafeInteger(output.exit_code) && output.exit_code > 0
+        && observation?.contract === 'agentkit.workspace-change-observation/v1' && observation.status === 'captured'
+        && observation.revision === snapshot.workspaceRevision;
+    } catch { return false; }
+  }));
+  if (!receipt) return undefined;
   const keep = mandatoryIndexes(snapshot, groups, config);
   for (const index of [...receipt, ...report]) keep.add(index);
   const selected = groups.flatMap(group => group[0]! >= source[0]! || group.some(index => {

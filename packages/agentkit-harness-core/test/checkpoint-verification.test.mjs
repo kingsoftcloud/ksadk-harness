@@ -176,6 +176,64 @@ for (const scenario of ['same revision', 'external change', 'different timeout',
   });
 }
 
+for (const variation of ['same batch', 'changed workspace', 'different timeout', 'incomplete receipt']) {
+  test(`declared acceptance in one tool batch: ${variation}`, async () => {
+    const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';
+    const check = acceptance({ verifierRef });
+    const { config, snapshot } = fixture({
+      outputRecoveryPolicy: 'response-boundary/v9',
+      contract: { objective: 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
+      hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+        evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+      tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false,
+        workspaceChangePolicy: 'observed-command/v1', parameters: { type: 'object', properties: {
+          command: { type: 'string' }, timeout: { type: 'integer' },
+        }, required: ['command'], additionalProperties: false } })],
+    });
+    const store = new MemoryRunStore(), executed = [];
+    let modelCalls = 0, revision = 'same-revision';
+    const kernel = new NativeKernel({ store, owner: 'test', digest, ports: {
+      workspace: { async observe() {
+        return { status: 'ok', revision, changedPaths: [], reason: null };
+      } },
+      tools: { async execute({ call }) {
+        executed.push(call.callId);
+        const observed = revision;
+        if (call.callId === 'first-check' && variation === 'changed workspace') revision = 'edited-externally';
+        return { status: 'ok', content: { ok: true, task_id: 'task-' + call.callId, command, backend: 'sandbox/local_process',
+          status: 'failed', exit_code: 1, evidence_incomplete: variation === 'incomplete receipt' },
+        workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
+          status: 'captured', reason: null, revision: observed } };
+      } },
+      model: { async generate() {
+        if (modelCalls++ === 0) return { ...finish(), kind: 'tool_calls', text: '', toolCalls: [
+          { callId: 'first-check', name: 'run_command', arguments: { command } },
+          { callId: 'second-check', name: 'run_command', arguments: { command,
+            ...(variation === 'different timeout' ? { timeout: 60 } : {}) } },
+          ...(variation === 'same batch' ? [{ callId: 'third-check', name: 'run_command', arguments: { command } }] : []),
+        ] };
+        return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
+      } },
+    } });
+    kernel.start(snapshot, config);
+    const result = await kernel.runUntilIdle(scope, 'run');
+    const last = result.messages.find(message => message.role === 'tool' && message.callId === 'second-check');
+    assert.ok(last);
+    const receipt = JSON.parse(last.content);
+    assert.equal(receipt.code === 'workspace_acceptance_receipt_reused', variation === 'same batch', JSON.stringify({ receipt, executed }));
+    if (variation === 'same batch') {
+      assert.equal(receipt.original_task_id, 'task-first-check');
+      assert.equal(receipt.executed, false);
+      assert.equal(receipt.exit_code, 1);
+      const next = result.messages.find(message => message.role === 'tool' && message.callId === 'third-check');
+      assert.ok(next);
+      assert.deepEqual(JSON.parse(next.content), receipt);
+    }
+    assert.equal(modelCalls, 2);
+    assert.deepEqual(executed, variation === 'same batch' ? ['first-check'] : ['first-check', 'second-check']);
+  });
+}
+
 test('a fresh browser observation checkpoints each changed web revision once', () => {
   const { config, snapshot } = fixture({ workspaceObservationPolicy: { role: 'browser', pathSuffixes: ['.html'] } });
   const current = { ...snapshot, workspaceRevision: 'v2', workspaceDirtySinceCheckpoint: true,

@@ -930,6 +930,8 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'balanced-input-limit-fallback'], ['fixed', 'balanced-input-limit-retry'],
   ['fixed', 'balanced-input-limit-noop-edit'],
   ['fixed', 'balanced-input-limit-partial-read'], ['fixed', 'balanced-input-limit-oversized-read'], ['fixed', 'balanced-input-limit-changed-source'], ['fixed', 'fixed-input-limit'],
+  ['fixed', 'first-scoped-recovery'], ['fixed', 'first-scoped-recovery-partial-source'],
+  ['fixed', 'first-scoped-recovery-wire-rejection'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
   const cutoff = scenario !== 'delivery-window', deadlineExpired = scenario === 'hard-deadline';
@@ -937,6 +939,9 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const draftCutoff = scenario.endsWith('draft-cutoff') || scenario.endsWith('draft-cutoff-fallback');
   const balanced = scenario.startsWith('balanced-'), rejectedSelection = scenario.endsWith('-fallback');
   const inputLimited = scenario.includes('input-limit');
+  const firstScopedRecovery = scenario.startsWith('first-scoped-recovery');
+  const firstScopedWireRejection = scenario === 'first-scoped-recovery-wire-rejection';
+  const completeFirstSource = firstScopedRecovery && !scenario.endsWith('partial-source');
   const reuseSupport = scenario === 'balanced-input-limit-reuse-support' || scenario === 'balanced-input-limit-support-too-large';
   const supportTooLargeOnWire = scenario === 'balanced-input-limit-support-too-large';
   const followupRevision = scenario === 'balanced-input-limit-followup-revision' || reuseSupport;
@@ -962,10 +967,13 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const { config, snapshot } = fixture({
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null, ...(needsFollowup ? { workspaceScopePath: 'module.js' } : {}) },
+      evidenceTools: ['run_command'], contextSourceId: null,
+      ...(needsFollowup || firstScopedRecovery ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, requestTimeoutMs: 220_000, providerFamily: 'openai-chat',
       ...(balanced ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}),
+      ...(firstScopedRecovery ? { maxOutputTokens: 8192,
+        providerCompatibilityPolicy: { contract: 'provider-compat/v9', rule: 'kspmas-gateway' } } : {}),
       ...(inputLimited ? { maxRateLimitRetries: 3 } : {}) },
     ...(inputLimited ? { providerRecoveryPolicy: 'provider-recovery/v3', rateLimitRetryPolicy: 'short-exponential/v2' } : {}),
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
@@ -1004,7 +1012,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       countText: async () => 10,
       countMessage: async ({ message }) => Math.ceil(message.content.length / 4) } },
     model: { async generate(request) {
-      requestsSeen.push({ tools: request.tools.map(tool => tool.name), choice: request.toolChoice });
+      requestsSeen.push({ tools: request.tools.map(tool => tool.name), choice: request.toolChoice,
+        ...(firstScopedRecovery ? { scopedActionRetry: request.scopedActionRetry, maxOutputTokens: request.profile.maxOutputTokens } : {}) });
       if (++requests === 1) {
         if (!cutoff) elapsed = 211_000;
         if (reuseSupport) return { ...call('read_workspace_file'),
@@ -1013,6 +1022,8 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
           })) };
         if (inputLimited) return { ...call('read_workspace_file'),
           toolCalls: [{ callId: 'support-read', name: 'read_workspace_file', arguments: { path: 'support.js' } }] };
+        if (firstScopedRecovery) return { ...call('read_workspace_file'),
+          toolCalls: [{ callId: 'initial-source', name: 'read_workspace_file', arguments: { path: 'module.js' } }] };
         return call('read_workspace_file');
       }
       if (requests === 2 && route === 'fixed') return {
@@ -1135,23 +1146,27 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'second-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
-      assert.equal(requests, repairRequest, 'A passing required receipt completes the task.');
+      if (firstScopedWireRejection && requests === repairRequest) return failedChoice;
+      assert.equal(requests, repairRequest + Number(firstScopedWireRejection), 'A passing required receipt completes the task.');
       assert.deepEqual(receipts, [0]);
-      if (!needsFollowup) {
+      if (!needsFollowup && !firstScopedWireRejection) {
         assert.equal(request.toolChoice, 'required');
         assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
       }
       assert.ok(!request.messages.some(message => message.kind === 'deadline_delivery_policy'));
       if (deadlineExpired) elapsed = 240_001;
       else if (scenario === 'retry-crosses-reserve') elapsed = 211_530;
-      if (needsFollowup) {
-        if (!inputLimited && !secondCutoff) elapsed = 223_261;
+      if (needsFollowup || firstScopedRecovery) {
+        if (needsFollowup && !inputLimited && !secondCutoff) elapsed = 223_261;
         return { ...call('edit_workspace_file'),
           toolCalls: [{ callId: 'first-repair', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
       return call('edit_workspace_file');
     } },
     tools: { async execute({ call: action }) {
+      if (firstScopedRecovery && action.name === 'read_workspace_file') return { status: 'ok',
+        content: { ok: true, path: 'module.js', content: '1 | module.exports = 0;',
+          partial: !completeFirstSource, truncated: false } };
       if (inputLimited && action.name === 'read_workspace_file') {
         const { path } = action.arguments;
         if (action.callId !== 'support-read' && !action.callId.startsWith('original-support-')) recoveryReads++;
@@ -1192,12 +1207,19 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const expectedOutcome = deadlineExpired ? 'budget_exhausted' : 'verified';
   assert.equal(result.outcome, expectedOutcome, JSON.stringify({ reason: result.reason, receipts, requestsSeen,
     events: store.events(scope, 'run').slice(-12).map(event => event.kind) }));
+  if (firstScopedRecovery) assert.equal(Boolean(requestsSeen[repairRequest - 1].scopedActionRetry), completeFirstSource,
+    JSON.stringify(requestsSeen));
+  if (firstScopedWireRejection) {
+    assert.equal(requestsSeen[repairRequest].scopedActionRetry, undefined);
+    assert.equal(requestsSeen[repairRequest].choice, undefined);
+  }
   assert.equal(revision, deadlineExpired ? 0 : passingRevision);
   if (!deadlineExpired) assert.equal(result.verification.workspaceRevision, 'v' + revision);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
-  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision) : repairRequest);
+  assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision)
+    : repairRequest + Number(firstScopedWireRejection));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

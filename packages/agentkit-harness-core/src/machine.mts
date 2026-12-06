@@ -1074,12 +1074,14 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           && snapshot.continuations === 1 && reasoningOnlyCutoff(result, true)
           ? scopedInitialEditAfterCutoff(snapshot, config) : null;
         const repeatRepairPath = focusedAction ? repeatInitialPath ?? currentScopedRepairPath(snapshot, config) : undefined;
-        const executorTarget = !repeat && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
-        // Use the existing direct-action adapter after the first metered stall
-        // when the isolated executor already has everything needed to edit.
-        const earlyScopedAction = executorTarget && snapshot.continuations === 0
-          && config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
-          && snapshot.context.executorInitialRead === snapshot.workspaceRevision
+        const initialRepairTarget = !repeat && scopedInitialEditAfterCutoff({ ...snapshot, reasoningStallRetry: true, continuations: 1 }, config);
+        const scopedRepairReady = config.childOwnerBinding
+          ? config.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+            && snapshot.context.executorInitialRead === snapshot.workspaceRevision
+          : config.profile.scopedDraftActionPolicy === undefined && config.hostVerification?.workspaceScopePath === initialRepairTarget;
+        // Use the existing direct-action adapter as soon as the scoped repair
+        // has complete source and a failed check for the current revision.
+        const earlyScopedAction = initialRepairTarget && snapshot.continuations === 0 && scopedRepairReady
           && config.profile.providerFamily === 'openai-chat' && config.profile.providerCompatibilityPolicy?.rule === 'kspmas-gateway'
           && config.profile.thinkingMode === undefined && reasoningOnlyCutoff(result, false)
           && result.usage.outputTokens === attemptedBudget && currentWorkspaceCheckNeedsRepair(snapshot, config);
@@ -1087,7 +1089,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const alreadyTried = previousScopedAction && typeof previousScopedAction === 'object' && !Array.isArray(previousScopedAction)
           && previousScopedAction.continuation === 1 && previousScopedAction.goalRevision === snapshot.goalRevision
           && previousScopedAction.workspaceRevision === snapshot.workspaceRevision;
-        const directActionPath = earlyScopedAction ? executorTarget : alreadyTried ? null : repeatInitialPath;
+        const directActionPath = earlyScopedAction ? initialRepairTarget : alreadyTried ? null : repeatInitialPath;
         const messages: Message[] = focusedAction ? [...snapshot.messages, { role: 'user',
           kind: 'output_limit_reasoning_observation',
           content: repeatInitialPath ? 'Use the complete source already read from ' + JSON.stringify(repeatInitialPath)
@@ -1099,7 +1101,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           : [...snapshot.messages, { role: 'user',
             kind: suffix ? 'response_continuation_feedback' : 'output_limit_reasoning_observation',
             content: suffix ? 'Continue with only the missing text suffix now.'
-              : executorTarget ? 'Use the complete source already read from ' + JSON.stringify(executorTarget)
+              : initialRepairTarget ? 'Use the complete source already read from ' + JSON.stringify(initialRepairTarget)
                 + '. Make one concrete, scoped edit now. The required check can run after the edit is committed.'
               : config.outputRecoveryPolicy === 'response-boundary/v9' && workspaceReceiptRepairPending(snapshot, config)
                 ? 'Start with the first concrete failure reported by the current workspace check. Compare its actual and expected results when available. Make one small edit using exact source text. Keep the original requirements and other behavior intact. Do not create diagnostic scripts or change the acceptance checks. The host will check the resulting revision.'

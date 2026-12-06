@@ -89,7 +89,7 @@ type PendingRoutingConsultation = {
   evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
   revalidationDigest?: string;
   controller: AbortController;
-  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number };
+  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number; beforeStalledRepair: boolean };
   waitingForAdvice?: true;
   result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
 };
@@ -610,7 +610,7 @@ export class NativeKernel {
           } finally { stopTiming?.(); }
           continue;
         }
-        const adviceWait = advisory.pending && this.advisorWaitAfterObservation(snapshot, config, advisory.pending);
+        const adviceWait = advisory.pending && this.advisorJoinWait(snapshot, config, advisory.pending);
         if (adviceWait && advisory.pending) {
           const pending = advisory.pending;
           delete pending.firstAdvice;
@@ -1742,14 +1742,14 @@ export class NativeKernel {
     return true;
   }
 
-  /** Let a read-only or uneventful step overlap the consultation, joining only before the
-   * next model request if the verified repair subject still matches. */
-  private advisorWaitAfterObservation(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
+  /** Overlap a read-only or uneventful step unless reasoning has already
+   * stalled repeatedly. Join only at a matching verified repair boundary. */
+  private advisorJoinWait(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
     const firstAdvice = pending.firstAdvice;
     if (!firstAdvice || pending.result !== undefined || snapshot.phase !== 'preparing_context'
       || snapshot.pendingIntent || snapshot.pendingTools.length || snapshot.pendingInteraction
       || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length || deadlineAcceptanceReason(snapshot)
-      || snapshot.usage.modelCalls <= firstAdvice.modelCalls
+      || snapshot.usage.modelCalls <= firstAdvice.modelCalls && !firstAdvice.beforeStalledRepair
       || config.contextPolicy && !snapshot.preparedContext) return 0;
     const subject = routingAdvisorSubject(snapshot, this.digest);
     if (!subject || subject.goalRevision !== pending.evidence.goalRevision || subject.workspaceRevision !== pending.evidence.workspaceRevision
@@ -1825,7 +1825,8 @@ export class NativeKernel {
       ...(scoped && typeof firstAdviceMs === 'number' && Number.isSafeInteger(firstAdviceMs)
         && firstAdviceMs > 0 && firstAdviceMs <= MAX_ADVISOR_FIRST_ADVICE_MS
         ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length,
-          modelCalls: batch.snapshot.usage.modelCalls, toolCalls: snapshot.usage.toolCalls } } : {}) };
+          modelCalls: batch.snapshot.usage.modelCalls, toolCalls: snapshot.usage.toolCalls,
+          beforeStalledRepair: routing.pureCutoffsWithoutProgress >= 2 } } : {}) };
     advisory.pending = pending;
     const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
     const capture = (result: Exclude<PendingRoutingConsultation['result'], undefined>) => {

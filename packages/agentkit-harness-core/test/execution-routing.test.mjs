@@ -537,8 +537,8 @@ for (const response of ['pending', 'after-read', 'after-edit', 'during-approval'
   });
 }
 
-for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quote']) {
-  test(`a calibrated advisor can join the next repair after an observation (${response})`, { timeout: 3000 }, async () => {
+for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quote', 'stalled-before-repair', 'stalled-timeout']) {
+  test(`a calibrated advisor can join the next repair at a verified boundary (${response})`, { timeout: 3000 }, async () => {
     const verifierRef = 'engine.workspace-command-receipt';
     const { config, snapshot } = fixture({
       contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
@@ -554,17 +554,18 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
     const check = { id: config.contract.acceptance[0].id, status: 'failed', verifierId: verifierRef, verifierVersion: '1',
       verificationMethod: 'deterministic', repairable: true, safeSummary: 'Expected 14, received 4', evidenceRefs: ['already-checked'] };
     const fingerprint = 'same-failure';
+    const stalled = response === 'stalled-before-repair' || response === 'stalled-timeout';
     const start = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
       workspaceObservationStatus: 'captured', verification: { status: 'failed', failureFingerprint: fingerprint,
         workspaceRevision: 'v1', workspaceDependency: 'required', contractRevision: config.contract.revision, checks: [check] },
       executionRoutingEvidence: { goalRevision: snapshot.goalRevision, operationKey: 'latest-check',
-        boundary: 'verification-failure', passedChecks: [], pureCutoffsWithoutProgress: 0, failure: {
+        boundary: 'verification-failure', passedChecks: [], pureCutoffsWithoutProgress: stalled ? 2 : 0, failure: {
           fingerprint, workspaceRevision: 'v1', failedEdits: 1,
           advisorDiagnostic: { digest: digest([{ id: check.id, summary: check.safeSummary }]), repeated: true },
         } } };
     const store = new MemoryRunStore();
     const observed = [];
-    const applies = response === 'after-read' || response === 'rejected-tool';
+    const applies = response === 'after-read' || response === 'rejected-tool' || response === 'stalled-before-repair';
     let answer;
     let calls = 0, revision = 'v1', checked = false, sent = false;
     const candidate = { kind: 'final_candidate', text: 'ready', toolCalls: [], usage: emptyUsage() };
@@ -576,11 +577,14 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
     }, 35);
     const kernel = new NativeKernel({ store, digest, owner: 'advisor-join', routingAdvisor: {
       async select() {
-        return { modelId: 'advisor', firstAdviceMs: applies ? 1600 : response === 'timeout' ? 40 : 10_000 };
+        return { modelId: 'advisor', firstAdviceMs: applies ? 1600 : response === 'unbounded-quote' ? 10_000 : 40 };
       },
       consult() {
         observed.push('consult');
-        return new Promise(resolve => { answer = resolve; });
+        return new Promise(resolve => {
+          answer = resolve;
+          if (response === 'stalled-before-repair') deliverAdvice();
+        });
       },
     }, ports: {
       workspace: { async observe() { return { status: 'ok', revision, changedPaths: [] }; } },
@@ -589,6 +593,11 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
       model: { async generate(request) {
         const hasAdvice = request.messages.some(message => message.kind === 'routing_advisor_observation');
         if (++calls === 1) {
+          if (stalled) {
+            assert.equal(hasAdvice, applies);
+            assert.equal(sent, applies);
+            return toolCalls('edit_workspace_file', { path: 'module.js' });
+          }
           assert.equal(hasAdvice, false);
           assert.deepEqual(observed, ['consult']);
           if (response === 'rejected-tool') {
@@ -597,7 +606,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
           }
           return toolCalls('read_workspace_file', { path: 'module.js' });
         }
-        if (calls === 2) {
+        if (calls === 2 && !stalled) {
           assert.equal(hasAdvice, applies);
           assert.equal(sent, applies);
           return toolCalls('edit_workspace_file', { path: 'module.js' });
@@ -632,7 +641,7 @@ for (const response of ['after-read', 'rejected-tool', 'timeout', 'unbounded-quo
     store.release(scope, 'run', lease);
     const final = await kernel.runUntilIdle(scope, 'run');
     assert.equal(final.outcome, 'verified');
-    assert.deepEqual(observed, ['consult', ...(response === 'rejected-tool' ? [] : ['read_workspace_file']),
+    assert.deepEqual(observed, ['consult', ...(stalled || response === 'rejected-tool' ? [] : ['read_workspace_file']),
       'edit_workspace_file', 'run_command']);
     assert.equal(final.executionRoutingAdvisor.consultations[0].status, applies ? 'completed' : 'unconfirmed');
   });

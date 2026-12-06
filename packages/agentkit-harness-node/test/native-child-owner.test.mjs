@@ -5,11 +5,49 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { NativeKernel, MemoryRunStore, configure, emptyUsage } from '../../agentkit-harness-core/dist/index.mjs';
+import { CHILD_OWNER_CONTRACT, NativeKernel, MemoryRunStore, configure, emptyUsage } from '../../agentkit-harness-core/dist/index.mjs';
 import { fixture, scope, digest, tool } from '../../agentkit-harness-core/test/fixtures.mjs';
 import { SqliteRunStore } from '../src/native/sqlite-store.mjs';
 import { createNativeChildOwner } from '../src/native/child-owner.mjs';
 import { nativeChildToolDefinitions } from '../src/native/child-tools.mjs';
+import { STUDIO_NATIVE_CHILD_WORKSPACE_BINDING } from '../src/native/child-workspace-binding.mjs';
+import { hasUnsafeChildReceipt } from '../src/native/owned-child.mjs';
+
+test('a deadline during the isolated read-only checkpoint leaves no unknown tool effect', () => {
+  const candidate = { purpose: 'checkpoint', workspaceRevision: 'sha256:' + 'a'.repeat(64) };
+  const record = {
+    configuration: {
+      childOwnerBinding: { contract: CHILD_OWNER_CONTRACT, role: 'routemind-executor', deliveryMode: 'foreground' },
+      hostRecoveryBinding: { childWorkspace: { contract: STUDIO_NATIVE_CHILD_WORKSPACE_BINDING } },
+      hostVerification: { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '3',
+        contextSourceId: null, executorCommand: 'npm test' },
+      tools: [],
+    },
+    snapshot: { phase: 'failed', outcome: 'budget_exhausted', reason: 'wall_time_hard_limit',
+      workspaceObservationStatus: 'captured', workspaceRevision: candidate.workspaceRevision, candidate },
+    intents: [{ operationKey: 'read-check', kind: 'verify', status: 'running', payload: { candidate } }],
+    receipts: [{ operationKey: 'read-check', status: 'uncertain', result: { code: 'wall_time_hard_limit' } }],
+  };
+  assert.equal(hasUnsafeChildReceipt(record), false);
+  for (const change of [
+    copy => { copy.intents[0].kind = 'tool'; },
+    copy => { copy.intents[0].payload.candidate = { ...candidate, workspaceRevision: null }; },
+    copy => { delete copy.intents[0].payload.candidate; },
+    copy => { copy.snapshot.workspaceObservationStatus = 'unavailable'; },
+    copy => { copy.configuration.hostVerification.verifierVersion = '2'; },
+    copy => { copy.configuration.childOwnerBinding.deliveryMode = 'background'; },
+    copy => { copy.snapshot.reason = 'effect_outcome_unknown'; },
+    copy => { copy.receipts[0].result.code = 'effect_timeout'; },
+    copy => {
+      copy.intents.push({ operationKey: 'write-unknown', kind: 'tool', status: 'running', payload: { calls: [] } });
+      copy.receipts.push({ operationKey: 'write-unknown', status: 'uncertain', result: {} });
+    },
+  ]) {
+    const changed = structuredClone(record);
+    change(changed);
+    assert.equal(hasUnsafeChildReceipt(changed), true);
+  }
+});
 
 const childScope = { ...scope, agentId: 'child-agent' };
 const startDefinition = tool({ name: 'native_start_child', readOnly: false, concurrentSafe: false, childBudgetPolicy: 'start/v1',

@@ -131,26 +131,8 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
     return parentRecord;
   }
 
-  // --- Internal: check terminal-safe delivery ------------------------------
-
-  function isTerminalSafe(record) {
-    const snapshot = record.snapshot;
-    if (!terminal(snapshot.phase)) return false;
-    if (snapshot.phase === 'interrupted') return false;
-    // Check for uncertain receipts that make the delivery unsafe
-    for (const receipt of record.receipts) {
-      if (receipt.status === 'uncertain') {
-        const intent = record.intents.find(item => item.operationKey === receipt.operationKey);
-        if (intent?.kind !== 'model' && !(receipt.result.retryScheduled === true
-          && ['safe-read/v1', 'workspace-observation/v1'].includes(receipt.result.recoveryPolicy))) return false;
-      }
-    }
-    return true;
-  }
-
   // --- Internal: unsafe (non-model, non-safe-read) receipt -----------------
-  // Same uncertain-receipt predicate as isTerminalSafe and child-owner.mjs
-  // unsafeReceipt, exposed as a standalone check for non-terminal children.
+  // Keep active child controls conservative while a tool effect is unresolved.
 
   function hasUnsafeReceipt(record) {
     for (const receipt of record.receipts) {
@@ -187,9 +169,8 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
     const binding = childRecord.configuration.childOwnerBinding;
 
     // Only read terminal-safe deliveries
-    const reservation = parent.childBudgetReservations.find(item => item.childRunId === childRunId);
     const settled = accountedChildDelivery(parentRecord, childRecord);
-    const available = Boolean(reservation.settledUsageDigest && settled && isTerminalSafe(childRecord));
+    const available = Boolean(settled);
     const finalText = available ? child.finalText : '';
     const chars = [...finalText];
     const charCount = chars.length;

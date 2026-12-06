@@ -1644,7 +1644,7 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch, initialEvidence] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch, initialEvidence, duplicateDelegate] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
   [false, false, true, false], [false, false, 'outsideScope', false], [true, false, false, true],
   [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
@@ -1657,8 +1657,9 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, undefined, false, false, false, false, true, true],
   [true, false, false, false, undefined, false, false, false, true, false, true],
   [true, false, false, false, undefined, false, false, false, false, false, 'reused'],
+  [true, false, false, false, undefined, false, false, false, false, false, false, true],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence}, duplicateDelegate=${duplicateDelegate})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
@@ -1817,6 +1818,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
       const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
         function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : {
           content: 'Patch available.' };
+      if (duplicateDelegate && action?.[0] === 'native_delegate')
+        delta.tool_calls.push({ ...delta.tool_calls[0], index: 1, id: id + '-duplicate' });
       const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
         usage: { prompt_tokens: 10, completion_tokens: 5 } };
       return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -1881,6 +1884,12 @@ test(`a settled executor patch is checked before the next lead request (passes=$
   assert.equal(parentCalls, passes ? largePatch ? Math.ceil(review.patch.total_chars / 4_000) + 2 : reviewRead ? 3 : 2 : 4);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(42));
   const events = runtime.events('parent', 0);
+  if (duplicateDelegate) {
+    const delegated = events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
+    assert.deepEqual(delegated.map(event => event.payload.content.status), ['started', 'already_delegated']);
+    assert.ok(delegated.every(event => event.payload.content.child_run_id === childRunId));
+    assert.deepEqual(runtime.load('parent').snapshot.childRunIds, [childRunId]);
+  }
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
   assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
     .map(event => event.payload.content.exit_code), passes || childFails ? [0] : [1, 0]);

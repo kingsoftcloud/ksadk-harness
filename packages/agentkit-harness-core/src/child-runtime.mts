@@ -1,5 +1,5 @@
 import type { ChildApproval, ChildLifecycleRequest, ChildLifecycleResult, ChildReadyRequest, ChildTaskControlState } from './child-contract.mjs';
-import type { CommitBatch, EffectIntent, ObjectValue, RunCommand, RunConfiguration, RunSnapshot, ToolDefinition, ToolResult } from './contracts.mjs';
+import type { CommitBatch, EffectIntent, Message, ObjectValue, RunCommand, RunConfiguration, RunSnapshot, ToolDefinition, ToolResult } from './contracts.mjs';
 import { addUsage } from './machine.mjs';
 import { admittedToolBudget, reduceChildBudget } from './child-budget.mjs';
 import { canonical, copy, invariant } from './values.mjs';
@@ -122,9 +122,13 @@ export function reduceChildLifecycle(snapshot: RunSnapshot, config: RunConfigura
     if (toolUsageIncomplete(item)) updated.diagnostics.descendantUsageIncomplete = true;
     if (before.settledUsageDigest !== null || request.action === 'cancel') continue;
     const content = canonical(item.content), truncated = sliceUnicode(content, 8192);
-    updated.messages.push({ role: 'user', kind: 'background_child_observation', content: canonical({ source: 'child_result', trust: 'data',
+    const message: Message = { role: 'user', kind: 'background_child_observation', content: canonical({ source: 'child_result', trust: 'data',
       parentAcceptance: 'not_evaluated', childRunId: before.childRunId, receiptRef: request.operationKey,
-      status: item.status, result: truncated, textTruncated: truncated.length < content.length }) });
+      status: item.status, result: truncated, textTruncated: truncated.length < content.length }) };
+    // A joined child may settle between sibling tool calls. Keep the tool
+    // receipts adjacent to their assistant message before adding the result.
+    if (updated.pendingTools.length) updated.queuedGuidance.push(message);
+    else updated.messages.push(message);
     updated.preparedContext = null;
     if (snapshot.phase === 'verifying') {
       updated.phase = 'preparing_context'; updated.candidate = null; updated.verification = null;

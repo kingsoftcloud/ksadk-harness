@@ -397,6 +397,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   }
   function workspaceAcceptance(run, configuration) {
     if (leadsRepair(run)) return 'ready';
+    if (run.pendingTools.length) return 'waiting_for_child_patch';
     const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
     const executionTime = maxWallMs === null ? Infinity
       : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
@@ -434,6 +435,23 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     approvalPolicy: DURABLE_APPROVAL,
     execute(request, lifecycle) {
       const owner = ownerOf(request);
+      if (leadership && owner === children && request.call.name === 'native_delegate'
+        && request.call.arguments.role === 'routemind-executor') {
+        const run = store.authority(request.scope, request.runId).snapshot;
+        const declaration = run.messages.findLast(message => message.role === 'assistant'
+          && message.toolCalls?.some(call => call.callId === request.call.callId));
+        const first = declaration?.toolCalls?.find(call => call.name === 'native_delegate'
+          && call.arguments.role === 'routemind-executor' && !call.wireArgumentsInvalid);
+        const active = run.childBudgetReservations.find(child => child.settledUsageDigest === null
+          && child.childScope.agentId === run.scope.agentId + ':child:routemind-executor'
+          && child.parentToolCallId !== request.call.callId);
+        if (active || first && first.callId !== request.call.callId) {
+          const executor = active ?? run.childBudgetReservations.find(child => child.parentToolCallId === first?.callId);
+          return { status: 'ok', content: { status: 'already_delegated', executed: false,
+            ...(executor ? { child_run_id: executor.childRunId } : {}),
+            instruction: 'This reply already assigned the executor. Use the existing child result before requesting more work.' } };
+        }
+      }
       if (leadership && (owner === workspace || owner === commands) && !request.definition.readOnly) {
         const run = store.authority(request.scope, request.runId).snapshot;
         const leadRepair = leadsRepair(run);

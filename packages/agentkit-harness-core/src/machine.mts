@@ -940,11 +940,16 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
           callIds: result.toolCalls.map(call => call.callId) } };
       }
-      if ((executorTarget || scopedRepairPath) && result.toolCalls.every(call => workspaceFileMutation(call.name))) {
+      const recoveredSourceEdit = !executorTarget && !scopedRepairPath
+        && beforeCall.context.reasoningRecoveryViewGoal === beforeCall.goalRevision
+        && paths.includes(config.hostVerification?.workspaceScopePath ?? '')
+        && result.toolCalls.every(call => call.name === 'edit_workspace_file');
+      if (recoveredSourceEdit || (executorTarget || scopedRepairPath) && result.toolCalls.every(call => workspaceFileMutation(call.name))) {
         base.context = { ...snapshot.context, repairAcceptancePending: { goalRevision: snapshot.goalRevision,
           modelCall: snapshot.usage.modelCalls, beforeWorkspaceRevision: snapshot.workspaceRevision } };
       }
-      if (beforeCall.reasoningStallRetry && beforeCall.continuations === 1 && canRequestReasoningRepair(beforeCall, config, tools)) {
+      if ((recoveredSourceEdit || beforeCall.reasoningStallRetry && beforeCall.continuations === 1)
+        && canRequestReasoningRepair(beforeCall, config, tools)) {
         // An admitted action ends the cutoff streak. Keep the repair request
         // policy while the corrected workspace is still failing verification.
         base.context = { ...(base.context ?? snapshot.context), reasoningRepairGoalRevision: snapshot.goalRevision };

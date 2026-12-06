@@ -1294,7 +1294,7 @@ test('a scoped verification repair stays focused through a second cutoff', () =>
   }
 });
 
-test('after a stalled repair reads the named source, only its next inference focuses on editing', () => {
+test('a stalled repair uses the named source and keeps editing after fresh verification fails', () => {
   const verifierRef = 'engine.workspace-command-receipt';
   const objective = 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`';
   const { config, snapshot } = fixture({
@@ -1356,6 +1356,17 @@ test('after a stalled repair reads the named source, only its next inference foc
   assert.deepEqual(modelToolCatalog(nextTakeover, scoped).map(tool => tool.name), ['edit_workspace_file']);
   const proposed = path => ({ ...call('edit_workspace_file'),
     toolCalls: [{ name: 'edit_workspace_file', callId: 'second', arguments: { path } }] });
+  const afterRecoveryRead = { ...failed, ...admitted, pendingTools: [],
+    messages: [...admitted.messages, receipt], usage: { ...failed.usage, modelCalls: 3 } };
+  const recoveringEdit = reduceModel(afterRecoveryRead, proposed('module.js'), scoped, 0, 0, digest);
+  assert.equal(recoveringEdit.phase, 'executing_tools');
+  assert.equal(recoveringEdit.context?.repairAcceptancePending?.goalRevision, failed.goalRevision);
+  assert.equal(recoveringEdit.context?.reasoningRepairGoalRevision, failed.goalRevision);
+  const checkFailedAgain = { ...afterRecoveryRead, ...recoveringEdit, pendingTools: [], workspaceRevision: 'v2',
+    checkpointWorkspaceRevision: 'v2', verification: { ...failed.verification, workspaceRevision: 'v2' } };
+  assert.ok(!modelToolCatalog(checkFailedAgain, scoped).some(tool => tool.name === 'run_command'));
+  assert.ok(modelToolCatalog({ ...checkFailedAgain, workspaceRevision: 'v3' }, scoped)
+    .some(tool => tool.name === 'run_command'), 'A check for an old revision cannot restrict the next repair.');
   const claiming = { ...nextTakeover, usage: { ...nextTakeover.usage, modelCalls: 3 } };
   const rejectedScope = reduceModel(claiming, proposed('tests.js'), scoped, 0, 0, digest);
   assert.deepEqual(rejectedScope.pendingTools, []);

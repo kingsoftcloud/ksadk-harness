@@ -35,6 +35,15 @@ export function routingAdvisorSubject(snapshot: RunSnapshot, digest: (value: unk
     failureFingerprint: report.failureFingerprint, diagnosticDigest: digest(routingAdvisorChecks(report)) };
 }
 
+export function currentPendingRepairAdvice(snapshot: RunSnapshot) {
+  const advice = snapshot.context.pendingRepairAdvice;
+  if (!advice || typeof advice !== 'object' || Array.isArray(advice) || snapshot.workspaceDirtySinceCheckpoint
+    || advice.goalRevision !== snapshot.goalRevision || advice.workspaceRevision !== snapshot.workspaceRevision
+    || snapshot.verification?.status !== 'failed' || snapshot.verification.workspaceRevision !== snapshot.workspaceRevision
+    || advice.fingerprint !== snapshot.verification.failureFingerprint) return undefined;
+  return advice;
+}
+
 export function currentRoutingAdvisorObservation(snapshot: RunSnapshot, message: Message, digest: (value: unknown) => string): boolean {
   if (message.kind !== 'routing_advisor_observation') return true;
   if (message.role !== 'user' || message.history) return false;

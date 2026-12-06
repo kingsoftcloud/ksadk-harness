@@ -10,6 +10,35 @@ import { routingAdvisorChecks, routingAdvisorHasStalled } from '../dist/executio
 import { requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
+test('only current scoped advice narrows the next repair request', () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false,
+        parameters: { type: 'object', properties: { path: { type: 'string' } } } }),
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+  });
+  const failed = { ...snapshot, workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1',
+    verification: { status: 'failed', workspaceDependency: 'required', workspaceRevision: 'v1', failureFingerprint: 'failed',
+      contractRevision: config.contract.revision, checks: [{ status: 'failed', verifierId: verifierRef,
+        verificationMethod: 'deterministic', repairable: true, evidenceRefs: ['receipt'] }] } };
+  const advice = { goalRevision: snapshot.goalRevision, workspaceRevision: 'v1', fingerprint: 'failed', focusNextAction: true };
+  const advised = { ...failed, context: { ...failed.context, pendingRepairAdvice: advice } };
+  const advertised = advertisedTools(advised, config);
+  assert.deepEqual(advertised.map(item => item.name), ['edit_workspace_file', 'read_workspace_file']);
+  assert.deepEqual(advertised[0].parameters.properties.path.enum, ['module.js']);
+  for (const state of [failed, { ...advised, workspaceDirtySinceCheckpoint: true },
+    { ...advised, goalRevision: advised.goalRevision + 1 },
+    { ...advised, context: { ...advised.context, pendingRepairAdvice: { ...advice, focusNextAction: undefined } } }]) {
+    assert.ok(advertisedTools(state, config).some(item => item.name === 'run_command'));
+  }
+});
+
 test('only a sealed pure-thinking cutoff increments the streak and faults do not supply evidence', () => {
   const { snapshot } = fixture();
   const cutoff = { kind: 'output_limit', text: '', toolCalls: [], usageReported: true,

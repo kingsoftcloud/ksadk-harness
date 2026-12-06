@@ -25,6 +25,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
 import { hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
+import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { reduceCoordinatorResponses } from './coordinator-response.mjs';
@@ -195,7 +196,8 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
 function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   const takeover = snapshot.executionRoutingTakeover?.active;
   const scopedRepair = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
-    || takeover?.budgetRunId === snapshot.runId || balancedInputRecovery(snapshot, config);
+    || takeover?.budgetRunId === snapshot.runId || balancedInputRecovery(snapshot, config)
+    || currentPendingRepairAdvice(snapshot)?.focusNextAction === true;
   return scopedRepair && canRequestReasoningRepair(snapshot, config, config.tools)
     ? config.hostVerification?.workspaceScopePath : undefined;
 }

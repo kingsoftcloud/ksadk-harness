@@ -840,6 +840,10 @@ for (const scenario of ['unchanged', 'changed', 'immediate', 'changed-repeated']
         assert.equal(consultations, expectedConsultations);
         const adviceIsCurrent = immediate ? revision === 2 : unchangedDiagnostic && revision === 3 || repeatChangedDiagnostic && revision === 4;
         assert.equal(request.messages.some(message => message.kind === 'routing_advisor_observation'), adviceIsCurrent);
+        if (revision === 2) {
+          assert.equal(store.load(scope, 'run').snapshot.context.pendingRepairAdvice?.focusNextAction, true);
+          assert.ok(request.tools.every(tool => tool.name !== 'run_command'));
+        }
         if (immediate && revision === 2) {
           const state = store.load(scope, 'run').snapshot;
           assert.equal(state.context.pendingRepairAdvice.workspaceRevision, 'v2');

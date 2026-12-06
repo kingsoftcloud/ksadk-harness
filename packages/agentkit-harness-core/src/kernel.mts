@@ -26,7 +26,7 @@ import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewR
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
@@ -1122,7 +1122,9 @@ export class NativeKernel {
             { elapsedMs: this.elapsed(snapshot, settledAt) });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
           if (['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
-            if (request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
+            const focusedAdvice = currentPendingRepairAdvice(snapshot)?.focusNextAction === true
+              && intent.payload.purpose === undefined && !intent.payload.finalizationOnly;
+            if (focusedAdvice || request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
               const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
               changes.context = context;
             } else if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)) {
@@ -1718,7 +1720,7 @@ export class NativeKernel {
       ...(message ? { preparedContext: null, messages: [...snapshot.messages, message],
         ...(pending?.revalidationDigest ? { context: { ...snapshot.context, pendingRepairAdvice: {
           goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
-          fingerprint: pending.evidence.fingerprint, messageDigest: this.digest(message.content),
+          fingerprint: pending.evidence.fingerprint, messageDigest: this.digest(message.content), focusNextAction: true,
         } } } : {}) } : {}),
     }, [{ kind: advice ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: {
       modelId: outstanding.modelId,
@@ -1796,8 +1798,13 @@ export class NativeKernel {
       && !selectionSignal.aborted;
     const entry = validSelection ? { id: consultationId, modelId: selection.modelId, status: 'dispatched' as const } : null;
     const evaluated = { evaluated: cursor, consultations: entry ? [...ledger.consultations, entry] : ledger.consultations };
+    // While advice is in flight, an already verified scoped failure can still
+    // use the next request to read relevant source or make a repair.
+    const focus = entry && scoped ? { goalRevision: evidence.goalRevision, workspaceRevision: evidence.workspaceRevision,
+      fingerprint: evidence.fingerprint, focusNextAction: true } : null;
     const batch = transition(snapshot, { executionRoutingAdvisor: evaluated,
-      ...(entry ? { usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls + 1 } } : {}) },
+      ...(entry ? { usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls + 1 } } : {}),
+      ...(focus ? { preparedContext: null, context: { ...snapshot.context, pendingRepairAdvice: focus } } : {}) },
       entry ? [{ kind: 'routing.advisor_started', payload: { modelId: entry.modelId } }] : [],
       { requireNoPendingCommands: true });
     try { this.commit(snapshot, currentLease(), batch); }
@@ -1835,12 +1842,8 @@ export class NativeKernel {
   }
 
   private hasCurrentRepairAdvice(snapshot: RunSnapshot, messages: Message[]): boolean {
-    const advice = snapshot.context.pendingRepairAdvice;
-    return !!advice && typeof advice === 'object' && !Array.isArray(advice)
-      && advice.goalRevision === snapshot.goalRevision && advice.workspaceRevision === snapshot.workspaceRevision
-      && snapshot.verification?.status === 'failed' && snapshot.verification.workspaceRevision === snapshot.workspaceRevision
-      && advice.fingerprint === snapshot.verification.failureFingerprint
-      && messages.some(message => message.kind === 'routing_advisor_observation' && !message.history
+    const advice = currentPendingRepairAdvice(snapshot);
+    return !!advice && messages.some(message => message.kind === 'routing_advisor_observation' && !message.history
         && this.digest(message.content) === advice.messageDigest);
   }
 

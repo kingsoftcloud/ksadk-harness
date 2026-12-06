@@ -1970,10 +1970,14 @@ export class NativeKernel {
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);
         const window = snapshot.context.reasoningWindow;
+        // An observed full reasoning cutoff can also bound the immediate
+        // continuation, provided another continuation is still available.
+        const firstReasoningRetry = snapshot.continuations === 1 && request.reasoningCutoffRetry
+          && configuration.profile.maxContinuations >= 2;
         if (!review && intent.payload.purpose === undefined && !request.finalizationOnly
           && configuration.outputRecoveryPolicy === 'response-boundary/v9' && request.profile.streaming !== false
-          && snapshot.continuations === 0
-          && !request.reasoningCutoffRetry && !request.scopedActionRetry && !request.advisedRepairRetry
+          && (snapshot.continuations === 0 || firstReasoningRetry)
+          && !request.scopedActionRetry && !request.advisedRepairRetry
           && modelRoom(snapshot, configuration) > 0
           && window && typeof window === 'object' && !Array.isArray(window)
           && window.goalRevision === snapshot.goalRevision && window.yieldedRevision !== snapshot.workspaceRevision

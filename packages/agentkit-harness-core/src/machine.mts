@@ -1248,6 +1248,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
           ...(reasoningWindow || verifiedCutoffRepair || directActionPath ? { context: { ...(base.context ?? snapshot.context),
             ...(reasoningWindow ? { reasoningWindow } : {}),
+            ...(yieldedReasoning && config.hostVerification?.workspaceScopePath && canRequestReasoningRepair(snapshot, config, config.tools)
+              ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}),
             ...(verifiedCutoffRepair ? { verifiedCutoffRepair } : {}),
             ...(directActionPath ? { scopedActionRetry: {
               goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: directActionPath,

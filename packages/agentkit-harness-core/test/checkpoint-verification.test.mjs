@@ -1025,6 +1025,8 @@ for (const [route, scenario] of [['routed', 'delivery-window'], ['routed', 'cuto
   ['fixed', 'first-scoped-recovery-partial-tool'],
   ['fixed', 'first-scoped-recovery-wire-rejection'],
   ['fixed', 'first-scoped-recovery-thinking-ineffective'],
+  ['fixed', 'first-continuation-window'], ['fixed', 'first-continuation-window-no-spare-attempt'],
+  ['fixed', 'first-continuation-window-anthropic'], ['fixed', 'first-continuation-window-responses'],
   ['fixed', 'verified-second-cutoff'], ['fixed', 'verified-second-cutoff-fallback'], ['fixed', 'verified-second-cutoff-unmetered'],
   ['fixed', 'verified-second-cutoff-local-window'], ['fixed', 'verified-second-cutoff-no-deadline']])
 test(`checks late workspace repairs against the original budget (${route}, ${scenario})`, async () => {
@@ -1039,6 +1041,10 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   const firstScopedWireRejection = scenario === 'first-scoped-recovery-wire-rejection';
   const firstScopedThinkingIneffective = scenario === 'first-scoped-recovery-thinking-ineffective';
   const firstScopedFallback = firstScopedWireRejection || firstScopedThinkingIneffective;
+  const firstContinuationWindow = scenario.startsWith('first-continuation-window');
+  const firstContinuationHasRoom = firstContinuationWindow && !scenario.endsWith('-no-spare-attempt');
+  const providerFamily = scenario.endsWith('-anthropic') ? 'anthropic-messages'
+    : scenario.endsWith('-responses') ? 'openai-responses' : 'openai-chat';
   const completeFirstSource = firstScopedRecovery && !scenario.endsWith('partial-source');
   const reuseSupport = scenario === 'balanced-input-limit-reuse-support' || scenario === 'balanced-input-limit-support-too-large';
   const supportTooLargeOnWire = scenario === 'balanced-input-limit-support-too-large';
@@ -1068,9 +1074,10 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [check] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null,
-      ...(needsFollowup || firstScopedRecovery ? { workspaceScopePath: 'module.js' } : {}) },
+      ...(needsFollowup || firstScopedRecovery || firstContinuationWindow ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
-    profile: { ...fixture().config.profile, requestTimeoutMs: 220_000, providerFamily: 'openai-chat',
+    profile: { ...fixture().config.profile, requestTimeoutMs: 220_000, providerFamily,
+      ...(firstContinuationWindow && !firstContinuationHasRoom ? { maxContinuations: 1 } : {}),
       ...(balanced ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}),
       ...(firstScopedRecovery ? { maxOutputTokens: 8192,
         providerCompatibilityPolicy: { contract: 'provider-compat/v9', rule: 'kspmas-gateway' } } : {}),
@@ -1134,11 +1141,33 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
       };
       if (requests === cutoffRequest && cutoff) {
         if (localReasoningWindow) assert.equal(request.reasoningOnlyWindowMs, undefined);
-        elapsed = needsFollowup ? 85_835 : scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
+        elapsed = needsFollowup || firstContinuationWindow ? 85_835 : scenario === 'retry-crosses-reserve' ? 179_954 : 211_000;
         return { ...finish(), kind: 'output_limit', text: firstScopedPartialTool ? 'I found the failing branch.' : '',
           textCommitVersion: 'provider-finished-text/v1',
           outputBoundary: firstScopedPartialTool ? 'tool-call/v1' : 'no-visible-output/v1', usageReported: true,
           usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: firstScopedPartialTool ? 7760 : 8192 } };
+      }
+      if (firstContinuationWindow && requests === repairRequest) {
+        assert.equal(request.reasoningCutoffRetry, true);
+        if (firstContinuationHasRoom) {
+          assert.ok(request.reasoningOnlyWindowMs >= 10_000 && request.reasoningOnlyWindowMs < 85_835);
+          elapsed += request.reasoningOnlyWindowMs;
+          return { ...finish(), kind: 'output_limit', text: '', textCommitVersion: 'provider-finished-text/v1',
+            outputBoundary: 'no-visible-output/v1', usageReported: false, reasoningOutputObserved: 'provider-thinking/v1',
+            failureDiagnostic: { contract: 'model-failure-diagnostic/v1', protocol: providerFamily,
+              phase: 'stream', code: 'reasoning_window_elapsed' } };
+        }
+        assert.equal(request.reasoningOnlyWindowMs, undefined);
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'repair-on-last-attempt', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
+      }
+      if (firstContinuationHasRoom && requests === repairRequest + 1) {
+        assert.equal(request.reasoningOnlyWindowMs, undefined);
+        assert.deepEqual(receipts, [0]);
+        const edit = request.tools.find(tool => tool.name === 'edit_workspace_file');
+        assert.deepEqual(edit.parameters.properties.path.enum, ['module.js']);
+        return { ...call('edit_workspace_file'),
+          toolCalls: [{ callId: 'repair-after-yield', name: 'edit_workspace_file', arguments: { path: 'module.js' } }] };
       }
       if (firstScopedPartialTool && requests === repairRequest) {
         const journal = store.load(scope, 'run').snapshot.messages;
@@ -1351,7 +1380,7 @@ test(`checks late workspace repairs against the original budget (${route}, ${sce
   assert.equal((await kernel.runUntilIdle(scope, 'run')).outcome, expectedOutcome);
   assert.deepEqual(receipts, Array.from({ length: revision + 1 }, (_, index) => index));
   assert.equal(requests, needsFollowup ? cutoffRecoveryRequest + Number(oneExtraRequest) + Number(followupRevision)
-    : repairRequest + Number(firstScopedFallback));
+    : repairRequest + Number(firstScopedFallback) + Number(firstContinuationHasRoom));
 });
 
 test('a repair stays due for acceptance after later non-mutating receipts in the same batch', () => {

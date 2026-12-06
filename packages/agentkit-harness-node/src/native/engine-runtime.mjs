@@ -428,7 +428,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const delivery = settledLeadDelivery(run, run.messages.findLast(message => !message.history && message.kind === 'background_child_observation'));
     const failed = child?.state === 'failed' || delegate?.payload.status === 'error'
       && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string'
-      || delivery?.status === 'completed' && delivery.outcome !== 'verified' && !delivery.workspace_review;
+      || delivery?.status === 'completed' && delivery.outcome !== 'verified'
+        && (!delivery.workspace_review || delivery.workspace_review.draft_only === true);
     if ((merged || failed) && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
       const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
         && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));

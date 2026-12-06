@@ -1683,6 +1683,7 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, 'solution.cjs', false, false, 'rejected'],
   [true, false, false, false, 'solution.cjs', false, false, false, true],
   [true, false, false, false, undefined, false, false, false, false, true],
+  [false, false, true, false, undefined, false, false, false, false, true],
   [true, false, false, false, undefined, false, false, false, false, true, true],
   [true, false, false, false, undefined, false, false, false, true, false, true],
   [true, false, false, false, undefined, false, false, false, false, false, 'reused'],
@@ -1867,7 +1868,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
         }
         if (reviewRead && parentCalls === 2)
           assert.ok(request.tools.some(tool => tool.function.name === 'list_workspace_files'));
-        if (largePatch && parentCalls > 0) {
+        if (largePatch && parentCalls > 0
+          && (parentCalls === 1 || patchPages.length < review.patch.total_chars)) {
           if (parentCalls > 1) {
             const message = request.messages.findLast(message => message.role === 'tool');
             const receipt = JSON.parse(message.content);
@@ -1875,19 +1877,26 @@ test(`a settled executor patch is checked before the next lead request (passes=$
             assert.equal(page.workspace_revision, review.child_check.workspace_revision);
             assert.equal(page.diff_digest, review.patch.diff_digest);
             assert.equal(page.offset_chars, patchPages.length);
+            assert.equal(page.draft_only, passes ? undefined : true);
             patchPages += page.diff;
             assert.equal(page.next_offset_chars, patchPages.length);
           }
           action = patchPages.length < review.patch.total_chars
             ? ['native_child_result', { child_run_id: childRunId, offset_chars: patchPages.length }]
-            : ['native_child_merge', { child_run_id: childRunId }];
+            : passes ? ['native_child_merge', { child_run_id: childRunId }]
+              : ['read_workspace_file', { path: 'solution.cjs', max_chars: 60_000, include_line_numbers: false }];
+          if (!passes && patchPages.length === review.patch.total_chars)
+            assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(1));
           parentCalls++;
+        } else if (largePatch && !passes && parentCalls > 0) {
+          const index = parentCalls++ - Math.ceil(review.patch.total_chars / 4_000) - 2;
+          action = [write(42), ['run_command', { command }]][index];
+          assert.ok(action, 'The corrected parent revision should have passed its declared check.');
         } else {
           action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
             ...(reviewRead ? [['read_workspace_file', { path: 'smoke.test.cjs' }]] : []),
             ...(childFails ? [] : [['native_child_merge', { child_run_id: childRunId }]]),
-            ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42)] : []),
-            ...(childFails ? [['run_command', { command }]] : [])][parentCalls++];
+            ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42), ['run_command', { command }]] : [])][parentCalls++];
           assert.ok(action, 'The parent check is verified before any extra model request.');
         }
       }
@@ -1949,7 +1958,12 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review, undefined);
   } else {
     assert.equal(review.path, 'solution.cjs');
-    assert.equal(review.diff, undefined);
+    assert.equal(review.draft_only, true);
+    if (largePatch) {
+      assert.equal(review.diff, undefined);
+      assert.equal(patchPages.length, review.patch.total_chars);
+    }
+    assert.match(largePatch ? patchPages : review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 2;/);
     assert.equal(review.child_check.command, command);
     assert.equal(review.child_check.exit_code, 1);
     assert.ok(review.child_check.workspace_revision);
@@ -1961,9 +1975,10 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     : [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
     ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
-    ...(childFails ? [] : ['native_child_merge', 'run_command']),
+    ...(childFails ? [] : ['native_child_merge', ...(passes ? ['run_command'] : [])]),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
-  assert.equal(parentCalls, passes ? largePatch ? Math.ceil(review.patch.total_chars / 4_000) + 2 : reviewRead ? 3 : 2 : 4);
+  assert.equal(parentCalls, largePatch ? Math.ceil(review.patch.total_chars / 4_000) + (passes ? 2 : 4)
+    : passes ? reviewRead ? 3 : 2 : childFails ? 4 : 5);
   assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(42));
   const events = runtime.events('parent', 0);
   if (duplicateDelegate) {
@@ -1973,8 +1988,12 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(runtime.load('parent').snapshot.childRunIds, [childRunId]);
   }
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
+  if (!passes && !childFails) {
+    assert.equal(events.find(event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge')
+      ?.payload.content.error_code, 'child_merge_unavailable');
+  }
   assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
-    .map(event => event.payload.content.exit_code), passes || childFails ? [0] : [1, 0]);
+    .map(event => event.payload.content.exit_code), [0]);
   assert.equal((await runtime.run('parent')).outcome, 'verified');
   assert.equal(runtime.events('parent', 0).length, events.length);
 });

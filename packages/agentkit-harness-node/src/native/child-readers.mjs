@@ -209,6 +209,7 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
         total_chars: charCount,
         ...(patch && offsetChars < patchChars.length ? { workspace_patch: {
           path: patch.path, workspace_revision: patch.revision, diff_digest: patch.digest,
+          ...(patch.draftOnly ? { draft_only: true } : {}),
           diff: patchChars.slice(offsetChars, patchEnd).join(''),
           offset_chars: offsetChars, next_offset_chars: patchEnd,
           total_chars: patchChars.length, complete: patchEnd === patchChars.length,

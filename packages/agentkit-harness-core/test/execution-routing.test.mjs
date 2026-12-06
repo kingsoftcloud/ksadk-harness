@@ -342,8 +342,8 @@ test('a failed workspace receipt keeps the cutoff incident until verified progre
 test('routing evidence distinguishes repeated diagnostics on distinct revisions from progress or rechecks', () => {
   const { snapshot, config } = fixture({ contract: { objective: 'Repair the declared workspace.', acceptance: [acceptance()] } });
   const changes = { verificationToolCalls: snapshot.usage.toolCalls };
-  function observe(workspaceRevision, safeSummary) {
-    const report = { status: 'failed', workspaceRevision, failureFingerprint: 'same-check',
+  function observe(workspaceRevision, safeSummary, failureFingerprint = 'same-check') {
+    const report = { status: 'failed', workspaceRevision, failureFingerprint,
       checks: [{ id: 'test', status: 'failed', verificationMethod: 'deterministic', repairable: true,
         evidenceRefs: ['receipt'], safeSummary }] };
     snapshot.executionRoutingEvidence = verificationRoutingEvidence(snapshot, config, report, changes, workspaceRevision, digest)
@@ -351,17 +351,23 @@ test('routing evidence distinguishes repeated diagnostics on distinct revisions 
     return digest(routingAdvisorChecks(report));
   }
   assert.equal(routingAdvisorHasStalled(snapshot, observe('preflight', '4 !== 14')), false);
+  assert.equal(snapshot.executionRoutingEvidence.failure.failedEdits, 0);
   assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, undefined);
   assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
   const improved = snapshot.executionRoutingEvidence;
+  assert.equal(improved.failure.failedEdits, 1);
   assert.equal(routingAdvisorHasStalled(snapshot, observe('improved', '8 !== 14')), false);
   assert.equal(snapshot.executionRoutingEvidence, improved);
   assert.equal(routingTakeoverEvidence(improved).repeatedVerificationFailure, undefined);
   const repeated = observe('stalled', '8 !== 14');
   assert.equal(routingAdvisorHasStalled(snapshot, repeated), true);
+  assert.equal(snapshot.executionRoutingEvidence.failure.failedEdits, 2);
   assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, true);
   assert.equal(snapshot.executionRoutingEvidence.failure.workspaceRevision, 'stalled');
-  assert.equal(routingAdvisorHasStalled(snapshot, observe('progress', '12 !== 14')), false);
+  assert.equal(routingAdvisorHasStalled(snapshot, observe('progress', '12 !== 14', 'changed-failure')), false);
+  assert.equal(snapshot.executionRoutingEvidence.failure.failedEdits, 3);
+  observe('progress', '3 !== 4', 'different-check-for-same-revision');
+  assert.equal(snapshot.executionRoutingEvidence.failure.failedEdits, 3);
   assert.equal(routingTakeoverEvidence(snapshot.executionRoutingEvidence).repeatedVerificationFailure, undefined);
   assert.equal(routingAdvisorHasStalled(snapshot, repeated), false);
   snapshot.executionRoutingEvidence.pureCutoffsWithoutProgress = 2;

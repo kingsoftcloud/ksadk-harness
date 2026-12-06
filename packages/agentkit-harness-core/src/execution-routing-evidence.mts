@@ -68,16 +68,22 @@ export function verificationRoutingEvidence(snapshot: RunSnapshot, config: RunCo
   if (!fingerprint?.trim() || !workspaceRevision || report.status !== 'failed'
     || !checks.some(check => check.status === 'failed' && (check.repairable || report.repairable) && check.safeSummary?.trim()))
     return undefined;
-  const priorFailure = previous?.failure?.fingerprint === fingerprint ? previous.failure : null;
-  if (priorFailure?.workspaceRevision === workspaceRevision) return undefined;
+  const priorFailure = previous?.failure;
+  const sameRevision = priorFailure?.workspaceRevision === workspaceRevision;
+  const sameFailure = priorFailure?.fingerprint === fingerprint;
+  if (sameRevision && sameFailure) return undefined;
   const diagnostic = digest(routingAdvisorChecks(report));
   const cutoffs = needsVerifiedProgress(snapshot, config) ? previous?.pureCutoffsWithoutProgress ?? 0 : 0;
   return { goalRevision: snapshot.goalRevision, operationKey, boundary: 'verification-failure',
     pureCutoffsWithoutProgress: cutoffs,
     ...(cutoffs && previous?.cutoffIncident ? { cutoffIncident: previous.cutoffIncident } : {}),
     ...(previous?.inputTokens === undefined ? {} : { inputTokens: previous.inputTokens }),
-    passedChecks, failure: { fingerprint, workspaceRevision, failedEdits: priorFailure ? priorFailure.failedEdits + 1 : 0,
-      advisorDiagnostic: { digest: diagnostic, repeated: priorFailure?.advisorDiagnostic?.digest === diagnostic } } };
+    // A different failed test still means the edited revision did not pass.
+    // Keep exact diagnostic repetition separate from the failed-edit count.
+    passedChecks, failure: { fingerprint, workspaceRevision,
+      failedEdits: priorFailure ? priorFailure.failedEdits + Number(!sameRevision) : 0,
+      advisorDiagnostic: { digest: diagnostic,
+        repeated: sameFailure && priorFailure?.advisorDiagnostic?.digest === diagnostic } } };
 }
 
 /** Project the persisted verifier diagnostic into the RouteMind policy request. */

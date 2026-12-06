@@ -100,6 +100,45 @@ test('an unconfirmed acceptance command remains blocked after the host reports m
   assert.equal(safe.checks[0].repairable, true);
 });
 
+test('verification pairs each failed test with its own observed numeric assertion', async () => {
+  const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
+  const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
+  const workspaceRevision = 'same-workspace', operationKey = 'check-command';
+  const numbers = (actual, expected) => ["    code: 'ERR_ASSERTION',", `    actual: ${actual},`,
+    `    expected: ${expected},`, "    operator: 'strictEqual',"];
+  const failures = [
+    { test: 'case 2 field value[1]', values: '20 !== 13' },
+    { test: 'case 3 field value[1]', values: '8 !== 3' },
+    { test: 'case 5 field value[1]', values: '8 !== 3' },
+  ];
+  const stdout = [...numbers(42, 43), '✖ failing tests:', ...failures.flatMap(({ test, values }) => {
+    const [actual, expected] = values.split(' !== ');
+    return ['test at smoke.test.cjs:20:3', `✖ ${test} (0.5ms)`, '  Unrelated raw assertion body',
+      ...numbers(actual, expected), '  }', ''];
+  })].join('\r\n');
+  const record = { configuration: { hostVerification: definition, contextSources: [] },
+    events: [{ eventId: 'check-event', kind: 'effect.settled', payload: { status: 'committed', operationKey, kind: 'tool' } }],
+    intents: [{ operationKey, payload: { calls: [{ name: 'run_command', arguments: { command: 'npm test' } }] } }],
+    receipts: [{ operationKey, status: 'committed', result: { results: [{ status: 'ok',
+      content: { exit_code: 1, status: 'failed', evidence_incomplete: false, stdout },
+      workspaceChangeObservation: { status: 'captured', revision: workspaceRevision } }] } }],
+  };
+  const port = engineVerificationPort({ load: () => record }, async input => {
+    assert.deepEqual(input.evidence.calls[0].content.testMismatches, failures);
+    assert.deepEqual(input.evidence.calls[0].content.numericMismatches, ['42 !== 43', '20 !== 13', '8 !== 3']);
+    return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+      status: 'failed', reason: 'acceptance_command_failed', safeSummary: 'Check failed', evidenceRefs: ['check-event'] };
+  }, JSON.stringify, () => workspaceRevision);
+  const report = await port.verify({ scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
+    snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
+    candidate: { candidateId: 'final', workspaceRevision, binding: { environmentDigest: 'environment' } } });
+  const { safeSummary } = report.checks[0];
+  for (const { test, values } of failures) assert.ok(safeSummary.includes(test + ' · ' + values));
+  assert.ok(safeSummary.includes('42 !== 43'));
+  assert.doesNotMatch(safeSummary, /Unrelated raw assertion body/);
+  assert.deepEqual(report.checks[0].evidenceRefs, ['check-event']);
+});
+
 test('an executor only schedules a missing check for its current scoped patch', () => {
   const binding = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'],
     executorCommand: 'npm test', executorTarget: 'solution.js' };

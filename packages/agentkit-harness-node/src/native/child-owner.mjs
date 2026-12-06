@@ -3,7 +3,7 @@ import { NativeKernel, NativeError, isNativeError, CHILD_OWNER_CONTRACT, canonic
   addUsage, admittedToolBudget, childLifecycleRequest, childReadyProbe, scopeKey, terminal,
   CHILD_TASK_POLICY, COORDINATOR_RESPONSE_POLICY, activePlanMode, isPlanChildCall, planModeWriteDenial, childResumeAllowed,
   CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, defaultPolicyBindings } from '@kingsoftcloud/agentkit-harness-core';
-import { loadSessionChild, accountedChildDelivery, hasUnsafeChildReceipt, childNeedsApproval } from './owned-child.mjs';
+import { loadSessionChild, accountedChildDelivery, hasUnsafeChildReceipt, childNeedsApproval, isExecutorCheckpointTimeout } from './owned-child.mjs';
 import { CHILD_ALLOCATION_POLICY, CHILD_ALLOCATION_DEFAULTS, LEGACY_CALL_DEFAULTS,
   roleAllocationDefaults, resolveChildCallLimits } from './child-budget-allocation.mjs';
 
@@ -211,7 +211,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
       childRequestDigest: reservation.childRequestDigest, terminalSnapshotDigest: hash(record.snapshot) },
     metadata: { usageReported: record.snapshot.diagnostics.providerUsageIncomplete !== true
       && record.snapshot.diagnostics.descendantUsageIncomplete !== true
-      && !record.receipts.some(receipt => receipt.status === 'uncertain') } };
+      && !record.receipts.some(receipt => receipt.status === 'uncertain' && !isExecutorCheckpointTimeout(record, receipt)) } };
   };
   const childApproval = (record, reservation) => {
     const pending = record.snapshot.pendingInteraction;

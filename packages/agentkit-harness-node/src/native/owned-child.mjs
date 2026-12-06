@@ -59,6 +59,25 @@ export function loadOwnedDirectChild({ store, childScopes, parent, childRunId, r
   return null;
 }
 
+// This bound verifier only inspects committed receipts and the isolated
+// workspace. A missed deadline leaves its verdict unknown, not a tool effect
+// or unreported provider usage.
+export function isExecutorCheckpointTimeout(record, receipt, intent) {
+  const { configuration, snapshot } = record;
+  const owner = configuration.childOwnerBinding, verifier = configuration.hostVerification;
+  if (receipt.status !== 'uncertain' || receipt.result.code !== 'wall_time_hard_limit'
+    || snapshot.phase !== 'failed' || snapshot.outcome !== 'budget_exhausted' || snapshot.reason !== 'wall_time_hard_limit'
+    || snapshot.workspaceObservationStatus !== 'captured' || snapshot.candidate?.purpose !== 'checkpoint'
+    || typeof snapshot.workspaceRevision !== 'string' || snapshot.candidate.workspaceRevision !== snapshot.workspaceRevision
+    || owner?.contract !== CHILD_OWNER_CONTRACT || owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground'
+    || configuration.hostRecoveryBinding?.childWorkspace?.contract !== STUDIO_NATIVE_CHILD_WORKSPACE_BINDING
+    || verifier?.verifierRef !== 'engine.workspace-command-receipt' || verifier.verifierVersion !== '3'
+    || verifier.contextSourceId !== null || !verifier.executorCommand) return false;
+  const claim = intent ?? record.intents.find(item => item.operationKey === receipt.operationKey);
+  return claim?.kind === 'verify' && claim.status === 'running'
+    && !!claim.payload.candidate && same(claim.payload.candidate, snapshot.candidate);
+}
+
 export function hasUnsafeChildReceipt(record) {
   const reconciled = intent => {
     const original = intent?.kind === 'tool_receipt'
@@ -79,26 +98,12 @@ export function hasUnsafeChildReceipt(record) {
         && ['ok', 'error'].includes(receipt.result.result?.status);
     });
   };
-  // This bound verifier only inspects committed receipts and the isolated
-  // workspace. A missed deadline leaves its verdict unknown, not a tool effect.
-  const { configuration, snapshot } = record;
-  const owner = configuration.childOwnerBinding, verifier = configuration.hostVerification;
-  const isolatedExecutor = owner?.contract === CHILD_OWNER_CONTRACT && owner.role === 'routemind-executor'
-    && owner.deliveryMode === 'foreground'
-    && configuration.hostRecoveryBinding?.childWorkspace?.contract === STUDIO_NATIVE_CHILD_WORKSPACE_BINDING
-    && verifier?.verifierRef === 'engine.workspace-command-receipt' && verifier.verifierVersion === '3'
-    && verifier.contextSourceId === null && !!verifier.executorCommand;
   return record.receipts.some(receipt => {
     if (receipt.status !== 'uncertain'
       || receipt.result.retryScheduled === true && ['safe-read/v1', 'workspace-observation/v1'].includes(receipt.result.recoveryPolicy)) return false;
     const intent = record.intents.find(item => item.operationKey === receipt.operationKey);
     if (intent?.kind === 'model') return false;
-    if (isolatedExecutor && intent?.kind === 'verify' && intent.status === 'running'
-      && snapshot.phase === 'failed' && snapshot.outcome === 'budget_exhausted'
-      && snapshot.reason === 'wall_time_hard_limit' && receipt.result.code === 'wall_time_hard_limit'
-      && snapshot.workspaceObservationStatus === 'captured' && snapshot.candidate?.purpose === 'checkpoint'
-      && typeof snapshot.workspaceRevision === 'string' && snapshot.candidate.workspaceRevision === snapshot.workspaceRevision
-      && intent.payload.candidate && same(intent.payload.candidate, snapshot.candidate)) return false;
+    if (isExecutorCheckpointTimeout(record, receipt, intent)) return false;
     return !reconciled(intent);
   });
 }

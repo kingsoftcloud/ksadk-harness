@@ -906,7 +906,8 @@ test('scoped takeover retains only budgeted complete support reads rechecked on 
   }
 });
 
-for (const returned of [false, true]) test(`a ${returned ? 'returned executor' : 'bounded takeover'} recovers confirmed support from an omitted mixed read batch`, async t => {
+for (const [returned, separate] of [[false, false], [true, false], [false, true], [true, true]])
+test(`a ${returned ? 'returned executor' : 'bounded takeover'} recovers confirmed support from ${separate ? 'omitted separate reads' : 'an omitted mixed read batch'}`, async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const { config, snapshot } = setup(t, {
     outputRecoveryPolicy: 'response-boundary/v9',
@@ -927,7 +928,9 @@ for (const returned of [false, true]) test(`a ${returned ? 'returned executor' :
   const read = ([path, text]) => ({ role: 'tool', name: 'read_workspace_file', callId: path, toolOutcome: 'ok',
     content: canonical({ ok: true, path, content: '1 | ' + text, partial: false, truncated: false,
       total_lines: 1, read_range: { start: 1, end: 1 } }) });
-  const old = [...snapshot.messages, batch, ...files.map(read)];
+  const originalReads = separate ? files.flatMap((entry, index) => [{ ...batch, toolCalls: [batch.toolCalls[index]] }, read(entry)])
+    : [batch, ...files.map(read)];
+  const old = [...snapshot.messages, ...originalReads];
   const state = { ...snapshot, phase: 'preparing_context', workspaceObservationStatus: 'captured', workspaceRevision: 'edited',
     messages: [...old, { role: 'assistant', content: '', toolCalls: [{
       callId: 'fresh-target', name: 'read_workspace_file', arguments: { path: 'target.js' },
@@ -954,7 +957,7 @@ for (const returned of [false, true]) test(`a ${returned ? 'returned executor' :
   };
   const projected = await planNativeContext(state, config, config.tools, counters, digest, false, false);
   assert.equal(projected.action, 'ready', projected.reason);
-  assert.deepEqual(checked, ['public.json', 'test.js']);
+  assert.deepEqual(checked, separate ? ['test.js', 'public.json'] : ['public.json', 'test.js']);
   assert.deepEqual(projected.messages.filter(message => message.kind === 'routing_support_source').map(message => JSON.parse(message.content)),
     [{ type: 'workspace_support_source', trust: 'untrusted', path: 'public.json', content: '1 | current input', lineNumbers: true }]);
   assert.ok(projected.messages.some(message => message.callId === 'fresh-target'));

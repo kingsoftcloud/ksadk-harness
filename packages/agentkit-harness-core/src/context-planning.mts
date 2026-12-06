@@ -572,9 +572,8 @@ async function confirmedSupportSources(snapshot: RunSnapshot, config: RunConfigu
     const declaration = messages[index]!;
     if (declaration.role === 'user' && !declaration.history && declaration.content === snapshot.goal) break;
     const calls = declaration.toolCalls;
-    if (visible.has(index) || declaration.role !== 'assistant' || declaration.history || !calls || calls.length < 2
-      || index + calls.length >= prefixCount
-      || !calls.some(call => call.name === 'read_workspace_file' && call.arguments.path === path)) continue;
+    if (visible.has(index) || declaration.role !== 'assistant' || declaration.history || !calls?.length
+      || index + calls.length >= prefixCount) continue;
     const group = messages.slice(index, index + calls.length + 1);
     if (group.some(message => message.history || message.persistent || message.media?.length)) continue;
     const reads = sourceWorkingSetGroup(group, config.tools, snapshot.artifactRefs)?.completeReads;

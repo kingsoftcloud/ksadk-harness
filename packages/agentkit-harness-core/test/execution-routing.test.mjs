@@ -62,6 +62,7 @@ const takeoverStreams = {
   reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
   action: 'a tool draft within the first action budget lets the takeover finish and verify',
   'paged-source': 'reading another source page preserves the reasoning deadline until a repair changes the workspace',
+  'narrow-read-window': 'a follow-up after reading source returns before consuming the original model repair window',
   'last-slot-activity': 'the last takeover call returns on heartbeat-only output while the outer Run still has room',
   'repair-budget': 'an exhausted takeover reuses fitting context and returns without a summary',
   'repair-budget-summary-required': 'an exhausted takeover summarizes only when the original context does not fit',
@@ -86,8 +87,9 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const summaryFailure = stream === 'repair-budget-summary-failure';
   const summaryRequired = summaryFailure || stream === 'repair-budget-summary-required';
   const lastSlot = stream === 'last-slot-activity';
-  const startsWithRead = stream === 'cutoff' || stream === 'paged-source' || lastSlot || rejected || authFailure;
-  const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source' || lastSlot;
+  const narrowWindow = stream === 'narrow-read-window';
+  const startsWithRead = stream === 'cutoff' || stream === 'paged-source' || narrowWindow || lastSlot || rejected || authFailure;
+  const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source' || narrowWindow || lastSlot;
   const verifierRef = 'engine.workspace-command-receipt';
   const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
     evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' };
@@ -110,11 +112,12 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
   const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: startsWithRead ? 1 : 2,
     ...(repairBudget ? { repairModelCalls: 2 } : {}),
-    ...(stream === 'paged-source' || lastSlot ? { startingWorkspaceRevision: 'v1' } : {}),
+    ...(stream === 'paged-source' || narrowWindow || lastSlot ? { startingWorkspaceRevision: 'v1' } : {}),
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
-  const start = { ...snapshot, activeElapsedMs: stream === 'repair-budget-no-time' ? 188_000 : 75_000,
+  const activeElapsedMs = stream === 'repair-budget-no-time' ? 188_000 : narrowWindow ? 150_000 : 75_000;
+  const start = { ...snapshot, activeElapsedMs,
     phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: 'v1', workspaceObservationStatus: 'captured',
     usage: { ...snapshot.usage, modelCalls: repairBudget ? 10 : lastSlot ? 5 : 2 },
@@ -141,7 +144,12 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(takeoverFirstActionMs({ ...firstClaim, verification: null }, config, 100_000), undefined);
   assert.equal(takeoverFirstActionMs({ ...firstClaim, workspaceRevision: 'edited', checkpointWorkspaceRevision: 'edited',
     verification: { ...firstClaim.verification, workspaceRevision: 'edited' } }, config, 100_000),
-  stream === 'paged-source' || lastSlot ? undefined : 25_000);
+  stream === 'paged-source' || narrowWindow || lastSlot ? undefined : 25_000);
+  if (narrowWindow) {
+    const followup = { ...firstClaim, usage: { ...firstClaim.usage, modelCalls: firstClaim.usage.modelCalls + 1 } };
+    assert.equal(takeoverFirstActionMs(followup, config, 79_000), 12_000);
+    assert.equal(takeoverFirstActionMs(followup, config, 55_000), undefined);
+  }
 
   let clock = 0, revision = 'v1', routes = 0, summaries = 0, cutoffs = 0, defaultCalls = 0;
   const effects = [], checked = ['v1'];
@@ -170,6 +178,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
           assert.equal(request.routingModel.modelId, 'slow-model');
           cutoffs++;
           if (startsWithRead && cutoffs === 1) {
+            if (narrowWindow) clock += 15_000;
             return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'read_workspace_file', callId: 'original-read', arguments: { path: 'module.js' } }] };
           }
@@ -180,7 +189,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
             if (!lastSlot) emit({ kind: 'thinking', text: 'Considering the failed check' });
             clock += 10_000;
             emit(stream === 'action' ? { kind: 'tool_delta', text: '{"path":' } : { kind: 'activity', text: '' });
-            clock += stream === 'action' ? 53_000 : 16_000;
+            clock += stream === 'action' ? 53_000 : narrowWindow ? 1_000 : 16_000;
             emit({ kind: 'activity', text: '' });
             if (yieldsDuringStream) assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
             return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
@@ -267,7 +276,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   if (yieldsDuringStream) {
     const returned = events.find(event => event.kind === 'routing.return_requested');
     assert.equal(returned.payload.reason, 'first_action_window_exhausted');
-    assert.equal(returned.payload.remainingMs, 139_000);
+    assert.equal(returned.payload.remainingMs, narrowWindow ? 64_000 : 139_000);
     assert.equal(result.diagnostics.providerUsageIncomplete, true);
   }
 });

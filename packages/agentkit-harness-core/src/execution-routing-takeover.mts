@@ -72,15 +72,22 @@ function cutoffReturnWindow(snapshot: RunSnapshot, config: RunConfiguration) {
 export function takeoverFirstActionMs(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number): number | undefined {
   const window = cutoffReturnWindow(snapshot, config);
   const startedModelCalls = window?.active.startedModelCalls;
-  if (!window || startedModelCalls === undefined || !Number.isFinite(remainingMs)
-    || remainingMs <= window.firstActionMs + window.repairWindow) return;
+  if (!window || startedModelCalls === undefined || !Number.isFinite(remainingMs)) return;
   const { active } = window;
+  const firstCall = startedModelCalls + (active.rateLimitedAttempts ?? 0) + 1;
   // Reading the remainder of a large file does not change the failed checkpoint.
   // Existing handoffs without a revision seal retain the first-request bound.
   const beforeRepair = active.startingWorkspaceRevision
     ? active.startingWorkspaceRevision === snapshot.workspaceRevision
-    : snapshot.usage.modelCalls === startedModelCalls + (active.rateLimitedAttempts ?? 0) + 1;
-  return beforeRepair ? window.firstActionMs : undefined;
+    : snapshot.usage.modelCalls === firstCall;
+  if (!beforeRepair) return;
+  const availableMs = remainingMs - window.repairWindow;
+  if (availableMs > window.firstActionMs) return window.firstActionMs;
+  // After the recipient has had an opportunity to act, leave room for both
+  // settling its request and returning the untouched checkpoint. Otherwise a
+  // later request can spend the entire remaining execution time on reasoning.
+  if (active.startingWorkspaceRevision && snapshot.usage.modelCalls > firstCall && availableMs >= 2)
+    return Math.floor(availableMs / 2);
 }
 
 /** Preserve a repair opportunity after a completed response with no usable action. */

@@ -24,7 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { failedAcceptanceOutputRead, hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
+import { failedAcceptanceRepairEvidence, hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
 import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -194,6 +194,11 @@ export function focusedReceiptRepair(snapshot: RunSnapshot, config: RunConfigura
     && (snapshot.reasoningStallRetry === true || active?.budgetRunId === snapshot.runId && active.repairModelCalls !== undefined
       || recoveryEditPaths(snapshot).length > 0) && workspaceReceiptRepairPending(snapshot, config);
 }
+
+export function recoveredEditRequired(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  return config.profile.providerFamily === 'openai-chat' && snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+    && tools.length === 1 && tools[0]?.name === 'edit_workspace_file';
+}
 function currentScopedRepairPath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   const takeover = snapshot.executionRoutingTakeover?.active;
   const scopedRepair = snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
@@ -347,11 +352,12 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) },
         ...tools.filter(tool => tool.readOnly && tool.name === 'read_workspace_file')];
     if (edits.length) {
-      const useRecordedCheck = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
-        && failedAcceptanceOutputRead(snapshot, config);
+      const evidence = snapshot.context.recoveredSourceRepairGoal === snapshot.goalRevision
+        ? failedAcceptanceRepairEvidence(snapshot, config, scopedRepairPath) : null;
+      if (edit && evidence?.repeatedSource) return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
       return [...edits.map(tool => ({ ...tool, parameters: workspacePathParameters(tool, [scopedRepairPath]) })),
         ...tools.filter(tool => tool.readOnly && (tool.name === 'read_workspace_file'
-          || !useRecordedCheck && tool.name === 'read_command_output'))];
+          || !evidence?.outputRead && tool.name === 'read_command_output'))];
     }
   }
   const receiptRepair = deadlineRepair || (modelRoom(snapshot, config) <= config.limits.finalizationReserveModelCalls
@@ -1218,7 +1224,9 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
         const tools = modelToolCatalog(beforeCall, config, policies);
         const retry = snapshot.context.scopedActionRetry;
         const scoped = scopedActionRetry(beforeCall, config, tools) && retry && typeof retry === 'object' && !Array.isArray(retry);
-        if (!scopedDraftEditPath(snapshot, config) && !balancedRepairToolChoice(beforeCall, config, tools)
+        const recovered = recoveredEditRequired(beforeCall, config, tools)
+          && snapshot.context.automaticRepairToolChoiceAt !== beforeCall.usage.modelCalls;
+        if (!scopedDraftEditPath(snapshot, config) && !balancedRepairToolChoice(beforeCall, config, tools) && !recovered
           && !verifiedCutoffRepairToolChoice(beforeCall, config, tools) && !scoped)
           return { ...base, phase: 'finalizing', outcome: 'failed', reason: 'provider_terminal_error' };
         // No tool ran on this rejected request. Keep the authorized scope and let the model choose the next tool.

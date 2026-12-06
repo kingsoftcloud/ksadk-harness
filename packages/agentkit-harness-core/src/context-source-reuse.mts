@@ -140,26 +140,50 @@ function acceptanceTaskId(message: Message, call: ToolCall | undefined, command:
   } catch { return null; }
 }
 
-/** A scoped repair can reuse the complete output for its current failed check.
- * A different revision or incomplete output can still be read. */
-export function failedAcceptanceOutputRead(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+/** Count only complete source reads made after the current failed check.
+ * A new revision, another edit attempt, or different source bytes invalidates older reads. */
+export function failedAcceptanceRepairEvidence(snapshot: RunSnapshot, config: RunConfiguration, path: string) {
+  const none = { outputRead: false, repeatedSource: false };
   const command = workspaceAcceptanceCommand(snapshot, config);
-  if (!command || !snapshot.workspaceRevision || snapshot.backgroundCommands.some(item => !item.notified)) return false;
+  if (!command || !snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
+    || snapshot.backgroundCommands.some(item => !item.notified)) return none;
   const calls = new Map(snapshot.messages.filter(message => !message.history && message.role === 'assistant')
     .flatMap(message => (message.toolCalls ?? []).map(call => [call.callId, call] as const)));
-  const checkedTasks = new Set<string>();
-  for (const message of snapshot.messages) {
+  let checkedTask: string | null = null, checkIndex = -1;
+  for (const [index, message] of snapshot.messages.entries()) {
     if (message.name !== 'run_command' || !message.callId || message.content.length > 128_000) continue;
     const task = acceptanceTaskId(message, calls.get(message.callId), command, snapshot.workspaceRevision);
-    if (task) checkedTasks.add(task);
+    if (task) { checkedTask = task; checkIndex = index; }
   }
-  return checkedTasks.size > 0 && snapshot.messages.some(message => {
+  if (!checkedTask) return none;
+  const recent = snapshot.messages.slice(checkIndex + 1);
+  const outputRead = recent.some(message => {
     if (message.role !== 'tool' || message.name !== 'read_command_output' || message.toolOutcome !== 'ok' || !message.callId) return false;
     const log = calls.get(message.callId), task = log?.arguments.task_id;
-    return log?.name === 'read_command_output' && typeof task === 'string' && checkedTasks.has(task)
+    return log?.name === 'read_command_output' && typeof task === 'string' && task === checkedTask
       && (log.arguments.stdout_cursor ?? 0) === 0 && (log.arguments.stderr_cursor ?? 0) === 0
       && terminalCommandOutput(message, task, 0) !== null;
   });
+  if (!outputRead) return none;
+  let hash: string | null = null, completeReads = 0;
+  for (const message of recent) {
+    if (message.role !== 'tool' || message.history || !message.callId) continue;
+    const call = calls.get(message.callId);
+    if (call?.arguments.path !== path) continue;
+    if (call.name === 'edit_workspace_file' || call.name === 'write_workspace_file') {
+      hash = null;
+      completeReads = 0;
+      continue;
+    }
+    if (call.name !== 'read_workspace_file') continue;
+    const page = sourcePage(message, call, path);
+    if (!page?.hash || page.hash !== hash) {
+      hash = page?.hash ?? null;
+      completeReads = 0;
+    }
+    if (hash && page?.complete) completeReads++;
+  }
+  return { outputRead, repeatedSource: completeReads >= 2 };
 }
 
 /** Keep the current check's evidence and preview only older accepted results.

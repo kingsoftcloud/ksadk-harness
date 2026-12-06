@@ -273,12 +273,18 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
         ? executorCommandEvidence(record, command, isolated.root) : { receipt: null, safeToSchedule: false };
       const [path] = snapshot.workspaceModifiedPaths;
       const scopedPatch = snapshot.workspaceModifiedPaths.length === 1 && currentRevision && verifyScope(path, workspaceRevision);
+      // After a cutoff, a delegated repair may need to observe the failure on
+      // its starting revision before it can produce the first scoped patch.
+      const baseline = candidate.purpose === 'checkpoint' && snapshot.reasoningStallRetry && snapshot.continuations === 1
+        && typeof binding.executorTarget === 'string' && snapshot.workspaceModifiedPaths.length === 0 && currentRevision;
       const passed = receipt?.exit_code === 0 && scopedPatch;
       const failed = receipt != null && receipt.exit_code !== 0;
-      const needsCheck = safeToSchedule && binding.executorTarget === path && scopedPatch;
+      const needsCheck = safeToSchedule && (baseline || binding.executorTarget === path && scopedPatch);
       signal.throwIfAborted();
       const status = passed ? 'passed' : failed ? 'failed' : needsCheck ? 'not_run' : 'blocked';
-      const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out' : 'executor_workspace_check_' + status;
+      const baselinePassed = baseline && receipt?.exit_code === 0;
+      const reason = receipt?.timed_out ? 'executor_workspace_check_timed_out'
+        : baselinePassed ? 'executor_workspace_baseline_passed_without_patch' : 'executor_workspace_check_' + status;
       const summary = failed
         ? [reason, ...(receipt.syntax_locations ?? []), ...receipt.failed_checks, ...receipt.failed_locations,
           ...receipt.numeric_mismatches].join(' · ').slice(0, 1000) : reason;
@@ -287,7 +293,7 @@ export function executorVerificationPort({ store, workspace, isolated, verifySco
         status: passed ? 'passed' : failed ? 'failed' : 'unverified', reason,
         checks: [{ id: item.id, status, verifierId: item.verifierRef, verifierVersion: item.verifierVersion,
           verificationMethod: item.verificationMethod, safeSummary: summary, repairable: failed || needsCheck,
-          evidenceRefs: passed || failed ? [receipt.event_id] : needsCheck ? [`workspace-revision:${workspaceRevision}`] : [] }] };
+          evidenceRefs: passed || failed || baselinePassed ? [receipt.event_id] : needsCheck ? [`workspace-revision:${workspaceRevision}`] : [] }] };
     },
   };
 }

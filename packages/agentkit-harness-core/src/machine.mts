@@ -311,6 +311,13 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
   const activeRoute = snapshot.executionRoutingTakeover?.active;
   const reservedRepair = activeRoute?.budgetRunId === snapshot.runId && activeRoute.repairModelCalls !== undefined;
   if (focusedReceiptRepair(snapshot, config)) {
+    // A failed starting check is useful even before the executor reads the
+    // target. Leave source reads available until an initial edit is grounded.
+    if (config.childOwnerBinding?.role === 'routemind-executor' && config.hostVerification?.executorTarget
+      && snapshot.reasoningStallRetry && snapshot.continuations === 1 && !snapshot.workspaceModifiedPaths.length) {
+      const readers = admitted.filter(tool => tool.readOnly && tool.name === 'read_workspace_file');
+      if (readers.length) return readers;
+    }
     const retryPath = firstReceiptRepairPath(snapshot, config);
     const paths = retryPath ? [retryPath] : recoveryEditPaths(snapshot);
     if (paths.length) {

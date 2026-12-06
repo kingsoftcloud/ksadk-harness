@@ -1644,7 +1644,7 @@ test('only an Auto binding on the Studio RouteMind gateway admits routing callba
   assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
 });
 
-for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff] of [
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing] of [
   [false, false, false, false], [true, false, false, false], [true, true, false, false],
   [false, false, true, false], [true, false, false, true],
   [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
@@ -1652,14 +1652,17 @@ for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair
   [true, false, false, false, undefined, undefined, true],
   [true, false, false, false, 'solution.cjs', false, false, true],
   [true, false, false, false, 'solution.cjs', false, false, 'rejected'],
+  [true, false, false, false, 'solution.cjs', false, false, false, true],
 ])
-test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff})`, async t => {
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing})`, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
   const command = 'node --test smoke.test.cjs';
   writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 1;');
-  writeFileSync(join(workspace, 'smoke.test.cjs'), "require('node:assert/strict').equal(require('./solution.cjs'),42);");
+  writeFileSync(join(workspace, 'smoke.test.cjs'), baselinePassing
+    ? "require('node:assert/strict').ok([1,42].includes(require('./solution.cjs')));"
+    : "require('node:assert/strict').equal(require('./solution.cjs'),42);");
   if (wrongCwd) {
     mkdirSync(join(workspace, 'nested'));
     writeFileSync(join(workspace, 'nested', 'smoke.test.cjs'), 'process.exit(0);');
@@ -1684,7 +1687,10 @@ test(`a settled executor patch is checked before the next lead request (passes=$
         else if (cutoffSource && (childCalls === 2 || secondCutoff && childCalls === 3)) {
           const request = JSON.parse(options.body);
           assert.equal(request.thinking, undefined);
-          if (childCalls === 3) assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+          if (childCalls === 3) {
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.ok(request.messages.some(message => message.content?.includes?.('1 !== 42')));
+          }
           const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
             usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
           return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -1693,6 +1699,8 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
           const restored = secondCutoff === 'rejected' && childCalls === 5;
           assert.deepEqual(request.thinking, secondCutoff && !restored ? { type: 'disabled' } : undefined);
+          assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
+            ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
           if (cutoffSource === 'solution.cjs') {
             assert.equal(request.tool_choice, restored ? 'auto' : 'required');
             assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
@@ -1712,8 +1720,6 @@ test(`a settled executor patch is checked before the next lead request (passes=$
           action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 2;', new_text: 'module.exports = 42;' }];
         } else if (cutoffSource === 'smoke.test.cjs' && childCalls === 4)
           action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }];
-        else if (cutoffSource === 'smoke.test.cjs' && childCalls === 5)
-          action = ['run_command', { command }];
         else if (childCalls === 2) action = write(passes ? 42 : 2);
         else if (childCalls === 3) action = ['run_command', { command, ...(wrongCwd ? { cwd: 'nested' } : {}) }];
         else if (wrongCwd && childCalls === 4) action = ['run_command', { command }];
@@ -1789,7 +1795,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.equal(review.child_check.command, command);
     assert.ok(review.child_check.workspace_revision);
     assert.equal(trimmedNarrative === true, longResult);
-    assert.equal(childCalls, cutoffSource === 'smoke.test.cjs' || secondCutoff === 'rejected' ? 5 : longResult || wrongCwd || cutoffRepair || secondCutoff ? 4 : 3);
+    assert.equal(childCalls, secondCutoff === 'rejected' ? 5 : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
   } else {
     assert.equal(review.path, 'solution.cjs');
     assert.equal(review.diff, undefined);
@@ -1800,7 +1806,7 @@ test(`a settled executor patch is checked before the next lead request (passes=$
     assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
     assert.match(review.instruction, /declared check failed on the isolated child revision/);
   }
-  assert.deepEqual(approvals, [cutoffSource ? 'edit_workspace_file' : 'write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
+  assert.deepEqual(approvals, [...(cutoffSource ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file', 'run_command', ...(wrongCwd ? ['run_command'] : []),
     ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
     ...(childFails ? [] : ['native_child_merge', 'run_command']),
     ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);

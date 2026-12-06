@@ -17,7 +17,7 @@ import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
 import { addUsage, scopedInitialEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, scopedActionRetry, toolRoom,
-  reduceTools, scopedDraftEditPath, settle, validateModelResult, verifiedCutoffRepairToolChoice } from './machine.mjs';
+  reduceTools, retainRejectedRepairRead, scopedDraftEditPath, settle, validateModelResult, verifiedCutoffRepairToolChoice } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
@@ -38,6 +38,7 @@ import { recoverClaimed, safeReadRecoveryCalls } from './recovery.mjs';
 import { observedEffectFailure } from './effect-diagnostics.mjs';
 import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
+import { returnedToDefault } from './context-source-reuse.mjs';
 import { assertHookFeedbackRetained, deniedByHook, reduceHook, stagePostHooks } from './hook-runtime.mjs';
 import { hookBytes, hookResult } from './hook-contract.mjs';
 import { contextSummaryProfile, fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
@@ -1145,13 +1146,17 @@ export class NativeKernel {
             && !snapshot.pendingTools.length && !snapshot.pendingInteraction && !snapshot.toolReconciliation
             && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length
             && takeoverReceiptKeys(this.store.load(snapshot.scope, snapshot.runId))) {
+            const recoveryRepairRead = outerModelRoom === 1 && canRequestReasoningRepair(snapshot, defaultConfiguration, defaultConfiguration.tools)
+              ? retainRejectedRepairRead(snapshot, defaultConfiguration.hostVerification?.workspaceScopePath) : undefined;
             changes = { ...changes, phase: 'preparing_context', reason: null, outcome: null, preparedContext: null,
               executionRoutingTakeover: { evaluated: takeover.evaluated, repairBudgetReturnAttempted: true },
               context: { ...(changes.context ?? snapshot.context), preparedCursor: null,
-                reasoningRepairGoalRevision: snapshot.goalRevision },
+                reasoningRepairGoalRevision: snapshot.goalRevision, ...(recoveryRepairRead ? { recoveryRepairRead } : {}) },
               messages: [...(changes.messages ?? snapshot.messages), { role: 'user', kind: 'routing_handoff',
                 content: canonical({ type: 'routing_handoff', blocker: 'recipient_request_rejected',
-                  instruction: 'The original model has resumed. Use the current workspace and committed receipts. Take the next action without repeating completed effects.' }) }] };
+                  instruction: recoveryRepairRead
+                    ? 'Use the complete current source and its failed acceptance receipt to make one scoped edit. The host runs the bound acceptance after the edit.'
+                    : 'The original model has resumed. Use the current workspace and committed receipts. Take the next action without repeating completed effects.' }) }] };
             facts.push({ kind: 'routing.return_activated', payload: { previousModelId: routing.modelId,
               reason: 'recipient_request_rejected', contextReused: true } });
           }
@@ -2073,7 +2078,8 @@ export class NativeKernel {
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
             ...(this.ports.workspace?.confirmReadViews
-              && (takeover?.pending?.limits || takeover?.active?.limits || balancedInputRecovery(snapshot, configuration))
+              && (takeover?.pending?.limits || takeover?.active?.limits || balancedInputRecovery(snapshot, configuration)
+                || returnedToDefault(snapshot))
               ? { confirmReadViews: async views => {
                 try { return await this.ports.workspace!.confirmReadViews!({ ...context, views: copy(views) }); }
                 catch { context.signal.throwIfAborted(); return false; }

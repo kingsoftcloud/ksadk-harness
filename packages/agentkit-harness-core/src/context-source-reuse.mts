@@ -6,7 +6,7 @@ import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceipt
 
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
 
-function returnedToDefault(snapshot: RunSnapshot): boolean {
+export function returnedToDefault(snapshot: RunSnapshot): boolean {
   const route = snapshot.executionRoutingTakeover;
   return !!route && !route.active && !route.pending && !!(route.repairBudgetReturnAttempted || route.cutoffReturnAttempted);
 }

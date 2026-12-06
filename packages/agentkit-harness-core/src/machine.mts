@@ -24,7 +24,7 @@ import { advanceDiagnosticRecovery, advanceObservedProgress, advanceToolErrorStr
   toolErrorStreakExhausted } from './tool-error-recovery.mjs';
 import { deliveryReadOutsidePaths, deliverySummaryAllowed, deliveryTaskMessages, observeExecutionBudget, reasoningRecoveryReserve, rememberDeliveryWrite, scopedDeliveryReader, workspacePathParameters, wallDeliveryOnly, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 import { CONTINUITY_STATE, executionContinuityView, nextContinuityState } from './context-planning.mjs';
-import { hasCompletePagedWorkspaceSource } from './context-source-reuse.mjs';
+import { hasCompletePagedWorkspaceSource, returnedToDefault } from './context-source-reuse.mjs';
 import { discoveryModelTools, resolveDiscoveredCalls, discoveredCallExposed, discoverRejectedCalls, toolAdmissionRejection, TOOL_SEARCH } from './tool-discovery.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { reduceCoordinatorResponses } from './coordinator-response.mjs';
@@ -110,18 +110,19 @@ function completeWorkspaceSource(message: Message, path: string): boolean {
 
 /** One repair inference after the recovery view fetched a source named in the goal.
  * Bind it to the same failed checkpoint and the actual read receipts. */
-function recoveryEditPaths(snapshot: RunSnapshot): string[] {
+function recoveryEditPaths(snapshot: RunSnapshot, requiresRejectedRecipient = false): string[] {
   const read = snapshot.context.recoveryRepairRead;
   if (!read || typeof read !== 'object' || Array.isArray(read) || read.goalRevision !== snapshot.goalRevision
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
-    || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length) return [];
+    || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length
+    || requiresRejectedRecipient && read.afterRejectedRecipient !== true) return [];
   const ids = read.callIds;
-  // The host can append reminders and continuity data before inference. Keep
-  // the read binding across these frames, but not across new user input.
+  // Host reminders, continuity and route handoff frames leave the read bound.
   let end = snapshot.messages.length;
   while (end > 0 && snapshot.messages[end - 1]!.role === 'user'
     && !snapshot.messages[end - 1]!.history && snapshot.messages[end - 1]!.inputId === undefined
-    && (snapshot.messages[end - 1]!.kind === 'todo_reminder' || snapshot.messages[end - 1]!.kind === CONTINUITY_STATE)) end--;
+    && (snapshot.messages[end - 1]!.kind === 'todo_reminder' || snapshot.messages[end - 1]!.kind === CONTINUITY_STATE
+      || read.afterRejectedRecipient === true && snapshot.messages[end - 1]!.kind === 'routing_handoff')) end--;
   if (end <= ids.length) return [];
   const receipts = snapshot.messages.slice(end - ids.length, end);
   const turn = snapshot.messages[end - ids.length - 1];
@@ -137,6 +138,18 @@ function recoveryEditPaths(snapshot: RunSnapshot): string[] {
     return namedRepairTarget(snapshot, path)
       && (read.completeSource !== true || completeWorkspaceSource(receipts[index]!, path)) ? [path] : [];
   }))];
+}
+
+/** A rejected inference produced no action. Preserve a complete current read
+ * across that one attempt, so the final available call can use it to edit. */
+export function retainRejectedRepairRead(snapshot: RunSnapshot, path: string | undefined): ObjectValue | undefined {
+  const read = snapshot.context.recoveryRepairRead;
+  if (!path || !read || typeof read !== 'object' || Array.isArray(read) || read.retryPaths !== undefined) return undefined;
+  const complete = { ...read, completeSource: true };
+  const beforeCall = { ...snapshot, usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls - 1 },
+    context: { ...snapshot.context, recoveryRepairRead: complete } };
+  return recoveryEditPaths(beforeCall).includes(path)
+    ? { ...complete, modelCalls: snapshot.usage.modelCalls, afterRejectedRecipient: true } : undefined;
 }
 
 /** A focused attempt can use the complete source read in this Run.
@@ -311,6 +324,9 @@ export function advertisedTools(snapshot: RunSnapshot, config: RunConfiguration,
     const edits = tools.filter(tool => !tool.readOnly && workspaceFileMutation(tool.name));
     const edit = edits.find(tool => tool.name === 'edit_workspace_file');
     if (edit && scopedDraftEditPath(snapshot, config))
+      return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
+    if (edit && returnedToDefault(snapshot) && modelRoom(snapshot, config) === 1
+      && recoveryEditPaths(snapshot, true).includes(scopedRepairPath))
       return [{ ...edit, parameters: workspacePathParameters(edit, [scopedRepairPath]) }];
     const active = snapshot.executionRoutingTakeover?.active;
     if (edit && active?.budgetRunId === snapshot.runId && recoveryEditPaths(snapshot).includes(scopedRepairPath)) {

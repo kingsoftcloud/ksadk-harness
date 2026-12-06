@@ -41,13 +41,15 @@ const takeoverStreams = {
   'repair-budget-summary-failure': 'a failed handback summary restores the exhausted takeover state without replay',
   'recipient-rejected': 'a rejected takeover request returns to the original model without repeating committed effects',
   'recipient-rejected-last-call': 'a rejected takeover can finish repair with the only remaining model call',
+  'recipient-rejected-partial-source': 'a rejected takeover does not require an edit based on an incomplete source read',
   'recipient-rejected-no-calls': 'a rejected takeover does not return after the outer model budget is exhausted',
   'recipient-auth': 'a takeover authentication failure keeps its terminal classification',
 };
 for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async () => {
   const repairBudget = stream.startsWith('repair-budget');
   const rejected = stream.startsWith('recipient-rejected');
-  const lastCallAfterRejection = stream === 'recipient-rejected-last-call';
+  const partialSource = stream === 'recipient-rejected-partial-source';
+  const lastCallAfterRejection = stream === 'recipient-rejected-last-call' || partialSource;
   const noCallsAfterRejection = stream === 'recipient-rejected-no-calls';
   const authFailure = stream === 'recipient-auth';
   const outerCallBudget = noCallsAfterRejection ? 4 : lastCallAfterRejection ? 5 : stream === 'repair-budget-no-room' ? 11 : 15;
@@ -161,13 +163,17 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
         defaultCalls++;
         assert.ok(request.messages.some(m => m.kind === 'routing_handoff'));
         assert.ok(request.reasoningActionRecovery);
+        if (lastCallAfterRejection) {
+          assert.equal(request.tools.some(tool => tool.name === 'read_workspace_file'), partialSource);
+          if (!partialSource) assert.deepEqual(request.tools.map(tool => tool.name), ['edit_workspace_file']);
+        }
         return { kind: 'tool_calls', text: '', usage: emptyUsage(),
           toolCalls: [{ name: 'edit_workspace_file', callId: 'default-edit', arguments: { path: 'module.js' } }] };
       } },
       tools: { async execute({ call }) {
         effects.push(call.name);
         if (call.name === 'read_workspace_file') return { status: 'ok', content:
-          { ok: true, path: 'module.js', content: 'return 4;', partial: false, truncated: false } };
+          { ok: true, path: 'module.js', content: 'return 4;', partial: partialSource, truncated: false } };
         if (call.name === 'edit_workspace_file') {
           assert.equal(call.callId, stream === 'action' ? 'takeover-edit' : 'default-edit');
           revision = 'v2';

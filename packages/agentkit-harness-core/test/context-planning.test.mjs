@@ -906,14 +906,17 @@ test('scoped takeover retains only budgeted complete support reads rechecked on 
   }
 });
 
-test('a bounded takeover recovers confirmed support from an omitted mixed read batch', async t => {
+for (const returned of [false, true]) test(`a ${returned ? 'returned executor' : 'bounded takeover'} recovers confirmed support from an omitted mixed read batch`, async t => {
   const verifierRef = 'engine.workspace-command-receipt';
   const { config, snapshot } = setup(t, {
-    contract: { objective: 'Fix target.js.', acceptance: [acceptance({ verifierRef })] },
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix target.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'target.js' },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
-      tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+      tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+      tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false })],
     contextPolicy: { readWorkingSetCount: 6, readWorkingSetMaxTokens: 350, readWorkingSetTotalMaxTokens: 650 },
   });
   const sources = { 'target.js': 'old target', 'public.json': 'current input', 'test.js': 'stale test' };
@@ -933,7 +936,11 @@ test('a bounded takeover recovers confirmed support from an omitted mixed read b
       tokenizerDigest: config.contextPolicy.tokenizerDigest, retainedRefs: snapshot.messages.map((message, index) =>
         contextMessageRef(message, index, digest)), summary: 'A failed check still needs repair.' },
     compaction: null, compactions: 1, compactionsWithoutProgress: 0, lastModelCall: 1 },
-    executionRoutingTakeover: { active: { budgetRunId: snapshot.runId, limits: { maxInputTokens: 1000 } } } };
+    checkpointWorkspaceRevision: 'edited',
+    verification: { status: 'failed', contractRevision: config.contract.revision, workspaceDependency: 'required', workspaceRevision: 'edited',
+      checks: [{ status: 'failed', verifierId: verifierRef, verificationMethod: 'deterministic', repairable: true, evidenceRefs: ['receipt'] }] },
+    executionRoutingTakeover: returned ? { evaluated: 'rejected', repairBudgetReturnAttempted: true }
+      : { active: { budgetRunId: snapshot.runId, limits: { maxInputTokens: 1400 } } } };
   const unchanged = structuredClone(state);
   const checked = [];
   const counters = {

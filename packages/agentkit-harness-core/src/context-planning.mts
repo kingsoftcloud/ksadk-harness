@@ -10,7 +10,7 @@ import { assertHookFeedbackRetained } from './hook-runtime.mjs';
 import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
 import { artifactProgressIdentity } from './artifact-runtime.mjs';
 import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
-import { sourceReuseProjector } from './context-source-reuse.mjs';
+import { returnedToDefault, sourceReuseProjector } from './context-source-reuse.mjs';
 import { defaultToolPruningThreshold, projectOldToolResults, toolPruningIdleElapsed } from './context-microcompact.mjs';
 import { summaryContinuityInstructions, validSummaryContinuity } from './summary-continuity.mjs';
 import { recoveryViewPending, responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
@@ -956,7 +956,9 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       }
     }
   }
-  if (!forceCompaction && !handoff && fits && state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId) {
+  const returningRepair = returnedToDefault(snapshot) && canRequestReasoningRepair(snapshot, config, tools);
+  if (!forceCompaction && !handoff && fits && state.history
+    && (returningRepair || activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId)) {
     const sources = await confirmedSupportSources(snapshot, config, state.history.prefixCount, indexes, counters);
     if (sources.length) {
       const original = contributions;

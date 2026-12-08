@@ -1761,6 +1761,41 @@ test('a stalled repair uses the named source and keeps editing after fresh verif
     assert.ok(!prepare(returned).events.some(event => event.kind === 'routing.takeover_source_scheduled'));
   }
 
+  // An opening read that stopped before the end of the file is completed with one more page
+  // before the first request of the takeover model. The Parser rounds had the takeover model
+  // spend its own calls on that part of the file.
+  {
+    const page = (callId, range, total) => ({ ...receipt, callId, content: JSON.stringify({ ok: true, path: 'module.js',
+      partial: range.start !== 1 || range.end !== total, truncated: range.end !== total, content: 'export default 1;',
+      read_range: range, total_lines: total }) });
+    const opened = { ...source.snapshot, phase: 'preparing_context', pendingTools: [],
+      messages: [...source.snapshot.messages, page(sourceRead.callId, { start: 1, end: 120 }, 260)] };
+    const tail = prepare(opened);
+    // Only a reader that can start at a line can read the rest.
+    assert.ok(!tail.events.some(event => event.kind === 'routing.takeover_source_tail_scheduled'));
+    const paged = { ...scoped, tools: scoped.tools.map(definition => definition.name !== 'read_workspace_file' ? definition : tool({ ...definition,
+      parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 },
+        end_line: { type: 'integer', minimum: 1 }, include_line_numbers: { type: 'boolean' } }, required: ['path'] } })) };
+    const planPage = state => plan(state, paged, { context: false, workspace: false, verification: false }, digest);
+    const tails = state => planPage(state).events.filter(event => event.kind === 'routing.takeover_source_tail_scheduled');
+    assert.equal(tails(opened).length, 1);
+    const [tailRead] = planPage(opened).snapshot.pendingTools;
+    assert.equal(tailRead.name, 'read_workspace_file');
+    assert.deepEqual(tailRead.arguments, { path: 'module.js', start_line: 121, include_line_numbers: false });
+    assert.equal(tail.snapshot.usage.modelCalls, opened.usage.modelCalls);
+    // One page more, whether or not it reaches the end, and none for a file read in full.
+    const afterTail = planPage(opened).snapshot;
+    const finished = { ...afterTail, phase: 'preparing_context', pendingTools: [],
+      messages: [...afterTail.messages, page(tailRead.callId, { start: 121, end: 260 }, 260)] };
+    assert.equal(tails(finished).length, 0);
+    const stillOpen = { ...finished, messages: [...finished.messages.slice(0, -1), page(tailRead.callId, { start: 121, end: 200 }, 260)] };
+    assert.equal(tails(stillOpen).length, 0);
+    const whole = { ...opened, messages: [...opened.messages.slice(0, -1), page(sourceRead.callId, { start: 1, end: 260 }, 260)] };
+    assert.ok(!prepare(whole).events.some(event => event.kind === 'routing.takeover_source_tail_scheduled'));
+    assert.ok(!prepare({ ...opened, usage: { ...opened.usage, modelCalls: opened.usage.modelCalls + 1 } }).events
+      .some(event => event.kind === 'routing.takeover_source_tail_scheduled'));
+  }
+
   const readable = { ...scoped, tools: scoped.tools.map(definition => definition.name !== 'read_workspace_file' ? definition : {
     ...definition, parameters: { type: 'object', additionalProperties: false, properties: { path: { type: 'string' },
       include_line_numbers: { type: 'boolean' }, max_chars: { type: 'integer', minimum: 1000, maximum: 100000 } }, required: ['path'] },

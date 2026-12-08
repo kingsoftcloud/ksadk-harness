@@ -289,6 +289,48 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
     payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
+/** The rest of an opening source read that stopped before the end of the file. One more
+ * page is read before the first request of the takeover model, so that it repairs from the
+ * whole file instead of spending its own calls on the part that was left out. */
+function planTakeoverSourceTail(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const route = snapshot.executionRoutingTakeover, active = route?.active;
+  if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
+    || route.pending || snapshot.context.takeoverSourceRead !== active.compactionDigest
+    || active.startedModelCalls !== snapshot.usage.modelCalls || toolErrorStreakExhausted(snapshot)
+    || toolRoom(snapshot, config) <= 0 || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const path = currentScopedRepairPath(snapshot, config);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  if (!path || !namedRepairTarget(snapshot, path) || !reader) return null;
+  const subject = [snapshot.runId, active.compactionDigest, path];
+  const opening = 'takeover-source-' + digest(subject).slice(0, 24);
+  const callId = 'takeover-source-tail-' + digest(subject).slice(0, 24);
+  if (snapshot.context.takeoverSourceTail === callId) return null;
+  // Only the page that the opening read returned says where it stopped.
+  let page: { read_range?: { end?: unknown }; total_lines?: unknown; content?: unknown } | null = null;
+  for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.callId !== opening || message.toolOutcome && message.toolOutcome !== 'ok') return null;
+    try { page = JSON.parse(message.content); } catch { return null; }
+    break;
+  }
+  if (!page || typeof page !== 'object') return null;
+  const result = page.read_range ? page : page.content && typeof page.content === 'object' ? page.content as typeof page : null;
+  const end = result?.read_range?.end, total = result?.total_lines;
+  if (typeof end !== 'number' || typeof total !== 'number' || !(end >= 1) || !(total > end)) return null;
+  const properties = reader.parameters.properties;
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)
+    || !Object.hasOwn(properties, 'start_line')) return null;
+  const call: ToolCall = { callId, name: reader.name, arguments: { path, start_line: end + 1,
+    ...(Object.hasOwn(properties, 'include_line_numbers') ? { include_line_numbers: false } : {}) } };
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    context: { ...snapshot.context, takeoverSourceTail: callId },
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.takeover_source_tail_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
 /** The source a repair of the current revision needs: a file this Run edited that the failed
  * check locates, else the file of its latest committed edit. Evidence alone never widens the choice. */
 function failedRepairSourcePath(snapshot: RunSnapshot): string | undefined {
@@ -749,6 +791,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
     }
     const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
+      ?? planTakeoverSourceTail(snapshot, config, policies, digest)
       ?? planTakeoverFailureSource(snapshot, config, policies, digest)
       ?? planBalancedRecoverySource(snapshot, config, policies);
     if (recoverySource) return recoverySource;

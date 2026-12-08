@@ -47,7 +47,24 @@ export function advanceObservedProgress(snapshot: RunSnapshot, result: ToolResul
   return { observedProgressRevision: revision + 1, observedProgressFingerprints: [...fingerprints, fingerprint] };
 }
 
-/** Checked before every task OR compaction inference, including empty retries. */
+/** Only an admitted, separately bounded recipient in this Run owns these calls. */
+function recipientModelCalls(snapshot: RunSnapshot, recovery: NonNullable<RunSnapshot['toolErrorRecovery']>): number {
+  const active = snapshot.executionRoutingTakeover?.active;
+  const start = active?.startedModelCalls;
+  return active?.limits && active.budgetRunId === snapshot.runId && start !== undefined
+    && recovery.startedModelCall < start ? snapshot.usage.modelCalls - start : 0;
+}
+
+/** Commit the excluded calls with a successful handback, before the recipient state is dropped. */
+export function returnToolErrorRecovery(snapshot: RunSnapshot): Partial<RunSnapshot> {
+  const recovery = snapshot.toolErrorRecovery;
+  if (!recovery) return {};
+  const excluded = recipientModelCalls(snapshot, recovery);
+  return excluded > 0 ? { toolErrorRecovery: { ...recovery,
+    routedModelCalls: (recovery.routedModelCalls ?? 0) + excluded } } : {};
+}
+
+/** Charge the recovery owner before task or compaction inference, including empty retries. */
 export function toolErrorRecoveryBoundary(snapshot: RunSnapshot, config: RunConfiguration, modelCallsRemaining: number): CommitBatch | null {
   if (!toolErrorRecoveryEnabled(config)) return null;
   const recovery = snapshot.toolErrorRecovery, allowance = config.toolErrorRecoveryModelCalls ?? null;
@@ -55,7 +72,9 @@ export function toolErrorRecoveryBoundary(snapshot: RunSnapshot, config: RunConf
     if (snapshot.goalRevision !== recovery.goalRevision) return transition(snapshot, { toolErrorRecovery: null,
       toolErrorStreak: snapshot.toolErrorStreak ? { ...snapshot.toolErrorStreak, count: 0 } : null },
     [{ kind: 'tool.error_recovery_resolved', payload: { reason: 'user_goal_changed' } }]);
-    if (allowance !== null && recovery.priorModelCallsSpent + snapshot.usage.modelCalls - recovery.startedModelCall >= allowance)
+    const spent = recovery.priorModelCallsSpent + snapshot.usage.modelCalls - recovery.startedModelCall
+      - (recovery.routedModelCalls ?? 0) - recipientModelCalls(snapshot, recovery);
+    if (allowance !== null && spent >= allowance)
       return transition(snapshot, { phase: 'finalizing', outcome: 'blocked', reason: 'repeated_tool_error_recovery_exhausted', pendingIntent: null },
         [{ kind: 'tool.error_recovery_exhausted', payload: { reason: 'repeated_tool_error_recovery_exhausted' } }]);
     return null;

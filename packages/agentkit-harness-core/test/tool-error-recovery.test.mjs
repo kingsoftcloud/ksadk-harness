@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { NativeKernel, MemoryRunStore, emptyUsage, configure, canonical, contextContinuity, plan,
   refuseUndiagnosedToolAction, advanceObservedProgress, advanceToolErrorStreak } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
+import { returnToolErrorRecovery, toolErrorRecoveryBoundary } from '../dist/tool-error-recovery.mjs';
 import { fixture, tool, scope, digest, acceptance, verificationReport } from './fixtures.mjs';
 
 const write = tool({ name: 'write', readOnly: false, concurrentSafe: false });
@@ -43,6 +44,34 @@ function setup(t, { sqlite = false, options = {}, script = [], execute, verify, 
 }
 const names = run => run.effects.map(row => row.call.name);
 const refusals = snapshot => snapshot.messages.filter(message => message.role === 'tool' && message.content.includes('tool_error_diagnosis_required'));
+
+test('a bounded takeover keeps the refused-action guard and pauses only the source recovery meter', () => {
+  const { snapshot, config } = fixture({ toolErrorRecoveryPolicy: 'diagnose-before-repeat/v2',
+    toolErrorRecoveryModelCalls: 10 });
+  const sourceRecovery = { action: { name: 'write', argumentsDigest: null }, failureFingerprint: 'rejected',
+    startedModelCall: 9, priorModelCallsSpent: 0, observationRevision: 0, goalRevision: snapshot.goalRevision,
+    workspaceRevision: snapshot.workspaceRevision, diagnosticObservationSeen: false, diagnosticModelCall: null,
+    trialConsumed: false, trialCallId: null, trialModelCall: null };
+  const source = { ...snapshot, usage: { ...snapshot.usage, modelCalls: 19 }, toolErrorRecovery: sourceRecovery };
+  const active = { profileId: 'recipient', modelId: 'recipient', budgetRunId: snapshot.runId,
+    startedModelCalls: 11, limits: { maxModelCalls: 18 } };
+  const recipient = { ...source, executionRoutingTakeover: { evaluated: 'failure', active } };
+  assert.equal(toolErrorRecoveryBoundary(source, config, 13).snapshot.reason, 'repeated_tool_error_recovery_exhausted');
+  assert.equal(toolErrorRecoveryBoundary(recipient, config, 13), null);
+  const blocked = refuseUndiagnosedToolAction(recipient, action('repeat'), digest);
+  assert.equal(blocked.events[0].payload.executionStatus, 'not_dispatched');
+  assert.equal(refuseUndiagnosedToolAction(recipient, action('distinct', 'replace'), digest), null);
+
+  const recipientRecovery = { ...recipient, usage: { ...recipient.usage, modelCalls: 21 },
+    toolErrorRecovery: { ...sourceRecovery, startedModelCall: 11 } };
+  assert.equal(toolErrorRecoveryBoundary(recipientRecovery, config, 11).snapshot.reason, 'repeated_tool_error_recovery_exhausted');
+
+  const returned = { ...source, ...returnToolErrorRecovery(recipient) };
+  assert.deepEqual(returned.toolErrorRecovery, { ...sourceRecovery, routedModelCalls: 8 });
+  assert.equal(toolErrorRecoveryBoundary(returned, config, 13), null);
+  assert.equal(toolErrorRecoveryBoundary({ ...returned, usage: { ...returned.usage, modelCalls: 27 } }, config, 5)
+    .snapshot.reason, 'repeated_tool_error_recovery_exhausted');
+});
 
 for (const sqlite of [false, true]) {
   const backend = sqlite ? 'sqlite' : 'memory';

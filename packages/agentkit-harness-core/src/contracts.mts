@@ -484,6 +484,8 @@ export interface ToolErrorStreak {
 export interface ToolErrorRecovery {
   action: { name: string; argumentsDigest: string | null }; failureFingerprint: string;
   startedModelCall: number; priorModelCallsSpent: number; observationRevision: number;
+  /** Bounded recipient calls already excluded from this source recovery. */
+  routedModelCalls?: number;
   goalRevision: number; workspaceRevision: string | null;
   diagnosticObservationSeen: boolean; diagnosticModelCall: number | null;
   trialConsumed: boolean; trialCallId: string | null; trialModelCall: number | null;

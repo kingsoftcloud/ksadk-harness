@@ -30,6 +30,7 @@ import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisor
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
+import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
 import { prepareToolReceipt, reduceToolReceipt, toolReceiptRequest, waitingToolReceipt } from './tool-receipt.mjs';
@@ -1405,6 +1406,7 @@ export class NativeKernel {
               if (admitted) {
                 const pending = snapshot.executionRoutingTakeover.pending;
                 changes.executionRoutingTakeover = admitted;
+                if (pending.returnToDefault) Object.assign(changes, returnToolErrorRecovery(snapshot));
                 if (!pending.returnToDefault) {
                   changes.continuations = 0;
                   changes.reasoningStallRetry = false;

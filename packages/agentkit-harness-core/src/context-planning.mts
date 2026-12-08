@@ -446,6 +446,10 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
   invariant(goal >= 0, 'context_goal_missing'); mandatory.add(goal);
   return mandatory;
 }
+/** Room a bounded request leaves for the turns that follow a retirement. */
+function boundedHistoryHeadroom(inputCeiling: number): number {
+  return Math.floor(inputCeiling / 4);
+}
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
@@ -810,10 +814,16 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) => {
     messages = messages.filter(message => currentRoutingAdvisorObservation(snapshot, message, digest));
     if (policy.continuityProjection === 'decision-input/v2') {
-      // Each continuity frame is a complete Host snapshot. Keep its original
-      // position, and leave older frames in the journal for audit and replay.
+      // Each continuity frame is a complete Host snapshot, and only the latest
+      // one is sent. It stays at its journal position unless the Host places it
+      // after the history, where a new snapshot changes the end of the request
+      // instead of the prefix a provider serves from its prompt cache. Older
+      // frames stay in the journal for audit and replay.
       const latest = latestContinuityState(messages);
-      messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
+      if (policy.continuityFramePlacement === 'after-history/v1') {
+        messages = messages.filter(message => message.kind !== CONTINUITY_STATE);
+        if (latest) messages.push(latest);
+      } else messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
     }
     return composeContext(reuseSources(projectRepair(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages)), summary, continuity,
       contributions.filter(message => !currentInstructionContribution(message, config)), policy.continuityPlacement,
@@ -1089,15 +1099,44 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   if (!policy.enabled) return fits && !forceCompaction ? result('ready', 'context_compaction_disabled', messages, admission)
     : result('blocked', 'context_compaction_disabled');
   if (!forceCompaction && !fits && state.history && Number.isFinite(inputCeiling)) {
+    const history = state.history;
     const countView = async (selected: number[]) => checkedCount(await counters.countRequest(view(selected),
       copy(tools), 'task', config.profile.maxOutputTokens));
-    const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
-      async indexes => canSend(await countView(indexes)), snapshot.messages.length, workingSet);
-    if (selected) {
-      const bounded = view(selected), countedInputTokens = await countView(selected);
+    // The exact fit retires only what the current request needs. On the next model
+    // call the request has grown again, so the prefix keeps moving and a provider
+    // cannot serve it from its prompt cache.
+    const exact = async () => {
+      const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
+        async selected => canSend(await countView(selected)), snapshot.messages.length, workingSet);
+      return selected && { selected, counted: await countView(selected), newlyRetired: [] as number[] };
+    };
+    // A retirement holds for the rest of the bounded phase. A new one is made only
+    // once the kept history no longer fits, and then with room for the turns that follow.
+    const held = async (): Promise<{ selected: number[]; counted: number; newlyRetired: number[] } | null> => {
+      const retired = new Set(history.retiredGroups ?? []);
+      const removed = new Set(groups.filter(group => retired.has(group[0]!)).flat());
+      const kept = indexes.filter(index => !removed.has(index)), keptGroups = groups.filter(group => !retired.has(group[0]!));
+      const useful = workingSet.filter(group => !retired.has(group[0]!));
+      const keptCount = removed.size ? await countView(kept) : Infinity;
+      const settle = async (selected: number[] | null) => selected && { selected, counted: await countView(selected),
+        newlyRetired: keptGroups.filter(group => !group.every(index => selected.includes(index))).map(group => group[0]!) };
+      if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
+      // The latest group is never retired for room alone: its result is what the model acts on next.
+      const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
+        async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
+        snapshot.messages.length, useful);
+      // The exact fit remains the fallback when the working size cannot be reached.
+      return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
+        async selected => canSend(await countView(selected)), snapshot.messages.length, useful));
+    };
+    const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' ? await held() ?? await exact() : await exact();
+    if (fitted) {
+      if (fitted.newlyRetired.length) state.history = { ...history,
+        retiredGroups: [...(history.retiredGroups ?? []), ...fitted.newlyRetired] };
+      const bounded = view(fitted.selected);
       assertHookFeedbackRetained(snapshot, bounded);
-      return result('ready', 'context_retained_history_fitted', bounded, { ...admission, countedInputTokens,
-        maxOutputTokens: fitContextOutputTokens(config, countedInputTokens) });
+      return result('ready', 'context_retained_history_fitted', bounded, { ...admission, countedInputTokens: fitted.counted,
+        maxOutputTokens: fitContextOutputTokens(config, fitted.counted) });
     }
   }
   if (!allowCompaction) return fits && !forceCompaction ? result('ready', 'context_finalization_reserved', messages, admission)

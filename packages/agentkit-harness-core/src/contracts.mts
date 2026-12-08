@@ -223,6 +223,11 @@ export interface ContextPlanningPolicy {
   continuityPlacement?: 'after-history/v1' | 'split-after-history/v1';
   /** Keep model-facing continuity focused on decisions; the Run retains full accounting. */
   continuityProjection?: 'decision-input/v1' | 'decision-input/v2';
+  /** Send the latest journaled continuity frame after the history. Absence keeps it at its journal position. */
+  continuityFramePlacement?: 'after-history/v1';
+  /** Keep each retirement of a bounded request until the kept history no longer fits. Absence retires
+   * only what each request needs, which moves the request prefix on later model calls. */
+  boundedRetirement?: 'keep-until-overflow/v1';
   /** Archive large automatic command receipts and keep a bounded model-facing preview. */
   commandOutputProjection?: 'receipt-preview/v1';
   /** Replace older identical proven captured-source bodies in request views. */
@@ -250,6 +255,9 @@ export interface ContextHistory {
   retainedRefs: string[]; summary: string;
   workspaceRevision?: string | null;
   routingInputCeiling?: number;
+  /** Journal indexes at which groups retired by a bounded request start. They stay
+   * retired for the rest of the bounded phase, so the request prefix stops moving. */
+  retiredGroups?: number[];
 }
 export interface ContextChunk {
   start: number; stop: number; sourceDigest: string; projectionDigest: string;

@@ -336,6 +336,15 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && ['1', '2'].includes(verifier.verifierVersion) && typeof scopePath === 'string' && scopePath.length <= 1024
       && !/[\\:\u0000-\u001f]/.test(scopePath) && scopePath.split('/').every(part => part && part !== '.' && part !== '..'),
     'invalid_workspace_scope_path');
+    // The bound declarations describe only the declared-command verifier. A bound command is one
+    // complete line; the host cannot supply a partial or multi-line command through the binding.
+    const receiptDelivery = verifier.workspaceReceiptDelivery, acceptanceCommand = verifier.acceptanceCommand;
+    invariant(receiptDelivery === undefined && acceptanceCommand === undefined
+      || verifier.verifierRef === 'engine.workspace-command-receipt' && verifier.verifierVersion === '1'
+        && typeof receiptDelivery === 'boolean'
+        && (acceptanceCommand === null || typeof acceptanceCommand === 'string' && acceptanceCommand.length <= 1024
+          && acceptanceCommand.trim() === acceptanceCommand && /^[^`\r\n\u0000-\u001f]+$/.test(acceptanceCommand)),
+    'invalid_workspace_receipt_binding');
   }
   invariant(config.initialPlanPolicy === undefined || config.initialPlanPolicy === 'plan-act-observe/v1',
     'invalid_initial_plan_policy');
@@ -459,6 +468,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
         && profile.operatorGuidancePolicy === undefined)
       && (policy.continuityProjection === undefined || ['decision-input/v1', 'decision-input/v2'].includes(policy.continuityProjection)
         && config.modelSurface?.verificationProjection === 'readable-evidence/v1')
+      && (policy.continuityFramePlacement === undefined || policy.continuityFramePlacement === 'after-history/v1'
+        && policy.continuityProjection === 'decision-input/v2')
+      && (policy.boundedRetirement === undefined || policy.boundedRetirement === 'keep-until-overflow/v1')
       && (policy.commandOutputProjection === undefined || policy.commandOutputProjection === 'receipt-preview/v1'
         && config.artifactPolicy === 'runtime-artifacts/v1')
       && (policy.sourceReusePolicy === undefined || policy.sourceReusePolicy === 'captured-source/v1'

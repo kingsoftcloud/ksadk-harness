@@ -1401,6 +1401,23 @@ test('explicit summary endpoint uses its own credential reference', () => {
   assert.equal(different.summaryReasoningEffort, 'low');
 });
 
+test('request-assembly switches are off unless the engine is told their admitted value', () => {
+  const primary = { AGENTKIT_ENGINE_MODEL_NAME: 'primary', AGENTKIT_ENGINE_MODEL_BASE_URL: 'https://primary.example.test/v1',
+    AGENTKIT_ENGINE_MODEL_API_KEY_ENV: 'PRIMARY_KEY' };
+  const args = ['--workspace', '.', '--state-dir', '.state'];
+  const off = engineStartupFromArgs(args, primary);
+  assert.equal(off.continuityFramePlacement, undefined);
+  assert.equal(off.boundedRetirement, undefined);
+  const on = engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT: 'after-history/v1',
+    AGENTKIT_ENGINE_BOUNDED_RETIREMENT: 'keep-until-overflow/v1' });
+  assert.equal(on.continuityFramePlacement, 'after-history/v1');
+  assert.equal(on.boundedRetirement, 'keep-until-overflow/v1');
+  assert.throws(() => engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT: 'elsewhere/v1' }),
+    /AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT must be after-history\/v1/);
+  assert.throws(() => engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_BOUNDED_RETIREMENT: 'after-history/v1' }),
+    /AGENTKIT_ENGINE_BOUNDED_RETIREMENT must be keep-until-overflow\/v1/);
+});
+
 test('new engine Runs freeze the default recent budget and use the bound route image accounting', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'native-context-retention-'));
   const workspaceRoot = join(root, 'workspace');

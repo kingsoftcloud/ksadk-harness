@@ -276,7 +276,7 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, subAgents, defaultChildRoles = false, runStore, onStream, onTiming, routingAdvisor, routingTakeover } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, continuityFramePlacement, boundedRetirement, subAgents, defaultChildRoles = false, runStore, onStream, onTiming, routingAdvisor, routingTakeover } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
@@ -825,7 +825,9 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
       contextPolicy: { ...contextPolicy,
-        continuityProjection: 'decision-input/v2', commandOutputProjection: 'receipt-preview/v1' },
+        continuityProjection: 'decision-input/v2', commandOutputProjection: 'receipt-preview/v1',
+        ...(continuityFramePlacement === undefined ? {} : { continuityFramePlacement }),
+        ...(boundedRetirement === undefined ? {} : { boundedRetirement }) },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
       ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',
         ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}) } : {}),

@@ -1549,6 +1549,75 @@ for (const [modelName, throttleSummary] of [['auto', false], ['auto', 'repeat'],
   assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
 });
 
+// One stall, run with the Host's RouteMind service off and then on. Off, the
+// engine keeps the source endpoint for the whole run and asks for nothing.
+for (const routeEnabled of [false, true]) test(routeEnabled
+  ? 'control for the disabled RouteMind service: the same stall takes over once the Host enables it'
+  : 'RouteMind Auto recovers from truncation without asking for a takeover while the Host keeps its RouteMind service off',
+async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-disabled-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace);
+  mkdirSync(stateDir, { mode: 0o700 });
+  writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const runId = 'route-disabled';
+  let selections = 0;
+  const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
+  const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
+  const requests = [];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
+    model: { name: 'auto', baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
+    authorize: async () => 'deny',
+    routingAdvisor: { enabled: () => routeEnabled, select: async () => { selections++; return null; } },
+    routingTakeover: { enabled: () => routeEnabled, async select(id, evidence) {
+      selections++;
+      return evidence.pureCutoffsWithoutProgress < 2 ? null : { modelId: 'glm-5.3', profileId: 'glm-production' };
+    } },
+    fetchImpl: async (url, request) => {
+      const body = JSON.parse(request.body);
+      requests.push({ url, body });
+      let finish = 'stop', delta = { content: 'The verification task is finished.' }, reasoningTokens = 0;
+      if (body.model === 'glm-5.3') {
+        assert.match(url, /routemind-role%3Aglm-production\/v1\//);
+      } else if (!body.tools?.length) {
+        // The compaction that precedes a takeover summarizes on the source endpoint.
+        delta = { content: JSON.stringify({ objective: ['Summarize notes'], constraints: [], completed: [], pending: [],
+          evidence: ['Observations retained across compaction.'], failures: [], artifacts: [], nextSteps: [] }) };
+      } else if (requests.length <= 2) {
+        finish = 'tool_calls';
+        delta = { tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
+          function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
+      } else if (requests.length <= 4) {
+        finish = 'length';
+        reasoningTokens = 128;
+        delta = { reasoning_content: 'Working through the requested reasoning.' };
+      }
+      const frame = { id: 'fixture', choices: [{ index: 0, delta, finish_reason: finish }],
+        usage: { prompt_tokens: 100, completion_tokens: reasoningTokens || 10,
+          completion_tokens_details: { reasoning_tokens: reasoningTokens } } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  runtime.start({ runId, objective: 'Read the recorded observations and report a summary.' });
+  const snapshot = await runtime.run(runId);
+  const events = store.events(scope, runId);
+  // The rest of the Auto policy does not depend on the RouteMind service.
+  assert.equal(runtime.load(runId).configuration.profile.scopedDraftActionPolicy, 'required-tool/v1');
+  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'read_workspace_file').length, 2);
+  if (routeEnabled) {
+    assert.equal(snapshot.executionRoutingTakeover?.active.modelId, 'glm-5.3');
+    assert.ok(selections >= 1);
+    return;
+  }
+  assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.length }));
+  assert.equal(selections, 0);
+  assert.deepEqual(events.filter(event => event.kind.startsWith('routing.')), []);
+  assert.equal(snapshot.executionRoutingTakeover, undefined);
+  assert.ok(requests.every(({ url, body }) => body.model === 'auto' && url === baseUrl + '/chat/completions'));
+});
+
 for (const scenario of [20_000, 22_000, 100_000, 120_000, 'declared-scope-list']) test(`RouteMind executor failure resolves before acceptance (${scenario})`, {
   skip: !['darwin', 'linux'].includes(process.platform),
 }, async t => {

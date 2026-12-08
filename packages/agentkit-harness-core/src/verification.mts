@@ -141,11 +141,16 @@ export function observeAcceptanceTiming(snapshot: RunSnapshot, config: RunConfig
     maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs) } };
 }
 
-export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string): ToolCall | null {
+/** The declared command to run for a revision whose required check has no receipt. A report
+ * left by a repeated final answer already names the current revision, so that command can
+ * be run before any checkpoint of the revision exists. */
+export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string,
+  repeatedFinalAnswer = false): ToolCall | null {
   const command = workspaceAcceptanceCommand(snapshot, config), report = snapshot.verification;
   const tool = config.tools.find(tool => tool.name === 'run_command');
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
-    || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
+    || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision
+    || !repeatedFinalAnswer && snapshot.workspaceDirtySinceCheckpoint
     || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
       && check.evidenceRefs?.length)
     || !tool

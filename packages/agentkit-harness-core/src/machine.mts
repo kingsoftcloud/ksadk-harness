@@ -548,6 +548,17 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     messages: [...snapshot.messages, ...snapshot.queuedGuidance], queuedGuidance: [], preparedContext: null,
   });
   if (snapshot.phase === 'finalizing') {
+    // The model finished twice without a valid receipt of the declared command on this
+    // revision. With tool room and time left, the Harness runs that command itself once
+    // instead of asking a third time or ending the Run unverified.
+    const remainingWallMs = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - snapshot.activeElapsedMs;
+    if (snapshot.reason === 'repeated_verification_failure' && snapshot.outcome === 'unverified'
+      && remainingWallMs > 5000 && toolRoom(snapshot, config) > 0) {
+      const call = pendingAcceptanceTool(snapshot, config, digest, true);
+      if (call) return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+        outcome: null, reason: null, messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+      [{ kind: 'verification.command_scheduled', payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
+    }
     if (snapshot.outcome !== 'budget_exhausted' && snapshot.candidate && snapshot.verification
       && (snapshot.candidate.purpose === 'checkpoint' || snapshot.verification.workspaceDependency !== 'none')
       && capabilities.workspace && snapshot.context.terminalWorkspaceCursor !== snapshot.candidate.candidateId) {

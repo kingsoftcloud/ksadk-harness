@@ -274,3 +274,34 @@ test('returning to a previous workspace revision reuses its exact receipt', asyn
   assert.equal(alias.reason, 'acceptance_command_outcome_unconfirmed');
   assert.equal(alias.checks[0].status, 'blocked');
 });
+
+test('a run of the declared command with an environment override or in the background is named when its receipt is missing', async () => {
+  const definition = { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '1', evidenceTools: ['run_command'], contextSourceId: null };
+  const item = { id: 'check', required: true, verifierRef: definition.verifierRef, verifierVersion: '1', verificationMethod: 'deterministic' };
+  const record = { configuration: { hostVerification: definition, contextSources: [] }, events: [], intents: [], receipts: [] };
+  const add = (operationKey, args) => {
+    record.intents.push({ operationKey, payload: { calls: [{ name: 'run_command', arguments: args }] } });
+    record.events.push({ eventId: 'event-' + operationKey, kind: 'effect.settled', payload: { status: 'committed', operationKey, kind: 'tool' } });
+    record.receipts.push({ operationKey, status: 'committed', result: { results: [{ status: 'ok',
+      content: { exit_code: 0, status: 'completed', evidence_incomplete: false },
+      workspaceChangeObservation: { status: 'captured', revision: 'same-workspace' } }] } });
+  };
+  // The parity round that ended unverified: the model's own runs of the declared command
+  // carried an environment override, and nothing told it why those runs did not count.
+  add('with-env', { command: 'npm test', env: { OMP_NUM_THREADS: '1' } });
+  add('background', { command: 'npm test', background: true });
+  add('other-command', { command: 'npm run lint', env: { A: '1' } });
+  const port = engineVerificationPort({ load: () => record }, async input => ({
+    contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+    status: 'blocked', reason: 'acceptance_command_not_observed', safeSummary: 'No current observation.', evidenceRefs: [],
+  }), JSON.stringify, () => 'same-workspace');
+  const report = await port.verify({ scope: {}, runId: 'run', operationKey: 'verify', signal: new AbortController().signal,
+    snapshot: { goal: '验收命令：`npm test`', goalRevision: 0 }, contract: { revision: 'contract', acceptance: [item] },
+    candidate: { candidateId: 'final', workspaceRevision: 'same-workspace', binding: { environmentDigest: 'environment' } } });
+  assert.equal(report.status, 'unverified');
+  assert.equal(report.checks[0].status, 'not_run');
+  assert.match(report.checks[0].safeSummary, /^No current observation\. 当前版本上的验收命令/);
+  assert.match(report.checks[0].safeSummary, /在后台运行（background）、带有环境变量覆盖（env），不能作为验收依据。请不带 env、不使用 background/);
+  assert.match(report.checks[0].safeSummary, /请不带 env、不使用 background/);
+  assert.doesNotMatch(report.checks[0].safeSummary, /lint/);
+});

@@ -188,6 +188,16 @@ function capturedCommandRevision(entry) {
   return confirmedCommandOutcome(entry) && observation?.status === 'captured' ? observation.revision ?? null : null;
 }
 
+// How runs of the commands named in the goal departed from the declared one on this
+// revision. The host verifier leaves such runs out, so the model is told why.
+function alteredDeclaredRuns(calls, goal, workspaceRevision) {
+  const declared = new Set(Array.from(goal.matchAll(/`([^`\r\n]{1,1024})`/g), match => match[1].trim()));
+  return calls.filter(call => call.call?.name === 'run_command' && typeof call.call.arguments?.command === 'string'
+    && declared.has(call.call.arguments.command.trim()) && capturedCommandRevision(call) === workspaceRevision)
+    .flatMap(call => [call.call.arguments.hasEnvironmentOverride ? '带有环境变量覆盖（env）' : '',
+      call.call.arguments.background ? '在后台运行（background）' : '']).filter(Boolean);
+}
+
 function verificationEvidence(record, definition, goal, workspaceRevision, workspaceRoot) {
   const { configuration, events, intents, receipts } = record;
   const commandVerifier = definition.verifierRef === ENGINE_COMMAND_VERIFIER;
@@ -483,6 +493,10 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
       }
       const failedReceipts = commandVerifier && workspaceRevision && result.status === 'failed' ? input.evidence.calls.filter(call =>
         result.evidenceRefs.includes(call.eventId) && capturedCommandRevision(call) === workspaceRevision && call.content.exit_code !== 0) : [];
+      // A run of the declared command that replaced the environment or ran in the
+      // background is not acceptance evidence. Name that, or the model repeats the run.
+      const alteredRuns = needsCommandEvidence
+        ? alteredDeclaredRuns(input.evidence.calls, request.snapshot.goal, workspaceRevision) : [];
       const failedChecks = [...new Set(failedReceipts.flatMap(call => call.content.failedChecks ?? []))].sort();
       const locations = [...new Set(failedReceipts.flatMap(call => call.content.failedLocations ?? []))].slice(0, 4);
       const testMismatches = [...new Set(failedReceipts.flatMap(call => (call.content.testMismatches ?? [])
@@ -495,6 +509,8 @@ export function engineVerificationPort(store, callHostVerification, digest, capt
         .filter(values => !call.content.testMismatches?.some(item => item.values === values))))].slice(0, 4);
       const syntax = [...new Set(failedReceipts.flatMap(call => call.content.syntaxLocations ?? []))].slice(0, 4);
       const safeSummary = (result.safeSummary
+        + (alteredRuns.length ? ' 当前版本上的验收命令' + [...new Set(alteredRuns)].join('、')
+          + '，不能作为验收依据。请不带 env、不使用 background，在工作区根目录前台重新运行该命令。' : '')
         + (syntax.length ? ' 语法错误：' + syntax.join('、') : '')
         + (stringMismatches.length ? ' 字符串断言：' + stringMismatches.join('、') : '')
         + (otherFailures.length ? ' 失败测试：' + otherFailures.join('、') : '')

@@ -77,12 +77,30 @@ export function compileToolInput(schema: ObjectValue): ValidateFunction {
   compiled.set(key, { validate, validator, schema }); return validate;
 }
 
+// A choice between sets of required properties is reported by which sets the
+// arguments satisfy. "Must match exactly one schema" alone does not say what to change.
+function oneOfGuidance(schema: ObjectValue, args: Json): string | null {
+  const branches = schema.oneOf;
+  if (!Array.isArray(branches) || !branches.length || !args || typeof args !== 'object' || Array.isArray(args)) return null;
+  const forms = branches.map(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
+    && Object.keys(branch).length === 1 && Array.isArray(branch.required) && branch.required.every(key => typeof key === 'string')
+      ? branch.required as string[] : null);
+  if (forms.some(form => form === null)) return null;
+  const met = forms.map(form => form!.every(key => Object.hasOwn(args, key)));
+  const names = forms.map(form => form!.join(' + ')).join(' or ');
+  return met.every(Boolean) && forms.length > 1 ? `Supply only one form: ${names}.`
+    : met.some(Boolean) ? null : `Supply one form: ${names}.`;
+}
+
 /** Schema validity is a data fact. It never authorizes the tool callback. */
 export function toolInputRejection(definition: ToolDefinition, call: ToolCall): ObjectValue | null {
   if (call.wireArgumentsInvalid) return { code: 'invalid_arguments', reason: 'wire_arguments_invalid', executed: false };
   const validate = compileToolInput(definition.parameters);
   if (validate(copy(call.arguments))) return null;
+  const guidance = (validate.errors ?? []).some(error => error.keyword === 'oneOf' && !error.instancePath)
+    ? oneOfGuidance(definition.parameters, call.arguments) : null;
   return { code: 'invalid_arguments', executed: false, errors: (validate.errors ?? []).map(error => ({
-    path: error.instancePath, keyword: error.keyword, message: error.message ?? 'Invalid tool input',
+    path: error.instancePath, keyword: error.keyword, message: error.keyword === 'oneOf' && !error.instancePath && guidance
+      ? guidance : error.message ?? 'Invalid tool input',
   })) };
 }

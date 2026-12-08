@@ -81,6 +81,22 @@ test('explicit Draft 7 and Draft 2019 tool schemas retain their own validation s
   }
 });
 
+test('a rejected choice between the forms of a tool call names the forms and the mistake', () => {
+  // Parser rounds lost their last repair call to an edit that supplied both forms.
+  const parameters = { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' },
+    line_range: { type: 'object' }, new_text: { type: 'string' } },
+    required: ['path', 'new_text'], oneOf: [{ required: ['line_range'] }, { required: ['old_text'] }] };
+  const definition = tool({ parameters });
+  const messages = args => toolInputRejection(definition, call(args))?.errors.map(error => error.message).sort();
+  assert.deepEqual(messages({ path: 'solution.py', new_text: 'x', line_range: {}, old_text: 'y' }),
+    ['Supply only one form: line_range or old_text.']);
+  const neither = messages({ path: 'solution.py', start_line: 3, end_line: 4 });
+  assert.ok(neither.includes('Supply one form: line_range or old_text.'));
+  assert.ok(neither.includes("must have required property 'new_text'"));
+  assert.ok(!neither.includes('must match exactly one schema in oneOf'));
+  assert.equal(toolInputRejection(definition, call({ path: 'solution.py', new_text: 'x', old_text: 'y' })), null);
+});
+
 test('Draft 4 and Draft 6 retain exclusive bounds, ignore later keywords and ignore ref siblings', () => {
   const fourth = tool({ parameters: { $schema: 'https://json-schema.org/draft-04/schema#', type: 'object', properties: {
     amount: { type: 'number', minimum: 1, exclusiveMinimum: true, const: 99 },

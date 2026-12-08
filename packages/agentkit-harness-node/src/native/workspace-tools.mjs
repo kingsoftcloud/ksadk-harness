@@ -1678,7 +1678,7 @@ export function workspaceToolDefinitions() {
       },
       required: ['files'], additionalProperties: false,
     }, { readOnly: false, concurrentSafe: false, contextRole: 'none', permissions: ['workspace:write'], timeoutMs: 60000 }),
-    def('edit_workspace_file', 'After reading the file, prefer line_range for a multiline replacement. Supply the inclusive start_line and end_line and the source_sha256 from the read, plus new_text for that range. For an exact snippet, supply old_text and new_text. Do not batch an edit with its prerequisite read or write.', {
+    def('edit_workspace_file', 'After reading the file, prefer line_range for a multiline replacement: supply path, the inclusive start_line and end_line and the source_sha256 from the read, and new_text for that range. For an exact snippet, supply path, old_text and new_text instead. Use one form or the other, not both. Do not batch an edit with its prerequisite read or write.', {
       type: 'object',
       properties: {
         path: { type: 'string' },

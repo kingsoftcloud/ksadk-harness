@@ -158,6 +158,10 @@ export interface HostVerificationBinding {
   executorTarget?: string;
   executorInitialEvidence?: 'declared-scope/v1';
   workspaceScopePath?: string;
+  /** The user's trailing delivery and command declarations, bound once at the engine entry.
+   * Runs stored before this binding existed are parsed from their goal instead. */
+  workspaceReceiptDelivery?: boolean;
+  acceptanceCommand?: string | null;
 }
 export interface TaskContract {
   objective: string; revision: string; constraints: string[]; acceptance: AcceptanceItem[];

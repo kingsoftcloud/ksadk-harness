@@ -289,6 +289,46 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
     payload: { callId: call.callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
+/** The source a repair of the current revision needs: a file this Run edited that the failed
+ * check locates, else the file of its latest committed edit. Evidence alone never widens the choice. */
+function failedRepairSourcePath(snapshot: RunSnapshot): string | undefined {
+  for (const check of snapshot.verification?.checks ?? []) {
+    if (check.status !== 'failed' || typeof check.safeSummary !== 'string') continue;
+    for (const [, path] of check.safeSummary.matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
+      if (namedRepairTarget(snapshot, path)) return path;
+    }
+  }
+  for (let index = snapshot.messages.length - 1; index > 0; index--) {
+    const receipt = snapshot.messages[index]!;
+    if (receipt.role !== 'tool' || receipt.history || !receipt.callId || receipt.toolOutcome && receipt.toolOutcome !== 'ok') continue;
+    const call = snapshot.messages[index - 1]!.toolCalls?.find(item => item.callId === receipt.callId);
+    if (call && workspaceFileMutation(call.name) && namedRepairTarget(snapshot, call.arguments?.path)) return call.arguments.path;
+  }
+  return undefined;
+}
+
+/** Once per failed revision, read the related source for the takeover model before it repairs. */
+function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (snapshot.phase !== 'preparing_context' || active?.budgetRunId !== snapshot.runId || toolErrorStreakExhausted(snapshot)
+    || policies.forRun(config).review.reviewPending(snapshot) || modelRoom(snapshot, config) <= 0 || toolRoom(snapshot, config) <= 0
+    || !workspaceReceiptRepairPending(snapshot, config)) return null;
+  const path = failedRepairSourcePath(snapshot);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  if (!path || !reader) return null;
+  const callId = 'takeover-failure-source-' + digest([snapshot.runId, snapshot.goalRevision, snapshot.workspaceRevision, path]).slice(0, 24);
+  if (snapshot.context.takeoverFailureSource === callId
+    || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
+  const call = focusedSourceCall(reader, callId, path, 24_000);
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    context: { ...snapshot.context, takeoverFailureSource: callId },
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.takeover_failure_source_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
 function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, readLimitChars?: number): ToolCall {
   const call: ToolCall = { callId, name: reader.name, arguments: { path } };
   const properties = reader.parameters.properties;
@@ -698,6 +738,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         [{ kind: 'run.paused', payload: { reason: deadlineAcceptance } }]);
     }
     const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
+      ?? planTakeoverFailureSource(snapshot, config, policies, digest)
       ?? planBalancedRecoverySource(snapshot, config, policies);
     if (recoverySource) return recoverySource;
     if (capabilities.context && (snapshot.preparedContext === null || snapshot.context.preparedCursor !== cursor)) {

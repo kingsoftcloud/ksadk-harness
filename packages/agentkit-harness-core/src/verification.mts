@@ -22,11 +22,44 @@ export function candidateWorkspaceContinuity(candidate: CompletionCandidate, obs
 
 const workspaceCommandVerifier = 'engine.workspace-command-receipt';
 const declaredCommand = /^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`\r\n]{1,1024})`[。.]?$/i;
+const receiptDelivery = /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i;
 const standaloneCommand = /^(?:Run[ \t]+|运行[ \t]*)`((?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)`[。.]?$/i;
+const codeFence = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const indentedCode = /^(?: {4}|\t)/;
+
+export interface WorkspaceReceiptDeclaration { delivery: boolean; command: string | null; single: boolean; }
+
+/** The declarations that end the user's goal: one acceptance command, optionally preceded by the
+ * delivery line. Only lines outside code fences and indented code count, so an example in the
+ * body, a fenced block left open, or a quoted line is never a declaration. Blank lines between
+ * the two declarations are ignored. */
+export function declaredWorkspaceReceipt(goal: string): WorkspaceReceiptDeclaration {
+  const lines = goal.trimEnd().split(/\r\n|\r|\n/), fenced = new Set<number>();
+  let fence: string | undefined;
+  lines.forEach((line, index) => {
+    const marker = codeFence.exec(line);
+    if (fence === undefined) {
+      if (!marker) return;
+      fence = marker[1]!;
+    } else if (marker && marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && !marker[2]!.trim()) fence = undefined;
+    fenced.add(index);
+  });
+  const trailing: string[] = [];
+  for (let index = lines.length - 1; index >= 0 && trailing.length < 2; index--) {
+    // A fenced or indented line ends the declarations; an empty line only separates them.
+    if (fenced.has(index) || indentedCode.test(lines[index]!)) break;
+    if (lines[index]!.trim()) trailing.push(lines[index]!.trim());
+  }
+  const command = declaredCommand.exec(trailing[0] ?? '')?.[1]?.trim() || null;
+  // Two command lines declare two commands, which a single receipt cannot verify.
+  const single = command !== null && !declaredCommand.test(trailing[1] ?? '');
+  // Delivery is requested only together with a well-formed command to verify it.
+  return { command, single, delivery: command !== null && receiptDelivery.test(trailing[1] ?? '') };
+}
 
 /** Exact command the routed lead's native command dispatcher admits at the workspace root. */
 export function routedLeadCommand(goal: string): string | undefined {
-  return goal.trimEnd().split(/\r?\n/).at(-1)?.match(/^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`]+)`[。.]?$/i)?.[1];
+  return declaredWorkspaceReceipt(goal).command ?? undefined;
 }
 
 function executorWorkspaceCommand(config: RunConfiguration): string | null {
@@ -50,10 +83,14 @@ export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunCon
     || required[0]!.verifierVersion !== binding.verifierVersion || required[0]!.verificationMethod !== 'deterministic') return null;
   const executorCommand = executorWorkspaceCommand(config);
   if (executorCommand) return executorCommand;
-  const lines = snapshot.goal.trim().split(/\r?\n/);
-  const command = binding.verifierVersion === '2' && lines.length === 1 ? standaloneCommand.exec(lines[0]!)
-    : binding.verifierVersion === '1' && !declaredCommand.test(lines.at(-2)?.trim() ?? '') ? declaredCommand.exec(lines.at(-1)!.trim()) : null;
-  return command?.[1]?.trim() || null;
+  // The declaration bound at the engine entry wins. Only Runs stored without one are read from their goal.
+  if (binding.acceptanceCommand !== undefined) return binding.acceptanceCommand;
+  if (binding.verifierVersion !== '1') {
+    return binding.verifierVersion === '2' && !/[\r\n]/.test(snapshot.goal.trim())
+      ? standaloneCommand.exec(snapshot.goal.trim())?.[1]?.trim() || null : null;
+  }
+  const declared = declaredWorkspaceReceipt(snapshot.goal);
+  return declared.single ? declared.command : null;
 }
 
 export function deadlineAcceptanceReason(snapshot: RunSnapshot): string | null {
@@ -148,13 +185,14 @@ export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfigura
 
 /** A passing checkpoint may close a workspace delivery when we already know
  * which result to deliver. A test receipt alone does not establish a required
- * model answer, undeclared artifacts, or external work. */
+ * model answer, undeclared artifacts, or external work. The delivery bound at
+ * the engine entry is read first; a Run stored without it keeps its own declarations. */
 export function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
-  const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
-  return config.contract.constraints.length === 0 && config.contract.finalSubmissionSchema === null
-    && config.contract.finalOutputFormat === 'text'
-    && (executorWorkspaceCommand(config) !== null
-      || /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine));
+  if (config.contract.constraints.length || config.contract.finalSubmissionSchema !== null
+    || config.contract.finalOutputFormat !== 'text') return false;
+  const bound = config.hostVerification?.workspaceReceiptDelivery;
+  return executorWorkspaceCommand(config) !== null
+    || (bound === undefined ? declaredWorkspaceReceipt(snapshot.goal).delivery : bound);
 }
 
 export function boundWorkspaceReceiptDelivery(snapshot: RunSnapshot, config: RunConfiguration): boolean {

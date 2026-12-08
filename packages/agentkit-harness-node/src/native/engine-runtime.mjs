@@ -9,7 +9,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
-  currentWorkspaceCheckNeedsRepair, routedLeadCommand, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
+  currentWorkspaceCheckNeedsRepair, declaredWorkspaceReceipt, routedLeadCommand, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
 
 /** Control tools the kernel adds while a Run executes, beyond those listed in its configuration. */
 const KERNEL_TOOL_NAMES = [FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL];
@@ -792,6 +792,13 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       if (runtimeTools.some(tool => tool.name === 'run_command')) verification.evidenceTools = ['run_command'];
       const scopePath = ['1', '2'].includes(verification.verifierVersion) && declaredWorkspaceScopePath(objective);
       if (scopePath) verification.workspaceScopePath = scopePath;
+      // Bind the user's own trailing declarations once, with the Run. The Host cannot supply them,
+      // and later model output, examples and quoted blocks in the goal never change them.
+      if (verification.verifierVersion === '1') {
+        const declared = declaredWorkspaceReceipt(objective);
+        verification.workspaceReceiptDelivery = declared.delivery;
+        verification.acceptanceCommand = declared.single ? declared.command : null;
+      }
     }
     const effectBound = hosted.some(tool => tool.hostEffectProtocol === ENGINE_HOST_EFFECT);
     const scopedCallbacks = contextSources.length || hooks.definitions.length || effectBound || !!verification;

@@ -398,10 +398,15 @@ function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, po
   digest: (value: unknown) => string): CommitBatch | null {
   const route = snapshot.executionRoutingTakeover, active = route?.active;
   if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
-    || route.pending || !active.compactionDigest || snapshot.context.takeoverSourceRead !== active.compactionDigest
-    || active.startedModelCalls !== snapshot.usage.modelCalls || toolErrorStreakExhausted(snapshot)
-    || toolRoom(snapshot, config) <= 0 || policies.forRun(config).review.reviewPending(snapshot)) return null;
-  const path = currentScopedRepairPath(snapshot, config);
+    || route.pending || !active.compactionDigest
+    || active.startedModelCalls !== snapshot.usage.modelCalls) return null;
+  // The opening has shown the file to repair: read for the first request, or read as the source of
+  // the failure when the output of the check located it only afterwards.
+  const opened = snapshot.context.takeoverSourceRead === active.compactionDigest
+    || typeof snapshot.context.takeoverFailureSource === 'string';
+  if (!opened || toolErrorStreakExhausted(snapshot) || toolRoom(snapshot, config) <= 0
+    || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const path = failedRepairSourcePath(snapshot, config) ?? currentScopedRepairPath(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   const ceiling = active.limits?.maxInputTokens;

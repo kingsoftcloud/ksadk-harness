@@ -178,6 +178,15 @@ test('the first request of a takeover model opens with the check of the current 
   assert.equal(events.filter(event => event.kind === 'verification.command_scheduled').length, 2);
 });
 
+test('the files the Run read whole follow the file that the retained output of the check located', async t => {
+  // On the parity checkpoint the preview of the check locates nothing to repair. The host reads the
+  // retained output, then the file the traceback names; the other files the Run read come after it.
+  const { result, effects } = await opening(t, { cut: true, support: [['fixture.json', '{"case": 2}']] });
+  assert.deepEqual(effects.slice(0, 4), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
+    'read_workspace_file:evalbench/evaluate.py', 'read_workspace_file:fixture.json']);
+  assert.equal(result.outcome, 'verified');
+});
+
 test('a failure receipt of the current revision is reused at the opening instead of running the check again', async t => {
   const { result, effects, checked, requests } = await opening(t, { checkedBefore: true, receipt: receiptOf('v1') });
   assert.deepEqual(effects.slice(0, 2), ['read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);

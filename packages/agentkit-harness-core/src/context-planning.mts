@@ -511,7 +511,7 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   for (const group of groups) {
     const calls = messages[group[0]!]!.toolCalls;
     if (!calls?.length) continue;
-    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId))) supplied.push(group);
+    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|failure-output|repair-source)-/.test(call.callId))) supplied.push(group);
     for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
     if (command && group.slice(1).some(index => failedCheckReceipt(messages[index]!,
       calls.find(call => call.callId === messages[index]!.callId), command, snapshot.workspaceRevision))) evidence.push(group);

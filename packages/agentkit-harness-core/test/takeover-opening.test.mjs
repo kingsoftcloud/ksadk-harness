@@ -12,7 +12,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
-async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1 }) {
+async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -32,11 +32,21 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       platform: 'linux', date: '2026-12-09', commandCwd: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app', commandBackend: 'local_process',
       environmentNames: [], supportsImages: false } },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
-      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false })),
+      // The reader of what a command retained; the preview of a long output stops before its end.
+      tool({ name: 'read_command_output', parameters: { type: 'object', properties: { task_id: { type: 'string' },
+        stdout_cursor: { type: 'integer' }, stderr_cursor: { type: 'integer' }, max_bytes: { type: 'integer' } }, required: ['task_id'] } })],
   });
   // The receipt preview of a long path may cut its start.
   const stdout = output ?? (edited ? '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)'
     : preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)');
+  // A preview that stops inside the path of the failing frame, and the output the command retained.
+  const taskId = 'a'.repeat(64);
+  // The cursors of a retained output count bytes; the fixture keeps to ASCII so they equal characters.
+  const retained = 'FAILED the public shard runs (234.9ms)\nFAILED tests:\ntest at smoke.test.cjs:34:1\n'
+    + 'Error: File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n    return [by_id[example["id"]] for example in batch]\n'
+    + 'KeyError: \'public-support-geo\'\n';
+  const cutPreview = cut ? retained.slice(0, retained.indexOf('evaluate.py", line')) : null;
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
     status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
     evidenceRefs: ['check-' + revision] }];
@@ -88,7 +98,15 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
           callId: 'takeover-edit', arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] };
       } },
       tools: { async execute({ call }) {
-        effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command));
+        effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
+        if (call.name === 'read_command_output') {
+          assert.ok(cut && call.arguments.task_id === taskId && call.arguments.max_bytes === 4096);
+          // The read resumes where the frame of the preview begins, so nothing is missed and little is repeated.
+          assert.equal(call.arguments.stdout_cursor, cutPreview.lastIndexOf('File "'));
+          return { status: 'ok', content: { ok: true, task_id: taskId, status: 'completed', exit_code: 1,
+            stdout: retained.slice(call.arguments.stdout_cursor, call.arguments.stdout_cursor + call.arguments.max_bytes), stderr: '',
+            stdout_cursor: call.arguments.stdout_cursor, stderr_cursor: 0, evidence_incomplete: false, output_may_be_truncated: true } };
+        }
         if (call.name === 'read_workspace_file') return { status: 'ok', content: { ok: true, path: call.arguments.path,
           content: call.arguments.path === 'smoke.test.cjs' ? source.smoke : source.module, partial: false, truncated: false } };
         if (call.name === 'edit_workspace_file') { edits++;
@@ -97,7 +115,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         const revision = 'v' + (1 + edits);
         checked.push(revision);
         return { status: 'ok', content: { command, exit_code: revision === 'v' + (1 + passAfter) ? 0 : 1, backend: 'sandbox/local_process',
-          evidence_incomplete: false, stdout } };
+          evidence_incomplete: false, stdout,
+          ...(cut && revision === 'v1' ? { task_id: taskId, output_preview: { stdout_receipt_bytes: retained.length }, stdout: cutPreview } : {}) } };
       } },
       verification: { async verify(request) {
         const revision = 'v' + (1 + edits);
@@ -202,4 +221,18 @@ test('a file the takeover model changed since the opening read is read again for
   assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js',
     'run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js', 'run_command:' + command]);
   assert.equal(result.outcome, 'verified');
+});
+
+test('a traceback that the preview of the failed check cuts inside its first frame is located from the retained output', async t => {
+  // The preview stops inside the path of the failing frame, so it names no line to repair. The rest
+  // of the output is read once from what the command retained, and the implementation is opened.
+  const { result, effects } = await opening(t, { cut: true });
+  assert.deepEqual(effects.slice(0, 4), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
+    'read_workspace_file:evalbench/evaluate.py', 'edit_workspace_file:module.js']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a failed check whose preview already locates the file to repair reads no further output', async t => {
+  const { effects } = await opening(t, {});
+  assert.ok(!effects.some(effect => effect.startsWith('read_command_output:')));
 });

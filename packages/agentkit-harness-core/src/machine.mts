@@ -371,6 +371,12 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
     locate(text.slice(0, 30_000));
   };
   for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
   for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
     const message = snapshot.messages[index]!;
     if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
@@ -443,6 +449,51 @@ function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfigurati
     context: { ...snapshot.context, takeoverFailureSource: callId },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
   [{ kind: 'routing.takeover_failure_source_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
+/** Bytes of a text, as the cursors of a command's retained output count them. */
+function outputBytes(text: string): number {
+  let bytes = 0;
+  for (const character of text) { const code = character.codePointAt(0)!; bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4; }
+  return bytes;
+}
+
+/** The preview of a failed check can stop inside the frame of a traceback that names the failing
+ * line. When the preview locates no file to repair, the rest of that output is read once from what
+ * the command retained, so the failure is located from what the command wrote. */
+function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
+    || policies.forRun(config).review.reviewPending(snapshot) || toolRoom(snapshot, config) <= 0
+    || !workspaceReceiptRepairPending(snapshot, config)
+    || failureLocatedPaths(snapshot, config).some(path => !testSourcePath(path))) return null;
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_command_output' && tool.readOnly);
+  if (!command || !reader) return null;
+  for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    let receipt: { command?: unknown; stdout?: unknown; task_id?: unknown; output_preview?: unknown } | null = null;
+    try { const raw = JSON.parse(message.content); receipt = raw?.status === 'ok' ? raw.content : raw; } catch { return null; }
+    if (receipt?.command !== command || !receipt.output_preview || typeof receipt.task_id !== 'string'
+      || typeof receipt.stdout !== 'string') return null;
+    const callId = 'takeover-failure-output-' + digest([snapshot.runId, snapshot.workspaceRevision, command]).slice(0, 24);
+    if (snapshot.messages.some(item => item.toolCalls?.some(call => call.callId === callId))) return null;
+    const properties = reader.parameters.properties;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Object.hasOwn(properties, 'max_bytes')) return null;
+    // The read resumes where the last frame of the preview begins, or a little before its end.
+    const frame = receipt.stdout.lastIndexOf('File "');
+    const from = frame < 0 ? Math.max(0, outputBytes(receipt.stdout) - 256) : outputBytes(receipt.stdout.slice(0, frame));
+    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 4096,
+      ...(Object.hasOwn(properties, 'stderr_cursor') ? { stderr_cursor: 0 } : {}) } };
+    if (toolInputRejection(reader, call)) return null;
+    return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+      messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+      [{ kind: 'routing.takeover_failure_output_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+  }
+  return null;
 }
 
 function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, readLimitChars?: number): ToolCall {
@@ -871,6 +922,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     }
     const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
       ?? planTakeoverSourceTail(snapshot, config, policies, digest)
+      ?? planTakeoverFailureOutput(snapshot, config, policies, digest)
       ?? planTakeoverFailureSource(snapshot, config, policies, digest)
       ?? planBalancedRecoverySource(snapshot, config, policies);
     if (recoverySource) return recoverySource;

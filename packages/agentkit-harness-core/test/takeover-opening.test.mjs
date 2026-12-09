@@ -26,9 +26,9 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
     limits: { maxWallMs: 720_000, finalizationReserveWallMs: 30_000, maxModelCalls: 32, maxRepairs: 3 },
     // The source model used its allowance on refused commands before the handover.
     ...(exhausted ? { toolErrorRecoveryModelCalls: 10 } : {}),
-    modelSurface: { contract: 'bound-model-surface/v1', environment: { workspaceRoot: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app',
-      cwd: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app',
-      platform: 'linux', date: '2026-12-09', commandCwd: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app', commandBackend: 'local_process',
+    modelSurface: { contract: 'bound-model-surface/v1', environment: { workspaceRoot: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app',
+      cwd: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app',
+      platform: 'linux', date: '2026-12-09', commandCwd: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app', commandBackend: 'local_process',
       environmentNames: [], supportsImages: false } },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],

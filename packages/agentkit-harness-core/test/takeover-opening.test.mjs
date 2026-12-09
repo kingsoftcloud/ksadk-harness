@@ -12,7 +12,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
-async function opening(t, { checkedBefore, receipt, exhausted }) {
+async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command },
@@ -26,13 +26,15 @@ async function opening(t, { checkedBefore, receipt, exhausted }) {
     limits: { maxWallMs: 720_000, finalizationReserveWallMs: 30_000, maxModelCalls: 32, maxRepairs: 3 },
     // The source model used its allowance on refused commands before the handover.
     ...(exhausted ? { toolErrorRecoveryModelCalls: 10 } : {}),
-    modelSurface: { contract: 'bound-model-surface/v1', environment: { workspaceRoot: '/tasks/app', cwd: '/tasks/app',
-      platform: 'linux', date: '2026-12-09', commandCwd: '/tasks/app', commandBackend: 'local_process',
+    modelSurface: { contract: 'bound-model-surface/v1', environment: { workspaceRoot: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app',
+      cwd: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app',
+      platform: 'linux', date: '2026-12-09', commandCwd: preview ? '/users/u/.codex/worktrees/area-dec06/bench/task/app' : '/tasks/app', commandBackend: 'local_process',
       environmentNames: [], supportsImages: false } },
     tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
   });
-  const stdout = '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)';
+  // The receipt preview of a long path may cut its start.
+  const stdout = preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)';
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
     status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
     evidenceRefs: ['check-' + revision] }];
@@ -158,4 +160,10 @@ test('a streak of refused commands does not stop the host reading the failure so
   assert.deepEqual(effects.slice(0, 2), ['read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);
   assert.deepEqual(checked, ['v2']);
   assert.equal(result.outcome, 'verified');
+});
+
+test('a failure that names its file by a path whose start the receipt preview cut still locates that file', async t => {
+  // The preview kept "…ea-dec06/bench/task/app/smoke.test.cjs:167" of a path below the task directory.
+  const { effects } = await opening(t, { preview: '✖ test_eval_parity failed\n    at ea-dec06/bench/task/app/smoke.test.cjs:167:18)' });
+  assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);
 });

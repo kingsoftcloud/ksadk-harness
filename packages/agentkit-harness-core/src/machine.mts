@@ -349,10 +349,12 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
     for (const match of text.slice(0, 30_000).matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
       const parts = match[1]!.split('/');
       let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
-      // The longest prefix that names the task directory leaves the exact workspace path.
-      for (let cut = parts.length - 1; cut > 0; cut--) {
-        const head = parts.slice(0, cut).join('/');
-        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(cut).join('/'); break; }
+      // The longest run of segments that ends the task directory leaves the exact workspace path. A
+      // receipt preview may cut the start of an absolute path, so the run need not start the path.
+      let longest = 0;
+      for (let size = parts.length - 1; size > 0 && !longest; size--) for (let start = 0; start + size < parts.length; start++) {
+        const head = parts.slice(start, start + size).join('/');
+        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(start + size).join('/'); longest = size; break; }
       }
       if (path && !paths.includes(path)) paths.push(path);
     }

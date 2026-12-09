@@ -32,7 +32,7 @@ import { canonical, currentDeliveryManifest, FINAL_SUBMISSION_TOOL, isApprovalDe
   validateModelFailure } from '@kingsoftcloud/agentkit-harness-core';
 import { publicErrorMessage } from '@kingsoftcloud/agentkit-harness-core/error-presentation';
 import { createEngineRuntime, engineApprovalSubject, ENGINE_APPROVAL_CONTRACT, ENGINE_EXECUTION_POLICY,
-  ENGINE_INPUT_IMAGES, studioRouteMindGateway } from './engine-runtime.mjs';
+  ENGINE_INPUT_IMAGES, studioRouteMindAuto, studioRouteMindBalanced } from './engine-runtime.mjs';
 import { ENGINE_VIEW_CONTRACT } from './engine-view-store.mjs';
 import { ENGINE_TOOL_POLICY } from './engine-tool-policy.mjs';
 import { ENGINE_CONTEXT } from './engine-context.mjs';
@@ -461,7 +461,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
           context: params.services?.context === ENGINE_CONTEXT,
           hooks: params.services?.hooks === ENGINE_HOOKS,
           verification: params.services?.verification === ENGINE_VERIFICATION,
-          routingAdvisor: !observeOnly && params.services?.routingAdvisor === ROUTING_ADVISOR,
+          routingAdvisor: !observeOnly && params.services?.routingAdvisor === ROUTING_ADVISOR && studioRouteMindAuto(startup.model),
           toolEffects: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT,
           toolReceipts: detachOnShutdown && params.services?.toolEffects === ENGINE_HOST_EFFECT
             && params.services?.toolReceipts === TOOL_RECEIPT_OBSERVATION_CONTRACT,
@@ -471,13 +471,14 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
         routingAdvisor: {
           enabled: () => host?.services?.routingAdvisor === true,
           select: (runId, evidence, signal) => callHost('host/routingAdvisor', { runId, phase: 'select',
-            evidence: { failedEdits: evidence.failedEdits } }, 1800, signal),
+            evidence: { failedEdits: evidence.failedEdits, priorConsultations: evidence.priorConsultations,
+              priorAdvisorModelId: evidence.priorAdvisorModelId } }, 1800, signal),
           consult: ({ signal, ...request }) => callHost('host/routingAdvisor',
             { ...request, phase: 'consult' }, 28000, signal),
         },
         routingTakeover: {
-          returnsToDefault: () => startup.model.protocol === 'openai-chat' && startup.model.name === 'auto'
-            && studioRouteMindGateway(startup.model.baseUrl),
+          returnsToDefault: () => host?.services?.routingAdvisor === true && studioRouteMindAuto(startup.model),
+          returnsAfterCutoff: () => host?.services?.routingAdvisor === true && studioRouteMindBalanced(startup.model),
           enabled: () => host?.services?.routingAdvisor === true,
           select: (runId, evidence, signal, envelope) => callHost('host/routingAdvisor', { runId, phase: 'takeover',
             envelope: { ...envelope, explicitOutputTokens: startup.model.requestOutputTokens ?? null },
@@ -486,6 +487,7 @@ export async function serveEngine({ input, output, log = () => {}, startup, env 
               pureCutoffsWithoutProgress: evidence.pureCutoffsWithoutProgress } }, 4500, signal),
         },
         commandSandbox: startup.commandSandbox, keepRecentTokens: startup.keepRecentTokens, onStream: captureModelDisplay,
+        continuityFramePlacement: startup.continuityFramePlacement, boundedRetirement: startup.boundedRetirement,
         ...(env.AGENTKIT_ENGINE_TIMINGS === '1' ? { onTiming: sample => log('native-timing ' + JSON.stringify(sample)) } : {}),
         subAgents: studioChildRoles ? roles : detachOnShutdown ? startup.subAgents : undefined,
         defaultChildRoles: studioChildRoles,
@@ -761,6 +763,13 @@ export function engineStartupFromArgs(argv, env) {
   const keepRecentTokens = recent === undefined ? undefined : Number(recent);
   if (recent !== undefined && (!/^\d+$/.test(recent) || !Number.isSafeInteger(keepRecentTokens)))
     throw new Error('AGENTKIT_ENGINE_KEEP_RECENT_TOKENS must be a non-negative safe integer');
+  // Two request-assembly switches stay off unless the Host names their only admitted value.
+  const switched = (name, admitted) => {
+    if (env[name] !== undefined && env[name] !== admitted) throw new Error(`${name} must be ${admitted}`);
+    return env[name];
+  };
+  const continuityFramePlacement = switched('AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT', 'after-history/v1');
+  const boundedRetirement = switched('AGENTKIT_ENGINE_BOUNDED_RETIREMENT', 'keep-until-overflow/v1');
   const approval = values.approval ?? 'deny';
   if (!['allow', 'deny'].includes(approval)) throw new Error('--approval must be allow or deny');
   let subAgents;
@@ -788,6 +797,8 @@ export function engineStartupFromArgs(argv, env) {
     subAgents, ...(summaryModel ? { summaryModel } : {}),
     ...(env.AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT === undefined ? {} : { summaryReasoningEffort: env.AGENTKIT_ENGINE_SUMMARY_REASONING_EFFORT }),
     ...(keepRecentTokens === undefined ? {} : { keepRecentTokens }),
+    ...(continuityFramePlacement === undefined ? {} : { continuityFramePlacement }),
+    ...(boundedRetirement === undefined ? {} : { boundedRetirement }),
     ...(env.AGENTKIT_ENGINE_STUDIO_CHILD_ROLES === '1' ? { studioChildRoles: true } : {}),
     sessionId: values.session ?? 'engine-session', approval, approvalTimeoutMs: number('AGENTKIT_ENGINE_APPROVAL_TIMEOUT_MS') ?? 600000,
     scope: { tenantId: values.tenant ?? 'local', workspaceId: 'local', userId: values.user ?? 'local-user', agentId: values.agent ?? 'engine' },

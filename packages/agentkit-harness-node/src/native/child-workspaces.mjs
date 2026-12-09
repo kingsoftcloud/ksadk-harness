@@ -37,6 +37,7 @@ import {
   renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { buildDiff } from './workspace-editing.mjs';
 
 import { publishWorkspaceBytes, sha256, isInside, realpathExisting } from './workspace-paths.mjs';
 import { acquireWorkspaceMutationLock } from './workspace-mutation-lock.mjs';
@@ -45,6 +46,7 @@ export const CHILD_FILE_WORKSPACE_VERSION = 'native-child-files/v1';
 export const CHILD_FILE_PUBLICATION_VERSION = 'native-child-publication/v1';
 export const IGNORED_PATH_PARTS = new Set(['.git', '.agentkit', '.harness-tools', '.artifacts']);
 export const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_REVIEW_SOURCE_BYTES = 128 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/u;
 const REVISION_RE = /^sha256:[0-9a-f]{64}$/u;
 
@@ -193,7 +195,7 @@ function entryIdentity(info) {
   return `${info.mode}|${info.size}|${info.mtimeNs}|${info.ctimeNs}|${info.ino}`;
 }
 
-function hashFile(abs, size) {
+function hashFile(abs, size, onChunk) {
   const fileHash = createHash('sha256');
   const fd = openSync(abs, 'r');
   let readBytes = 0;
@@ -204,7 +206,9 @@ function hashFile(abs, size) {
       const n = readSync(fd, buf, 0, Math.min(buf.length, remaining), null);
       if (n === 0) break;
       readBytes += n;
-      fileHash.update(buf.subarray(0, n));
+      const chunk = buf.subarray(0, n);
+      fileHash.update(chunk);
+      onChunk?.(chunk);
       remaining -= n;
     }
   } finally { closeSync(fd); }
@@ -216,14 +220,36 @@ function hashFile(abs, size) {
   return { raw, hex: raw.toString('hex'), readBytes };
 }
 
+function inspectTextPayload(root, path, expected, includeDiff) {
+  const target = join(root, path);
+  const info = lstatSync(target, { bigint: true });
+  if (!info.isFile() || info.size > BigInt(MAX_PAYLOAD_BYTES)) return null;
+  const bytes = Number(info.size);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let text = includeDiff && bytes <= MAX_REVIEW_SOURCE_BYTES ? '' : null;
+  let isText = true;
+  const { hex, readBytes } = hashFile(target, bytes, chunk => {
+    if (!isText) return;
+    const decoded = decoder.decode(chunk, { stream: true });
+    if (decoded.includes('\0')) isText = false;
+    else if (text !== null) text += decoded;
+  });
+  if (!isText || readBytes !== bytes || 'sha256:' + hex !== expected.contentDigest
+    || entryIdentity(lstatSync(target, { bigint: true })) !== entryIdentity(info)) return null;
+  const remaining = decoder.decode();
+  if (remaining.includes('\0')) return null;
+  if (text !== null) text += remaining;
+  return { bytes, digest: expected.contentDigest, text };
+}
+
 /** Read a file payload bounded by MAX_PAYLOAD_BYTES, verifying its content
  *  digest matches the expected entry. Rejects symlinks, specials, and a changed
  *  digest (the file was modified after the inventory capture). */
-function readPayload(root, rel, expected) {
+function readPayload(root, rel, expected, maxBytes = MAX_PAYLOAD_BYTES) {
   const target = join(root, rel);
   let info;
   try { info = lstatSync(target, { bigint: true }); } catch { throw new ChildWorkspaceError('child_workspace_file_changed'); }
-  if (info.isSymbolicLink() || !info.isFile()) throw new ChildWorkspaceError('child_workspace_file_changed');
+  if (info.isSymbolicLink() || !info.isFile() || info.size > BigInt(maxBytes)) throw new ChildWorkspaceError('child_workspace_file_changed');
   const fd = openSync(target, 'r');
   let value;
   try {
@@ -235,7 +261,7 @@ function readPayload(root, rel, expected) {
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       total += n;
-      if (total > MAX_PAYLOAD_BYTES) throw new ChildWorkspaceError('child_workspace_file_changed');
+      if (total > maxBytes) throw new ChildWorkspaceError('child_workspace_file_changed');
       chunks.push(Buffer.from(buf.subarray(0, n)));
     }
     value = Buffer.concat(chunks);
@@ -414,6 +440,29 @@ export class DirectoryChildWorkspaces {
         }
       },
     };
+  }
+
+  /** A sealed one-file text change is valid independently of its inline preview. */
+  inspectTextChange(workspace, path, revision, includeDiff = true) {
+    this._validateWorkspace(workspace);
+    const before = captureInventory(workspace.baseline), after = captureInventory(workspace.root);
+    if (before.revision !== workspace.baseRevision || after.revision !== revision) return null;
+    const changed = [...new Set([...Object.keys(before.entries), ...Object.keys(after.entries)])].filter(file =>
+      !before.entries[file]?.equals(after.entries[file]));
+    if (changed.length !== 1 || changed[0] !== path) return null;
+    const oldEntry = before.entries[path], newEntry = after.entries[path];
+    if (oldEntry?.kind !== 'file' || newEntry?.kind !== 'file' || oldEntry.mode !== newEntry.mode) return null;
+    const oldFile = inspectTextPayload(workspace.baseline, path, oldEntry, includeDiff);
+    const newFile = inspectTextPayload(workspace.root, path, newEntry, includeDiff);
+    if (!oldFile || !newFile) return null;
+    return { beforeBytes: oldFile.bytes, afterBytes: newFile.bytes, beforeDigest: oldFile.digest, afterDigest: newFile.digest,
+      diff: oldFile.text !== null && newFile.text !== null ? buildDiff(path, oldFile.text, newFile.text) : null };
+  }
+
+  /** Retain the existing small inline review for callers of this method. */
+  reviewTextChange(workspace, path, revision) {
+    const diff = this.inspectTextChange(workspace, path, revision)?.diff;
+    return diff && Buffer.byteLength(diff) <= 8_192 ? diff : null;
   }
 
   // ---- publication inventory -------------------------------------------------

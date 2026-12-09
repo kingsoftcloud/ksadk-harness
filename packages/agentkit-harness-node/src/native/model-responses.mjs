@@ -344,6 +344,10 @@ function toNonNegInt(value, field) {
 
 // --- buffered output projection (ports model_buffered_wire, responses branch) ---
 
+function hasEncryptedReasoning(item) {
+  return item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.trim().length > 0;
+}
+
 // Project a complete Responses output array into { finish, content, reasoning,
 // calls, refused } for both the buffered 2xx parse and the stream snapshot
 // reconcile. The output array carries message/reasoning/function_call items.
@@ -398,7 +402,8 @@ function projectResponsesOutput(payload, { status }) {
     else finish = 'incomplete';
   }
   if (refused) { finish = 'content_filter'; calls.length = 0; }
-  return { finish, content: canonical || convenience, reasoning: reasoning.join(''), calls, refused };
+  return { finish, content: canonical || convenience, reasoning: reasoning.join(''), calls, refused,
+    encryptedReasoningObserved: output.some(hasEncryptedReasoning) };
 }
 
 // Concatenate output_text/text parts of a message; a refusal part marks the
@@ -456,7 +461,8 @@ export function parseResponsesBuffered(bodyText, request, { captureReplay = fals
   const projection = projectResponsesOutput(payload, { status });
   const calls = projection.calls.map((call) => buildCall(call));
   const normalized = normalizeResponse({
-    text: projection.content, toolCalls: calls, finishReason: projection.finish, hasReasoning: Boolean(projection.reasoning.trim()),
+    text: projection.content, toolCalls: calls, finishReason: projection.finish,
+    hasReasoning: Boolean(projection.reasoning.trim()) || projection.encryptedReasoningObserved,
   });
   const result = sealResult({ normalized, reportedUsage, request, reasoning: projection.reasoning, captureReplay });
   onThinking?.(projection.reasoning);
@@ -967,7 +973,7 @@ function createWireIdentity() {
 // throw ProtocolError; finalize preserves the accumulated text/usage and
 // classifies the attempt. One terminal event (response.completed/incomplete/
 // failed/error/cancelled) seals the attempt.
-export function createResponsesStreamState(profile, budget) {
+export function createResponsesStreamState(profile, budget, observeReasoning) {
   const captureReplay = profile.providerReplayMode !== 'none';
   const emitThinking = profile.providerThinkingDisplay ?? profile.providerReplayMode !== 'none';
   const toolItems = createResponsesToolCalls(budget);
@@ -976,6 +982,7 @@ export function createResponsesStreamState(profile, budget) {
   return {
     text: '',
     reasoning: '',
+    encryptedReasoningObserved: false,
     finish: null,
     usage: null,
     refused: false,
@@ -1012,6 +1019,7 @@ export function createResponsesStreamState(profile, budget) {
       toolItems.accept(event);
       const [text, reasoning] = contentItems.accept(event);
       this.refused = this.refused || contentItems.refused;
+      if (type === 'response.output_item.done' && hasEncryptedReasoning(event.item)) this.encryptedReasoningObserved = true;
 
       if (type === 'response.completed' || type === 'response.incomplete') {
         this.handleTerminal(event, { text, reasoning }, emit);
@@ -1022,6 +1030,7 @@ export function createResponsesStreamState(profile, budget) {
       if (text) { this.text += text; emit({ kind: 'text', text }); }
       if (reasoning) {
         this.reasoning += reasoning;
+        observeReasoning?.(reasoning);
         if (emitThinking) emit({ kind: 'thinking', text: reasoning });
       }
       // Emit display-only tool argument fragments. The sealed batch in the
@@ -1077,6 +1086,7 @@ export function createResponsesStreamState(profile, budget) {
         try {
           projection = projectResponsesOutput(responsePayload, { status: this.status });
         } catch { throw new ProtocolError('invalid model frame', 'envelope_invalid'); }
+        this.encryptedReasoningObserved ||= projection.encryptedReasoningObserved;
         if (projection.refused) this.refused = true;
         if (!this.refused) {
           if (hasOutput && contentItems) {
@@ -1175,7 +1185,7 @@ export function createResponsesStreamState(profile, budget) {
       if (this.refused) { calls = []; }
       const normalized = normalizeResponse({
         text: this.text, toolCalls: malformed ? [{}] : calls,
-        finishReason: finish, hasReasoning: Boolean(reasoning.trim()),
+        finishReason: finish, hasReasoning: Boolean(reasoning.trim()) || this.encryptedReasoningObserved,
       });
       return sealModelReplay({ ...normalized, usage, usageReported }, profile, reasoning);
     },

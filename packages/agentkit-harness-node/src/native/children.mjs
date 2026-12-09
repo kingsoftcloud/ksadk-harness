@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canonical, configure, invariant, submissionOutputFormat, artifactToolDefinitions, isArtifactTool, toolDiscoveryDefinitions,
   TOOL_SEARCH, DEFERRED_TOOL_CALL, TODO_READ, TODO_WRITE, RESPOND_TO_COORDINATOR, CHILD_TASK_POLICY,
   COORDINATOR_RESPONSE_POLICY, todoToolDefinitions, coordinatorResponseDefinition,
-  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY } from '@kingsoftcloud/agentkit-harness-core';
+  CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, boundWorkspaceReceiptDelivery, explicitRepairTargets, namedRepairTarget, routedLeadCommand } from '@kingsoftcloud/agentkit-harness-core';
 import { createNativeChildOwner, CHILD_ALLOCATION_POLICY, roleAllocationDefaults } from '@kingsoftcloud/agentkit-harness-node/native/child-owner';
 import { createNativeChildResultTools } from '@kingsoftcloud/agentkit-harness-node/native/child-readers';
 import { nativeChildModelSurface } from './child-model-surface.mjs';
@@ -17,6 +17,7 @@ import { CHILD_CAPABILITY_POLICY, admitChildCapabilities } from './child-capabil
 import { createNativeWorkspaceInstructions, nativeWorkspaceInstructionTimeoutRecovery } from './workspace-instructions.mjs';
 import { nativeWorkspaceContextBinding, validateNativeWorkspaceContext } from './workspace-context.mjs';
 import { nativeInstructionTouches } from './instruction-context.mjs';
+import { ENGINE_COMMAND_VERIFIER, executorVerificationPort, observedExecutorCommand } from './engine-verification.mjs';
 
 export const STUDIO_NATIVE_CHILD_CONTRACT = 'agentkit.studio-native-children/v2';
 export const STUDIO_NATIVE_CHILD_SKILLS_CONTRACT = 'agentkit.studio-child-borrowed-skills/v1';
@@ -112,7 +113,7 @@ export function nativeChildRoles(spec = {}, { childAllocationPolicy } = {}) {
 
 /** Bind every child to a declared role and its own scoped tool state. */
 export async function createNativeChildren({ roles, scope, sessionId, store, tools, hasSkills, hasMcp, mcpBinding, skillBinding, skillInstructions, workspaceContext, instructionTimeoutRecovery,
-  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools, parentDeliveryReserve }) {
+  resolveModel, bindTools, verificationFactory, fileWorkspaces, commandResource, isClosed, onStream, detachSignal, a2aBinding, waitForChildReceipt, mediaSources = new Map(), artifactPolicy, artifactFactory, sourceReadPolicy, childTaskPolicy, childPlanPolicy, childAllocationPolicy, childCapabilityPolicy, outputRecoveryPolicy, outputRestartPolicy, approvalOutcomePolicy, conversationPresentation, toolExecutionPolicy, toolAdmissionPolicy, providerRecoveryPolicy, modelSurface, goalContractFactory = ({ goal }) => ({ objective: goal }), restrictTools, parentDeliveryReserve, inheritParentRecovery = false }) {
   if (!roles.length) return null;
   if (workspaceContext !== undefined) {
     validateNativeWorkspaceContext(workspaceContext);
@@ -124,9 +125,9 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
   invariant(toolAdmissionPolicy === undefined || toolAdmissionPolicy === 'discover-before-retry/v1', 'studio_native_child_admission_policy_invalid');
   invariant(toolExecutionPolicy === undefined || toolExecutionPolicy === 'owner-execution/v1', 'studio_native_child_execution_policy_invalid');
   invariant(providerRecoveryPolicy === undefined || ['provider-recovery/v2', 'provider-recovery/v3'].includes(providerRecoveryPolicy ?? ''), 'native_child_provider_recovery_policy_invalid');
-  invariant(outputRecoveryPolicy === undefined || ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(outputRecoveryPolicy), 'studio_native_child_output_policy_invalid');
+  invariant(outputRecoveryPolicy === undefined || ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(outputRecoveryPolicy), 'studio_native_child_output_policy_invalid');
   invariant(outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(outputRestartPolicy)
-    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(outputRecoveryPolicy), 'native_child_output_restart_policy_invalid');
+    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(outputRecoveryPolicy), 'native_child_output_restart_policy_invalid');
   invariant(approvalOutcomePolicy === undefined || approvalOutcomePolicy === 'owner-outcome/v1', 'native_child_approval_outcome_policy_invalid');
   if (conversationPresentation !== undefined) validateConversationPresentation(conversationPresentation);
   invariant(childTaskPolicy === undefined || childTaskPolicy === CHILD_TASK_POLICY, 'studio_native_child_task_policy_invalid');
@@ -182,12 +183,126 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       ...(inheritedSkills ? { skillBinding: structuredClone(skillBinding) } : {}),
       ...(inheritedMcp ? { mcpBinding: structuredClone(mcpBinding) } : {}) });
   }
+  // Existing parents retain the recovery contract in force when admitted.
+  const childRecovery = parent => inheritParentRecovery && parent.outputRecoveryPolicy === 'response-boundary/v9'
+    ? { outputRecoveryPolicy: parent.outputRecoveryPolicy, outputRestartPolicy: parent.outputRestartPolicy,
+        providerRecoveryPolicy: parent.providerRecoveryPolicy, rateLimitRetryPolicy: parent.rateLimitRetryPolicy }
+    : { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy: undefined };
   const childScope = role => ({ ...scope, agentId: `${scope.agentId}:child:${role.name}` });
   const merge = [...bindings.values()].some(binding => binding.isolatedWrite)
     ? createStudioNativeChildMerge({ scope, sessionId, store, roles, fileWorkspaces, isClosed,
       previousPublication: previousChildPublication, authorize: async () => 'allow' }) : null;
-  const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name) });
+  const readers = createNativeChildResultTools({ scope, childScopes: roles.map(childScope), store, roles: roles.map(role => role.name),
+    ...(parentDeliveryReserve ? { readWorkspacePatch } : {}) });
+  function executorVerificationBinding(parentConfig, isolated, { bindTarget = true, initialEvidence } = {}) {
+    const goal = parentConfig.contract.objective;
+    if (!isolated || !boundWorkspaceReceiptDelivery({ goal }, parentConfig)) return undefined;
+    const targets = explicitRepairTargets(goal);
+    const executorCommand = routedLeadCommand(goal);
+    if (targets.length !== 1 || !namedRepairTarget({ goal, workspaceModifiedPaths: [] }, targets[0])
+      || !executorCommand || executorCommand.trim() !== executorCommand || executorCommand.length > 1024) return undefined;
+    return { verifierRef: ENGINE_COMMAND_VERIFIER, verifierVersion: '3', evidenceTools: ['run_command'], contextSourceId: null,
+      bindingDigest: 'sha256:' + hash([parentConfig.hostVerification, executorCommand, targets[0], isolated.binding]), executorCommand,
+      ...(bindTarget ? { executorTarget: targets[0] } : {}), ...(initialEvidence ? { executorInitialEvidence: initialEvidence } : {}) };
+  }
+  function executorVerifier(parentConfig, workspace, isolated, binding, source) {
+    const target = explicitRepairTargets(parentConfig.contract.objective)[0];
+    const sourceReport = source?.snapshot.verification;
+    const previous = sourceReport?.status === 'failed' && sourceReport.workspaceRevision === source.snapshot.workspaceRevision
+      && canonical(source.configuration.hostVerification ?? null) === canonical(binding)
+      ? observedExecutorCommand(source, binding.executorCommand, isolated.root) : null;
+    const priorFailure = previous && previous.exit_code > 0 && !previous.timed_out ? previous : null;
+    return executorVerificationPort({ store, workspace, isolated, binding, priorFailure, verifyScope(path, revision) {
+      if (path !== target) return false;
+      try { return !!fileWorkspaces.files.inspectTextChange(isolated.workspace, path, revision, false); } catch { return false; }
+    } });
+  }
+  function inspectChildCheck(parent, child, path) {
+    const { snapshot, configuration } = child;
+    const { role, deliveryMode } = configuration.childOwnerBinding;
+    const run = parent.snapshot, parentConfig = parent.configuration;
+    const allowed = (run.taskContract ?? parentConfig.contract).allowedToolNames;
+    if (role !== 'routemind-executor' || deliveryMode !== 'foreground' || !['completed', 'failed'].includes(snapshot.phase)
+      || !boundWorkspaceReceiptDelivery(run, parentConfig)
+      || !parentConfig.tools.some(tool => tool.name === 'read_workspace_file' && tool.readOnly
+        && tool.approvalPolicy === undefined && !tool.hostApprovalRequired)
+      || allowed !== null && !allowed.includes('read_workspace_file')
+      || store.sessionHead(snapshot.scope, snapshot.sessionId)?.runId !== snapshot.runId
+      || run.workspaceModifiedPaths.length || !namedRepairTarget(run, path)) return null;
+    const expectedBinding = configuration.hostRecoveryBinding?.childWorkspace;
+    if (!expectedBinding) return null;
+    try {
+      const bound = fileWorkspaces.bind({ scope: snapshot.scope, sessionId: snapshot.sessionId, role: byName.get(role), existing: true, expectedBinding });
+      const receipt = observedExecutorCommand(child, routedLeadCommand(run.goal), bound.root);
+      return receipt ? { bound, receipt } : null;
+    } catch { return null; }
+  }
+  function inspectChildPatch(parent, child) {
+    const { snapshot } = child;
+    if (snapshot.workspaceModifiedPaths.length !== 1) return null;
+    const [path] = snapshot.workspaceModifiedPaths;
+    const check = inspectChildCheck(parent, child, path);
+    if (!check) return null;
+    try {
+      const change = fileWorkspaces.files.inspectTextChange(check.bound.workspace, path, snapshot.workspaceRevision);
+      return change ? { path, receipt: check.receipt, change } : null;
+    } catch { return null; }
+  }
+  function reviewChildBaseline(parent, child) {
+    const { snapshot, configuration } = child, run = parent.snapshot;
+    const binding = configuration.hostVerification;
+    if (binding?.executorInitialEvidence !== 'declared-scope/v1' || snapshot.workspaceModifiedPaths.length
+      || snapshot.workspaceObservationStatus !== 'captured' || run.workspaceObservationStatus !== 'captured'
+      || snapshot.workspaceDirtySinceCheckpoint || run.workspaceDirtySinceCheckpoint
+      || !snapshot.workspaceRevision || run.workspaceRevision !== snapshot.workspaceRevision
+      || snapshot.verification?.status !== 'failed' || snapshot.verification.workspaceRevision !== snapshot.workspaceRevision) return null;
+    const path = binding.executorTarget;
+    const check = inspectChildCheck(parent, child, path);
+    if (!check || check.bound.workspace.baseRevision !== snapshot.workspaceRevision
+      || check.receipt.exit_code === 0 || check.receipt.timed_out) return null;
+    return { path, child_check: check.receipt,
+      instruction: 'The declared check failed on the same recorded starting revision before the child made changes. '
+        + 'Use these diagnostics to guide the parent repair. Verify the changed parent workspace for delivery.' };
+  }
+  // Leave room for the child identity and acceptance receipt in the observation.
+  const inlinePatch = diff => diff && canonical(diff).length <= 6_000;
+  function reviewChild(parent, child) {
+    const patch = inspectChildPatch(parent, child);
+    if (!patch) return null;
+    const { path, receipt, change } = patch;
+    const failed = receipt.exit_code !== 0;
+    if (failed && receipt.timed_out) return { path, child_check: receipt, instruction:
+        'The declared check failed on the isolated child revision. The parent still has its own workspace. '
+        + 'Use the failure evidence to make the next scoped correction and verify the parent revision.' };
+    if (!failed && child.snapshot.phase !== 'completed') return null;
+    const review = { path, child_check: receipt, ...(failed ? { draft_only: true } : {}) };
+    const repair = 'The declared check failed on the isolated child revision. Use the draft and failed check as repair evidence. '
+      + 'Read the relevant source in the parent workspace, apply your correction with the normal workspace tools, and verify the changed revision.';
+    if (inlinePatch(change.diff)) return { ...review, diff: change.diff, instruction: failed ? repair :
+      'This is the actual isolated patch and its child check receipt. Review the patch here; reading the parent file cannot show the proposed changes. '
+      + 'Read a specific file only when this review lacks evidence you need to decide. '
+      + 'If the patch fits the task, call native_child_merge. The parent still verifies its own workspace before delivery.' };
+    const { beforeBytes, afterBytes, beforeDigest, afterDigest } = change;
+    return { ...review, patch: {
+      before_bytes: beforeBytes, after_bytes: afterBytes, before_digest: beforeDigest, after_digest: afterDigest,
+      ...(change.diff ? { diff_digest: hash(change.diff), total_chars: [...change.diff].length } : {}),
+    }, instruction: failed
+      ? (change.diff ? 'Use native_child_result to read workspace_patch for the isolated draft. ' : '') + repair
+      : (change.diff
+      ? 'Use native_child_result to read workspace_patch for the exact isolated diff before deciding whether to merge. '
+      : 'The verified file change exceeds the diff preview limit. Inspect the file after publication if it fits the task scope. ')
+      + 'The parent still verifies its own workspace before delivery.' };
+  }
+  function readWorkspacePatch(parent, child) {
+    const patch = inspectChildPatch(parent, child);
+    if (!patch?.change.diff || inlinePatch(patch.change.diff)) return null;
+    const failed = patch.receipt.exit_code !== 0;
+    if (failed ? patch.receipt.timed_out : child.snapshot.phase !== 'completed') return null;
+    return { path: patch.path, revision: patch.receipt.workspace_revision,
+      digest: hash(patch.change.diff), diff: patch.change.diff, ...(failed ? { draftOnly: true } : {}) };
+  }
   const owner = createNativeChildOwner({ scope, onStream, detachSignal, childScopes: roles.map(childScope), store, parentDeliveryReserve,
+    ...(parentDeliveryReserve ? { reviewChild, reviewChildBaseline } : {}),
     ...(childCapabilityPolicy ? { admitRequirements: args => admitChildCapabilities(
       [...bindings].map(([role, bound]) => ({ role, tools: bound.tools.map(tool => tool.name).sort() })), args.role, args.required_tools) } : {}),
     ...(childAllocationPolicy ? { childAllocationPolicy } : {}),
@@ -195,8 +310,10 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     resolveChild: async request => {
       const role = byName.get(request.role), available = bindings.get(request.role);
       invariant(role && available, 'studio_native_child_role_unbound');
-      const bound = restrictTools ? { ...available, tools: restrictTools(available.tools,
-        store.authority(request.parent.scope, request.parent.runId).configuration) } : available;
+      const parentConfig = inheritParentRecovery || restrictTools
+        ? store.authority(request.parent.scope, request.parent.runId).configuration : {};
+      const { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy } = childRecovery(parentConfig);
+      const bound = restrictTools ? { ...available, tools: restrictTools(available.tools, parentConfig) } : available;
       const args = request.call.arguments;
       const refs = args.media ?? [];
       invariant(Array.isArray(refs) && refs.length <= 20 && refs.every(ref => ref && typeof ref === 'object'
@@ -225,6 +342,21 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         existing: Boolean(source), ...(source ? { expectedBinding: source.configuration.hostRecoveryBinding?.childWorkspace } : {}) }) : null;
       invariant(!source || !bound.isolatedWrite || source.configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
+      const foreground = args.background === false || request.call.name === 'native_delegate' && args.background !== true;
+      const parent = parentDeliveryReserve && role.name === 'routemind-executor' && foreground
+        && !output && !contract.acceptance?.length && available.commandResource
+        && bound.tools.some(tool => tool.name === 'run_command') ? store.authority(request.parent.scope, request.parent.runId) : null;
+      const explicitScope = parent && /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+)/im.test(parent.snapshot.goal);
+      const sourcePatch = source && parent && explicitScope && inspectChildPatch(parent, source);
+      const resumesFailedDraft = sourcePatch && sourcePatch.receipt.exit_code > 0 && !sourcePatch.receipt.timed_out
+        && source.configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1';
+      const executorBinding = parent && (!source || resumesFailedDraft) && parent.snapshot.goal === parent.configuration.contract.objective
+        ? executorVerificationBinding(parent.configuration, isolated, {
+          initialEvidence: explicitScope && outputRecoveryPolicy === 'response-boundary/v9' ? 'declared-scope/v1' : undefined,
+        }) : undefined;
+      if (executorBinding) contract.acceptance = [{ id: 'verify-executor-workspace', required: true,
+        verifierRef: executorBinding.verifierRef, verifierVersion: executorBinding.verifierVersion,
+        verificationMethod: 'deterministic', description: 'Run the original required check on the isolated implementation.' }];
       const childContext = source ? source.configuration.hostRecoveryBinding?.workspaceContext
         : workspaceContext ? nativeWorkspaceContextBinding(isolated?.root ?? workspaceContext.workspaceRoot,
           { instructionRoots: workspaceContext.instructionSource.globalRoots }) : undefined;
@@ -240,6 +372,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
         ...(conversationPresentation ? { conversationPresentation } : {}),
         ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
         ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
         ...(childPlanPolicy ? { childPlanPolicy } : {}),
@@ -253,7 +386,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(childSkills ? { inheritedSkills: childSkills } : {}),
         ...(isolated ? { childWorkspace: isolated.binding } : {}),
         ...(executionResource ? { childExecutionResource: executionResource } : {}),
-        ...(parentOutputDigest ? { parentOutputDigest } : {}) });
+        ...(parentOutputDigest ? { parentOutputDigest } : {}),
+        ...(executorBinding ? { executorBinding } : {}) });
       const ports = bindTools({ scope: child, store, sessionId: request.childSessionId,
         expectedHostBindingDigest: hostBindingDigest,
         toolNames: gatewayToolNames(bound.tools, artifactPolicy, bound.toolDiscoveryPolicy, childTaskPolicy),
@@ -262,10 +396,12 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(bound.mcpBinding ? { mcpBinding: bound.mcpBinding } : {}),
         ...(isolated ? { workspaceRoot: isolated.root, workspaceBinding: isolated.binding } : {}),
         ...(executionResource ? { executionResource } : {}) });
-      const verification = await verificationFactory({ scope: child, sessionId: request.childSessionId,
-        ...(isolated ? { workspaceRoot: isolated.root } : {}) });
+      const verification = executorBinding ? executorVerifier(parent.configuration, ports.workspace, isolated, executorBinding, source)
+        : await verificationFactory({ scope: child, sessionId: request.childSessionId,
+          ...(isolated ? { workspaceRoot: isolated.root } : {}) });
       request.signal.throwIfAborted();
       return { scope: child, configuration: configure({ profile: bound.model.profile, contextPolicy: bound.model.contextPolicy,
+        ...(executorBinding ? { hostVerification: executorBinding } : {}),
         ...(instructionSource ? { contextSources: [instructionSource.source], inputPolicy: 'before-first-model/v1' } : {}),
         ...(modelSurface ? { modelSurface: nativeChildModelSurface(modelSurface, { workspaceRoot: isolated?.root,
           supportsImages: bound.model.supportsImages, tools: bound.tools }) } : {}),
@@ -274,6 +410,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(outputRestartPolicy ? { outputRestartPolicy } : {}),
         ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
         ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
         ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
         ...(executionResource ? { backgroundNotificationPolicy: 'completed-before-model/v1' } : {}),
@@ -285,7 +422,11 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...((media.length || originalGoal) ? { inputMessages: [{ role: 'user', kind: 'user_input',
           content: originalGoal ? originalGoal + '\n\nAssigned implementation plan:\n' + request.task : request.task,
           ...(media.length ? { media } : {}) }] } : {}),
-        instructions: [conversationPresentationInstructions(conversationPresentation), role.instructions, ...(childSkills ? [skillInstructions] : [])].filter(Boolean).join('\n\n'), contract, tools: bound.tools,
+        instructions: [conversationPresentationInstructions(conversationPresentation), role.instructions,
+          ...(executorBinding?.executorInitialEvidence === 'declared-scope/v1' ? [
+            'Use the host’s committed acceptance result for the current isolated revision. The host runs the declared acceptance check after each scoped edit. '
+            + 'Make the next source edit or read a specific file needed for it. Prefer these tools over extra shell diagnostics.',
+          ] : []), ...(childSkills ? [skillInstructions] : [])].filter(Boolean).join('\n\n'), contract, tools: bound.tools,
         modelRecoveryPolicy: bound.model.modelRecoveryPolicy ?? 'manual',
         ...(isolated || childSkills || childContext ? { hostRecoveryBinding: {
           ...(childContext ? { workspaceContext: childContext } : {}),
@@ -308,6 +449,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
     restoreChild: async ({ identity, configuration, binding }) => {
       const available = bindings.get(binding.role), role = byName.get(binding.role);
       const parent = store.load(binding.parent.scope, binding.parent.runId);
+      const { outputRecoveryPolicy, outputRestartPolicy, providerRecoveryPolicy, rateLimitRetryPolicy } = childRecovery(parent.configuration);
       const bound = available && restrictTools
         ? { ...available, tools: restrictTools(available.tools, parent.configuration) } : available;
       const call = parent.intents.find(item => item.operationKey === binding.parentOperationKey)?.payload.calls
@@ -321,6 +463,14 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         role, existing: true, expectedBinding: configuration.hostRecoveryBinding?.childWorkspace }) : null;
       invariant(!bound?.isolatedWrite || configuration.hostRecoveryBinding?.childWorkspace,
         'studio_native_child_workspace_binding_changed');
+      const executorBinding = configuration.hostVerification?.executorCommand
+        ? executorVerificationBinding(parent.configuration, isolated, {
+          bindTarget: configuration.hostVerification.executorTarget !== undefined,
+          initialEvidence: configuration.hostVerification.executorInitialEvidence,
+        }) : undefined;
+      invariant(!configuration.hostVerification?.executorCommand
+        || canonical(executorBinding ?? null) === canonical(configuration.hostVerification),
+        'studio_native_executor_verification_binding_changed');
       const childContext = configuration.hostRecoveryBinding?.workspaceContext;
       validateInstructionWorkspace(childContext, isolated, workspaceContext);
       const instructionSource = childContext ? createNativeWorkspaceInstructions(childContext,
@@ -333,12 +483,14 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
       // Reconstruct the same normalized profile, rather than comparing it to
       // the Host's deliberately partial input and rejecting every live child.
       const profile = bound && configure({ profile: bound.model.profile, contract: configuration.contract,
+        ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
         limits: { effectTimeoutMs: configuration.limits.effectTimeoutMs },
         hostBindingDigest: configuration.hostBindingDigest }).profile;
       invariant(bound && role && canonical(configuration.tools) === canonical(bound.tools)
         && configuration.outputRecoveryPolicy === outputRecoveryPolicy
         && configuration.outputRestartPolicy === outputRestartPolicy
         && configuration.approvalOutcomePolicy === approvalOutcomePolicy
+        && (configuration.rateLimitRetryPolicy ?? null) === (rateLimitRetryPolicy ?? null)
         && configuration.providerRecoveryPolicy === providerRecoveryPolicy
         && configuration.toolExecutionPolicy === toolExecutionPolicy
         && configuration.toolAdmissionPolicy === (bound.toolDiscoveryPolicy ? toolAdmissionPolicy : undefined)
@@ -365,6 +517,7 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
           ...(approvalOutcomePolicy ? { approvalOutcomePolicy } : {}),
           ...(conversationPresentation ? { conversationPresentation } : {}),
           ...(providerRecoveryPolicy ? { providerRecoveryPolicy } : {}),
+          ...(rateLimitRetryPolicy ? { rateLimitRetryPolicy } : {}),
           ...(toolExecutionPolicy ? { toolExecutionPolicy } : {}),
           ...(toolAdmissionPolicy && bound.toolDiscoveryPolicy ? { toolAdmissionPolicy } : {}),
           ...(childPlanPolicy ? { childPlanPolicy } : {}),
@@ -378,7 +531,8 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
           ...(childSkills ? { inheritedSkills: childSkills } : {}),
           ...(isolated ? { childWorkspace: isolated.binding } : {}),
           ...(executionResource ? { childExecutionResource: executionResource } : {}),
-          ...(parentOutputDigest ? { parentOutputDigest } : {}) }), 'studio_native_child_restore_binding_changed');
+          ...(parentOutputDigest ? { parentOutputDigest } : {}),
+          ...(executorBinding ? { executorBinding } : {}) }), 'studio_native_child_restore_binding_changed');
       const restoredPorts = bindTools({ scope: identity.scope, store, sessionId: identity.sessionId,
         expectedHostBindingDigest: configuration.hostBindingDigest,
         toolNames: gatewayToolNames(bound.tools, artifactPolicy, bound.toolDiscoveryPolicy, childTaskPolicy),
@@ -391,8 +545,10 @@ export async function createNativeChildren({ roles, scope, sessionId, store, too
         ...(artifactPolicy ? { artifacts: await artifactFactory(identity.scope) } : {}),
         model: bound.model.model, ...instructionPorts(instructionSource, { context: bound.model.context,
           input: restoredPorts.input, store, scope: identity.scope, sessionId: identity.sessionId, tools: bound.tools }),
-        verification: await verificationFactory({ scope: identity.scope, sessionId: identity.sessionId,
-          ...(isolated ? { workspaceRoot: isolated.root } : {}) }) };
+        verification: executorBinding ? executorVerifier(parent.configuration, restoredPorts.workspace, isolated, executorBinding,
+          binding.continuationOf ? store.load(identity.scope, binding.continuationOf) : null)
+          : await verificationFactory({ scope: identity.scope, sessionId: identity.sessionId,
+            ...(isolated ? { workspaceRoot: isolated.root } : {}) }) };
     },
   });
   return { owner, contract: STUDIO_NATIVE_CHILD_CONTRACT, roles: structuredClone(roles),

@@ -41,8 +41,8 @@ import {
   TWO_MB, resolveWorkspacePath, workspaceRelative,
 } from './workspace-paths.mjs';
 import {
-  applySingleEdit, buildDiff, changeCounts, diffLineCount, readWorkspaceText,
-  splitlines, validateReadState, validateSingleEditRequest,
+  applySingleEdit, buildDiff, changeCounts, diffLineCount, hasObservedLineRange, readWorkspaceText,
+  replaceObservedLines, splitlines, validateReadState, validateSingleEditRequest,
 } from './workspace-editing.mjs';
 import {
   WorkspaceStateStore, argumentsDigest, makeReadState, serializeReadState, deserializeReadState,
@@ -97,6 +97,8 @@ export function createNativeWorkspaceTools({
   }
   function rememberRead(state) {
     store.recordReadState(state);
+    // A read receipt must describe the lines actually returned by this tool.
+    // Persisted coverage across pages is owned by the current workspace branch.
     if (!state.partial) activeReads?.set(state.path, serializeReadState(state));
   }
   function assertCheckpointPath(target) {
@@ -340,6 +342,7 @@ export function createNativeWorkspaceTools({
     if (Number(stat.size) > TWO_MB) return { ok: false, error_message: 'file is larger than 2MB' };
     const { text, error } = readWorkspaceText(target);
     if (error) return { ...error, path };
+    const contentSha256 = sha256(Buffer.from(text, 'utf-8'));
     const lines = splitlines(text);
     const totalLines = lines.length;
     const start = Math.max(1, Number(args.start_line ?? 1));
@@ -361,11 +364,13 @@ export function createNativeWorkspaceTools({
       const rel = relativeOf(target);
       const result = budgetWorkspaceSourcePage({ ok: true, path: rel, size: Number(stat.size), size_bytes: Number(stat.size),
         mtime_ns: stat.mtimeNs, start_line: start, end_line: end, line_count: selected.length,
-        read_range: { start, end }, total_lines: totalLines, partial: start !== 1 || end !== totalLines, suggested_action: '' },
+        read_range: { start, end }, total_lines: totalLines, source_sha256: contentSha256,
+        partial: start !== 1 || end !== totalLines, suggested_action: '' },
       content, args.max_chars, sourceBudget);
-      if (result.ok && !result.artifact_only) rememberRead(makeReadState({ path: rel, mtimeNs: stat.mtimeNs,
+      if (result.ok && !result.artifact_only && (result.line_count > 0 || totalLines === 0)) rememberRead(makeReadState({ path: rel, mtimeNs: stat.mtimeNs,
         sizeBytes: Number(stat.size), startLine: start, endLine: result.end_line ?? start, totalLines, partial: result.partial,
-        canonicalPath: target, contentSha256: sha256(Buffer.from(text, 'utf-8')) }));
+        ...(result.partial && result.line_count > 0 ? { observedRanges: [[start, result.end_line]] } : {}),
+        canonicalPath: target, contentSha256 }));
       return result;
     }
     const limit = Math.max(1000, Math.min(Number(args.max_chars ?? 20000), 100000));
@@ -402,16 +407,17 @@ export function createNativeWorkspaceTools({
       if (!returnedCount) window.partial_line = start;
     }
     const rel = relativeOf(target);
-    rememberRead(makeReadState({
+    if (returnedCount > 0 || totalLines === 0) rememberRead(makeReadState({
       path: rel,
       mtimeNs: stat.mtimeNs,
       sizeBytes: Number(stat.size),
       startLine: start,
-      endLine: returnedEnd !== null ? returnedEnd : start,
+      endLine: returnedEnd,
       totalLines,
       partial,
+      ...(partial && returnedCount > 0 ? { observedRanges: [[start, returnedEnd]] } : {}),
       canonicalPath: target,
-      contentSha256: sha256(Buffer.from(text, 'utf-8')),
+      contentSha256,
     }));
     return {
       ok: true,
@@ -424,6 +430,7 @@ export function createNativeWorkspaceTools({
       line_count: returnedCount,
       read_range: returnedEnd !== null ? { start, end: returnedEnd } : null,
       total_lines: totalLines,
+      source_sha256: contentSha256,
       suggested_action: '',
       partial,
       content: visible,
@@ -436,7 +443,7 @@ export function createNativeWorkspaceTools({
   function writePrecondition(path, overwrite) {
     const target = resolvePath(path);
     const rel = relativeOf(target);
-    if (!existsSync(target)) return { target, rel, error: null, previous: '' };
+    if (!existsSync(target)) return { target, rel, error: null, previous: null };
     if (!overwrite) {
       return { target, rel, error: { ok: false, path: rel, error_type: 'file_exists', error_message: `workspace file already exists: ${path}` }, previous: '' };
     }
@@ -469,21 +476,23 @@ export function createNativeWorkspaceTools({
     const path = String(args.path ?? '');
     const content = String(args.content ?? '');
     const overwrite = args.overwrite !== false;
-    const target = resolvePath(path);
-    const createOnly = !existsSync(target);
-    const { target: t, rel, error, previous } = writePrecondition(path, overwrite);
+    const { target, rel, error, previous } = writePrecondition(path, overwrite);
     if (error) return error;
+    if (previous === content) {
+      return { ok: true, path: rel, absolute_path: target, size: Buffer.byteLength(content),
+        diff_additions: 0, diff_deletions: 0, unchanged: true };
+    }
     try {
-      publish(t, Buffer.from(content, 'utf-8'), { createOnly });
+      publish(target, Buffer.from(content, 'utf-8'), { createOnly: previous === null });
     } catch (e) {
       if (e.code === 'EEXIST') {
         return { ok: false, path: rel, error_type: 'file_exists', error_message: 'workspace file was created before publication', suggested_action: 'Read the new file before proposing an overwrite.' };
       }
       return { ok: false, path: rel, error_type: typeof e.code === 'string' && e.code.startsWith('checkpoint_') ? publicErrorCode(e, 'publish_failed') : 'publish_failed', error_message: publicErrorMessage(e) };
     }
-    const stat = statSync(t, { bigint: true });
-    refreshReadState(rel, stat, content, t);
-    return { ok: true, path: rel, absolute_path: t, size: Number(stat.size), ...changeCounts(previous, content) };
+    const stat = statSync(target, { bigint: true });
+    refreshReadState(rel, stat, content, target);
+    return { ok: true, path: rel, absolute_path: target, size: Number(stat.size), ...changeCounts(previous ?? '', content) };
   }
 
   function writeWorkspaceFiles(args) {
@@ -510,6 +519,7 @@ export function createNativeWorkspaceTools({
         size: result.size,
         diff_additions: result.diff_additions,
         diff_deletions: result.diff_deletions,
+        ...(result.unchanged ? { unchanged: true } : {}),
       });
     }
     return { ok: true, written, truncated: files.length > written.length };
@@ -517,13 +527,14 @@ export function createNativeWorkspaceTools({
 
   function editWorkspaceFile(args, { preparedEdit } = {}) {
     const path = String(args.path ?? '');
+    const byLineRange = Object.hasOwn(args, 'line_range');
     const oldText = args.old_text;
     const newText = args.new_text;
     const expectedReplacements = Number(args.expected_replacements ?? 1);
     const replaceAll = Boolean(args.replace_all);
     const target = resolvePath(path);
     const rel = relativeOf(target);
-    const requestError = preparedEdit?.emptyOldText ? null : validateSingleEditRequest(oldText, rel);
+    const requestError = preparedEdit?.emptyOldText || byLineRange ? null : validateSingleEditRequest(oldText, rel);
     if (requestError) return requestError;
     if (preparedEdit?.create) {
       // Preparation observed absence. Recheck under the mutation lock, then use
@@ -549,11 +560,22 @@ export function createNativeWorkspaceTools({
     readError = validateReadState(target, rel, { state: pinned, content: text });
     if (readError) return readError;
     if (preparedEdit && text !== preparedEdit.text) return stalePreparedEdit(rel);
-    const editResult = preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, { expectedReplacements, replaceAll, relative: rel });
-    if (!editResult.ok) return editResult;
+    const editResult = byLineRange ? replaceObservedLines(text, rel, args, pinned)
+      : preparedEdit ? preparedEdit.results[0] : applySingleEdit(text, oldText, newText, {
+        expectedReplacements, replaceAll, relative: rel, includeExactExcerpt: true,
+      });
+    if (!editResult.ok) {
+      const excerpt = editResult.exact_source;
+      if (excerpt && hasObservedLineRange(pinned, excerpt.start_line, excerpt.end_line)) return {
+        ...editResult,
+        line_range: { start_line: excerpt.start_line, end_line: excerpt.end_line, source_sha256: pinned.contentSha256 },
+        suggested_action: 'Use the returned line_range with new_text for a replacement of those exact lines. Omit old_text. The unmatched edit did not change the file.',
+      };
+      return editResult;
+    }
     const updated = String(editResult.updated);
     const diff = buildDiff(rel, text, updated);
-    const { stat: newStat, error: commitError } = commitEdit(target, rel, updated, pinned);
+    const { stat: newStat, error: commitError, unchanged } = commitEdit(target, rel, updated, pinned);
     if (commitError) return commitError;
     return {
       ok: true,
@@ -566,6 +588,7 @@ export function createNativeWorkspaceTools({
       diff_sha256: sha256(Buffer.from(diff, 'utf-8')),
       diff_line_count: diffLineCount(diff),
       ...changeCounts(text, updated),
+      ...(unchanged ? { unchanged: true } : {}),
       size: Number(newStat.size),
       mtime_ns: Number(newStat.mtimeNs),
     };
@@ -615,7 +638,7 @@ export function createNativeWorkspaceTools({
         ...(r.match_strategy ? { match_strategy: r.match_strategy, match_candidate_count: r.match_candidate_count } : {}) });
     }
     const diff = buildDiff(rel, original, updated);
-    const { stat: newStat, error: commitError } = commitEdit(target, rel, updated, pinned);
+    const { stat: newStat, error: commitError, unchanged } = commitEdit(target, rel, updated, pinned);
     if (commitError) return commitError;
     return {
       ok: true,
@@ -628,6 +651,7 @@ export function createNativeWorkspaceTools({
       diff_sha256: sha256(Buffer.from(diff, 'utf-8')),
       diff_line_count: diffLineCount(diff),
       ...changeCounts(original, updated),
+      ...(unchanged ? { unchanged: true } : {}),
       size: Number(newStat.size),
       mtime_ns: Number(newStat.mtimeNs),
     };
@@ -790,6 +814,7 @@ export function createNativeWorkspaceTools({
     if (current === null) return { stat: null, error: { ok: false, path: rel, error_message: 'workspace file read failed' } };
     const err = validateReadState(target, rel, { state: pinned, content: current });
     if (err) return { stat: null, error: err };
+    if (current === updated) return { stat: statSync(target, { bigint: true }), error: null, unchanged: true };
     try {
       publish(target, Buffer.from(updated, 'utf-8'));
     } catch (e) {
@@ -1076,13 +1101,15 @@ export function createNativeWorkspaceTools({
     if (request.definition?.workspaceEditPolicy !== undefined) {
       if (!['zcode-match/v1', 'zcode-match/v2'].includes(request.definition.workspaceEditPolicy) || !['edit_workspace_file', 'multi_edit_workspace_file'].includes(name))
         return { status: 'error', content: { code: 'invalid_workspace_edit_policy' } };
-      try {
-        preparedEdit = await prepareEdit(request, guard);
-        if (preparedEdit.error) return { status: 'error', content: preparedEdit.error };
-      } catch (error) {
-        if (signal?.aborted) return canceled();
-        return { status: 'error', content: { ok: false, error_type: error instanceof WorkspacePathError ? 'path_escape' : publicErrorCode(error, 'edit_match_failed'),
-          error_message: publicErrorMessage(error), executed: false } };
+      if (name !== 'edit_workspace_file' || !Object.hasOwn(call.arguments ?? {}, 'line_range')) {
+        try {
+          preparedEdit = await prepareEdit(request, guard);
+          if (preparedEdit.error) return { status: 'error', content: preparedEdit.error };
+        } catch (error) {
+          if (signal?.aborted) return canceled();
+          return { status: 'error', content: { ok: false, error_type: error instanceof WorkspacePathError ? 'path_escape' : publicErrorCode(error, 'edit_match_failed'),
+            error_message: publicErrorMessage(error), executed: false } };
+        }
       }
     }
     const mutations = new Set(), publications = new Map(), reads = new Map(), displayChanges = new Map(), previousDisplayChanges = activeDisplayChanges,
@@ -1237,6 +1264,34 @@ export function createNativeWorkspaceTools({
     }
   }
 
+  async function confirmReadViews({ sessionId, signal, views }) {
+    if (sessionId !== store.sessionId || !Array.isArray(views) || !views.length) return false;
+    try {
+      checkRootBoundary();
+      for (const view of views) {
+        signal?.throwIfAborted();
+        if (typeof view.path !== 'string' || typeof view.content !== 'string' || typeof view.lineNumbers !== 'boolean') return false;
+        const target = resolvePath(view.path);
+        if (relativeOf(target) !== view.path) return false;
+        const before = statSync(target, { bigint: true });
+        if (!before.isFile() || Number(before.size) > TWO_MB) return false;
+        const { text, error } = readWorkspaceText(target);
+        if (error) return false;
+        const after = statSync(target, { bigint: true });
+        if (resolvePath(view.path) !== target || before.dev !== after.dev || before.ino !== after.ino
+          || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.size !== after.size) return false;
+        const visible = splitlines(text).map((line, index) => view.lineNumbers ? `${index + 1} | ${line}` : line).join('\n');
+        if (visible !== view.content) return false;
+      }
+      checkRootBoundary();
+      signal?.throwIfAborted();
+      return true;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+  }
+
   /**
    * Compute a workspace revision by scanning the directory tree twice and
    * requiring the two captures to agree. A single scan would treat a file
@@ -1257,9 +1312,9 @@ export function createNativeWorkspaceTools({
     return 'sha256:' + captureStable(real).digest;
   }
 
-  function captureStable(real, delivery = false) {
-    const first = captureInventory(real, false, delivery);
-    const second = captureInventory(real, delivery, delivery);
+  function captureStable(real, delivery = false, scope = false) {
+    const first = captureInventory(real, false, delivery || scope);
+    const second = captureInventory(real, delivery, delivery || scope, scope);
     if (first.digest !== second.digest
       || first.entryCount !== second.entryCount
       || !entriesEqual(first.entries, second.entries)) {
@@ -1268,14 +1323,15 @@ export function createNativeWorkspaceTools({
     return second;
   }
 
-  function captureInventory(real, delivery = false, ignoreGit = false) {
+  function captureInventory(real, delivery = false, ignoreGit = false, scope = false) {
     const hash = createHash('sha256');
     hash.update('ksadk.directory-workspace/v1\0');
     const state = { entries: 0, hashedBytes: 0, list: [], byPath: Object.create(null),
-      delivery: delivery ? Object.create(null) : null, deliveryBytes: 0, ignoreGit };
+      delivery: delivery ? Object.create(null) : null, scope: scope ? Object.create(null) : null, deliveryBytes: 0, ignoreGit };
     scanDir(real, '', hash, state);
     state.list.sort();
-    return { digest: hash.digest('hex'), entryCount: state.entries, entries: state.list, byPath: state.byPath, delivery: state.delivery };
+    return { digest: hash.digest('hex'), entryCount: state.entries, entries: state.list, byPath: state.byPath,
+      delivery: state.delivery, scope: state.scope };
   }
 
   /** Compare two sorted entry-identity lists for exact equality. */
@@ -1302,10 +1358,12 @@ export function createNativeWorkspaceTools({
       // Re-stat after opening files below would race; record the pre-read identity
       // and verify it again at the end of the entry so a mid-entry change is caught.
       const before = entryIdentity(info);
+      const mode = Number(info.mode & 0o777n).toString(8);
       hash.update(`\0path\0${entryRel}`);
-      hash.update(`\0mode:${Number(info.mode & 0o777n).toString(8)}`);
+      hash.update(`\0mode:${mode}`);
       if (info.isDirectory() && !info.isSymbolicLink()) {
         hash.update('\0directory');
+        if (state.scope) state.scope[entryRel] = `directory:${mode}`;
         scanDir(real, entryRel, hash, state);
       } else if (info.isSymbolicLink()) {
         let target;
@@ -1315,6 +1373,7 @@ export function createNativeWorkspaceTools({
         if (state.hashedBytes > OBSERVE_MAX_HASHED) throw new CaptureError('capture_limit_exceeded');
         hash.update('\0symlink\0');
         hash.update(tb);
+        if (state.scope) state.scope[entryRel] = `symlink:${mode}:${createHash('sha256').update(tb).digest('hex')}`;
         state.list.push(`${entryRel}\tsymlink\t${before}`);
       } else if (info.isFile()) {
         if (state.hashedBytes + Number(info.size) > OBSERVE_MAX_HASHED) throw new CaptureError('capture_limit_exceeded');
@@ -1348,6 +1407,7 @@ export function createNativeWorkspaceTools({
         const fileDigest = fileHash.digest();
         hash.update('\0file\0');
         hash.update(fileDigest);
+        if (state.scope) state.scope[entryRel] = `file:${mode}:${fileDigest.toString('hex')}`;
         if (deliveryFile) {
           state.delivery[entryRel] = { digest: fileDigest.toString('hex') };
           if (retained && !retained.includes(0)) {
@@ -1512,7 +1572,7 @@ export function createNativeWorkspaceTools({
       check();
     }
   }
-  return { definitions, execute, observe, recordReceipt, observeReceipt, repairWorkspace, recordRepairReceipt,
+  return { definitions, execute, observe, confirmReadViews, recordReceipt, observeReceipt, repairWorkspace, recordRepairReceipt,
     pendingConversationRewind: accepted => {
       const rows = checkpoints.pendingControlRows().filter(row => row.controlBinding && row.status !== 'failed'
         && !accepted.some(marker => marker.commandId === row.controlBinding.commandId && marker.requestDigest === row.controlBinding.requestDigest));
@@ -1537,6 +1597,12 @@ export function createNativeWorkspaceTools({
       checkRootBoundary();
       return captured.delivery;
     },
+    captureScope() {
+      checkRootBoundary();
+      const { scope: entries } = captureStable(pinnedRootReal, false, true);
+      checkRootBoundary();
+      return entries;
+    },
     capture(request) {
       if (request.sessionId !== store.sessionId) throw new CaptureError('workspace_session_mismatch');
       checkRootBoundary(); const captured = captureStable(pinnedRootReal);
@@ -1551,9 +1617,10 @@ function canceled() {
 
 function extractChangedPaths(result) {
   if (Array.isArray(result.changed_paths)) return result.changed_paths;
+  if (result.unchanged === true) return [];
   if (result.path) return [result.path];
   if (result.deleted) return [result.deleted];
-  if (Array.isArray(result.written)) return result.written.map((w) => w.path).filter(Boolean);
+  if (Array.isArray(result.written)) return result.written.filter(item => item.unchanged !== true).map(item => item.path).filter(Boolean);
   return [];
 }
 
@@ -1611,16 +1678,18 @@ export function workspaceToolDefinitions() {
       },
       required: ['files'], additionalProperties: false,
     }, { readOnly: false, concurrentSafe: false, contextRole: 'none', permissions: ['workspace:write'], timeoutMs: 60000 }),
-    def('edit_workspace_file', 'Replace exact text after reading or successfully writing the file. The prior operation must complete; do not batch dependent reads/writes and edits.', {
+    def('edit_workspace_file', 'After reading the file, prefer line_range for a multiline replacement: supply path, the inclusive start_line and end_line and the source_sha256 from the read, and new_text for that range. For an exact snippet, supply path, old_text and new_text instead. Use one form or the other, not both. Do not batch an edit with its prerequisite read or write.', {
       type: 'object',
       properties: {
         path: { type: 'string' },
         old_text: { type: 'string' },
+        line_range: { type: 'object', properties: { start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 },
+          source_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } }, required: ['start_line', 'end_line', 'source_sha256'], additionalProperties: false },
         new_text: { type: 'string' },
         expected_replacements: { type: 'integer', default: 1, minimum: 1 },
         replace_all: { type: 'boolean', default: false },
       },
-      required: ['path', 'old_text', 'new_text'], additionalProperties: false,
+      required: ['path', 'new_text'], oneOf: [{ required: ['line_range'] }, { required: ['old_text'] }], additionalProperties: false,
     }, { readOnly: false, concurrentSafe: false, contextRole: 'none', permissions: ['workspace:write'], timeoutMs: 30000 }),
     def('multi_edit_workspace_file', 'Apply atomic exact edits after reading or successfully writing the file. The prior operation must complete; do not batch dependent reads/writes and edits.', {
       type: 'object',

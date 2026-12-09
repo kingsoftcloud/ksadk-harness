@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CHILD_OWNER_CONTRACT, canonical, copy, terminal } from '@kingsoftcloud/agentkit-harness-core';
+import { STUDIO_NATIVE_CHILD_WORKSPACE_BINDING } from './child-workspace-binding.mjs';
 
 const hash = value => createHash('sha256').update(canonical(value)).digest('hex');
 const same = (left, right) => canonical(left) === canonical(right);
@@ -58,12 +59,31 @@ export function loadOwnedDirectChild({ store, childScopes, parent, childRunId, r
   return null;
 }
 
+// This bound verifier only inspects committed receipts and the isolated
+// workspace. A missed deadline leaves its verdict unknown, not a tool effect
+// or unreported provider usage.
+export function isExecutorCheckpointTimeout(record, receipt, intent) {
+  const { configuration, snapshot } = record;
+  const owner = configuration.childOwnerBinding, verifier = configuration.hostVerification;
+  if (receipt.status !== 'uncertain' || receipt.result.code !== 'wall_time_hard_limit'
+    || snapshot.phase !== 'failed' || snapshot.outcome !== 'budget_exhausted' || snapshot.reason !== 'wall_time_hard_limit'
+    || snapshot.workspaceObservationStatus !== 'captured' || snapshot.candidate?.purpose !== 'checkpoint'
+    || typeof snapshot.workspaceRevision !== 'string' || snapshot.candidate.workspaceRevision !== snapshot.workspaceRevision
+    || owner?.contract !== CHILD_OWNER_CONTRACT || owner.role !== 'routemind-executor' || owner.deliveryMode !== 'foreground'
+    || configuration.hostRecoveryBinding?.childWorkspace?.contract !== STUDIO_NATIVE_CHILD_WORKSPACE_BINDING
+    || verifier?.verifierRef !== 'engine.workspace-command-receipt' || verifier.verifierVersion !== '3'
+    || verifier.contextSourceId !== null || !verifier.executorCommand) return false;
+  const claim = intent ?? record.intents.find(item => item.operationKey === receipt.operationKey);
+  return claim?.kind === 'verify' && claim.status === 'running'
+    && !!claim.payload.candidate && same(claim.payload.candidate, snapshot.candidate);
+}
+
 export function hasUnsafeChildReceipt(record) {
   const reconciled = intent => {
     const original = intent?.kind === 'tool_receipt'
       ? record.intents.find(row => row.operationKey === intent.payload.originalOperationKey) : intent;
     const call = original?.payload.calls?.[0];
-    if (original?.kind !== 'tool' || original.status !== 'running' || original.payload.calls.length !== 1
+    if (original?.kind !== 'tool' || original.status !== 'running' || original.payload.calls?.length !== 1
       || !Number.isSafeInteger(original.claimedFence) || original.claimedFence <= 0
       || record.configuration.tools.find(tool => tool.name === call.name)?.recoveryPolicy !== 'receipt-observation/v1') return false;
     if (intent.kind === 'tool_receipt' && (intent.payload.contract !== 'agentkit.tool-receipt-observation/v1'
@@ -78,10 +98,14 @@ export function hasUnsafeChildReceipt(record) {
         && ['ok', 'error'].includes(receipt.result.result?.status);
     });
   };
-  return record.receipts.some(receipt => receipt.status === 'uncertain'
-    && !(receipt.result.retryScheduled === true && ['safe-read/v1', 'workspace-observation/v1'].includes(receipt.result.recoveryPolicy))
-    && record.intents.find(intent => intent.operationKey === receipt.operationKey)?.kind !== 'model'
-    && !reconciled(record.intents.find(intent => intent.operationKey === receipt.operationKey)));
+  return record.receipts.some(receipt => {
+    if (receipt.status !== 'uncertain'
+      || receipt.result.retryScheduled === true && ['safe-read/v1', 'workspace-observation/v1'].includes(receipt.result.recoveryPolicy)) return false;
+    const intent = record.intents.find(item => item.operationKey === receipt.operationKey);
+    if (intent?.kind === 'model') return false;
+    if (isExecutorCheckpointTimeout(record, receipt, intent)) return false;
+    return !reconciled(intent);
+  });
 }
 
 /** A settled marker alone cannot authorize delivery or reuse of a Session. */

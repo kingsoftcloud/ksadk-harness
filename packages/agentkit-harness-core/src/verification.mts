@@ -1,5 +1,7 @@
-import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import type { CompletionCandidate, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult, VerificationReport, WorkspaceObservation } from './contracts.mjs';
+import { fullBudgetOutputRecovery } from './response-continuation.mjs';
 import { canonical, invariant } from './values.mjs';
+import { toolInputRejection } from './tool-input.mjs';
 import { outstandingChildCalls } from './child-budget.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import { deliveryScopeEnabled, currentDeliveryManifest } from './deliverables.mjs';
@@ -20,17 +22,75 @@ export function candidateWorkspaceContinuity(candidate: CompletionCandidate, obs
 
 const workspaceCommandVerifier = 'engine.workspace-command-receipt';
 const declaredCommand = /^(?:验收命令|Acceptance command)\s*[:：]\s*`([^`\r\n]{1,1024})`[。.]?$/i;
+const receiptDelivery = /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i;
 const standaloneCommand = /^(?:Run[ \t]+|运行[ \t]*)`((?:npm|pnpm|yarn|bun) test|node --test|python3? -m pytest)`[。.]?$/i;
+const codeFence = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const indentedCode = /^(?: {4}|\t)/;
 
-function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
+export interface WorkspaceReceiptDeclaration { delivery: boolean; command: string | null; single: boolean; }
+
+/** The declarations that end the user's goal: one acceptance command, optionally preceded by the
+ * delivery line. Only lines outside code fences and indented code count, so an example in the
+ * body, a fenced block left open, or a quoted line is never a declaration. Blank lines between
+ * the two declarations are ignored. */
+export function declaredWorkspaceReceipt(goal: string): WorkspaceReceiptDeclaration {
+  const lines = goal.trimEnd().split(/\r\n|\r|\n/), fenced = new Set<number>();
+  let fence: string | undefined;
+  lines.forEach((line, index) => {
+    const marker = codeFence.exec(line);
+    if (fence === undefined) {
+      if (!marker) return;
+      fence = marker[1]!;
+    } else if (marker && marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && !marker[2]!.trim()) fence = undefined;
+    fenced.add(index);
+  });
+  const trailing: string[] = [];
+  for (let index = lines.length - 1; index >= 0 && trailing.length < 2; index--) {
+    // A fenced or indented line ends the declarations; an empty line only separates them.
+    if (fenced.has(index) || indentedCode.test(lines[index]!)) break;
+    if (lines[index]!.trim()) trailing.push(lines[index]!.trim());
+  }
+  const command = declaredCommand.exec(trailing[0] ?? '')?.[1]?.trim() || null;
+  // Two command lines declare two commands, which a single receipt cannot verify.
+  const single = command !== null && !declaredCommand.test(trailing[1] ?? '');
+  // Delivery is requested only together with a well-formed command to verify it.
+  return { command, single, delivery: command !== null && receiptDelivery.test(trailing[1] ?? '') };
+}
+
+/** Exact command the routed lead's native command dispatcher admits at the workspace root. */
+export function routedLeadCommand(goal: string): string | undefined {
+  return declaredWorkspaceReceipt(goal).command ?? undefined;
+}
+
+function executorWorkspaceCommand(config: RunConfiguration): string | null {
+  const owner = config.childOwnerBinding, verifier = config.hostVerification;
+  return owner?.role === 'routemind-executor' && owner.deliveryMode === 'foreground'
+    && verifier?.verifierRef === workspaceCommandVerifier && verifier.verifierVersion === '3'
+    ? verifier.executorCommand ?? null : null;
+}
+
+export function workspaceRepairTarget(config: RunConfiguration): string | undefined {
+  const verifier = config.hostVerification;
+  if (!config.childOwnerBinding) return verifier?.workspaceScopePath;
+  return executorWorkspaceCommand(config) && verifier?.executorInitialEvidence === 'declared-scope/v1'
+    ? verifier.executorTarget : undefined;
+}
+
+export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunConfiguration): string | null {
   const binding = config.hostVerification, required = config.contract.acceptance.filter(check => check.required);
   if (binding?.verifierRef !== workspaceCommandVerifier || binding.contextSourceId !== null
     || required.length !== 1 || required[0]!.verifierRef !== binding.verifierRef
     || required[0]!.verifierVersion !== binding.verifierVersion || required[0]!.verificationMethod !== 'deterministic') return null;
-  const lines = snapshot.goal.trim().split(/\r?\n/);
-  const command = binding.verifierVersion === '2' && lines.length === 1 ? standaloneCommand.exec(lines[0]!)
-    : binding.verifierVersion === '1' && !declaredCommand.test(lines.at(-2)?.trim() ?? '') ? declaredCommand.exec(lines.at(-1)!.trim()) : null;
-  return command?.[1]?.trim() || null;
+  const executorCommand = executorWorkspaceCommand(config);
+  if (executorCommand) return executorCommand;
+  // The declaration bound at the engine entry wins. Only Runs stored without one are read from their goal.
+  if (binding.acceptanceCommand !== undefined) return binding.acceptanceCommand;
+  if (binding.verifierVersion !== '1') {
+    return binding.verifierVersion === '2' && !/[\r\n]/.test(snapshot.goal.trim())
+      ? standaloneCommand.exec(snapshot.goal.trim())?.[1]?.trim() || null : null;
+  }
+  const declared = declaredWorkspaceReceipt(snapshot.goal);
+  return declared.single ? declared.command : null;
 }
 
 export function deadlineAcceptanceReason(snapshot: RunSnapshot): string | null {
@@ -47,17 +107,71 @@ export function handoffToDeadlineAcceptance(snapshot: RunSnapshot, config: RunCo
     context: { ...(changes.context ?? snapshot.context), deadlineAcceptance: { goalRevision: snapshot.goalRevision, reason: changes.reason! } } };
 }
 
-export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string): ToolCall | null {
+function acceptanceTiming(snapshot: RunSnapshot, commandDigest: string) {
+  const timing = snapshot.context.workspaceAcceptanceTiming;
+  return timing && typeof timing === 'object' && !Array.isArray(timing)
+    && timing.goalRevision === snapshot.goalRevision && timing.commandDigest === commandDigest
+    && typeof timing.maxElapsedMs === 'number' && typeof timing.lastWorkspaceRevision === 'string'
+    && typeof timing.comparableRevisions === 'number'
+    ? { maxElapsedMs: timing.maxElapsedMs, lastWorkspaceRevision: timing.lastWorkspaceRevision,
+      comparableRevisions: timing.comparableRevisions } : null;
+}
+
+/** Learn the duration only from a settled foreground command at the nominated workspace revision. */
+export function observeAcceptanceTiming(snapshot: RunSnapshot, config: RunConfiguration, changes: Partial<RunSnapshot>,
+  calls: ToolCall[], results: ToolResult[], elapsedMs: number, digest: (value: unknown) => string): void {
+  if (config.limits.maxWallMs === null || config.limits.finalizationReserveWallMs <= 0 || calls.length !== 1
+    || !Number.isFinite(elapsedMs) || elapsedMs <= 0 || !workspaceReceiptDeliveryRequested(snapshot, config)) return;
+  const [call] = calls, [result] = results;
+  if (!call || call.name !== 'run_command' || call.arguments.background || call.arguments.env
+    || call.arguments.sandbox_permissions || call.arguments.timeout != null
+    || call.arguments.cwd != null && call.arguments.cwd !== '.') return;
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || call.arguments.command !== command || result?.status !== 'ok') return;
+  const { content, workspaceChangeObservation: observation } = result;
+  if (!content || typeof content !== 'object' || Array.isArray(content) || content.backend !== 'sandbox/local_process'
+    || content.command !== command || content.evidence_incomplete !== false || !Number.isSafeInteger(content.exit_code)
+    || !(content.status === 'completed' || content.status === 'failed' && content.exit_code !== 0)
+    || observation?.status !== 'captured' || !snapshot.workspaceRevision || observation.revision !== snapshot.workspaceRevision
+    || result.workspaceChangedPaths?.length !== 0) return;
+  const commandDigest = digest(command), previous = acceptanceTiming(snapshot, commandDigest);
+  const comparableRevisions = previous && (previous.comparableRevisions >= 2 || previous.lastWorkspaceRevision !== observation.revision) ? 2 : 1;
+  changes.context = { ...(changes.context ?? snapshot.context), workspaceAcceptanceTiming: { goalRevision: snapshot.goalRevision,
+    commandDigest, comparableRevisions, lastWorkspaceRevision: observation.revision,
+    maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs) } };
+}
+
+/** The declared command to run for a revision whose required check has no receipt. A report
+ * left by a repeated final answer already names the current revision, so that command can
+ * be run before any checkpoint of the revision exists. */
+export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string,
+  repeatedFinalAnswer = false): ToolCall | null {
   const command = workspaceAcceptanceCommand(snapshot, config), report = snapshot.verification;
+  const tool = config.tools.find(tool => tool.name === 'run_command');
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
-    || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision || snapshot.workspaceDirtySinceCheckpoint
+    || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision
+    || !repeatedFinalAnswer && snapshot.workspaceDirtySinceCheckpoint
     || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
       && check.evidenceRefs?.length)
-    || !config.tools.some(tool => tool.name === 'run_command')
+    || !tool
     || config.contract.allowedToolNames !== null && !config.contract.allowedToolNames.includes('run_command')) return null;
-  const callId = 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
+  const callId = workspaceAcceptanceCallId(snapshot, command, digest);
   if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
-  return { callId, name: 'run_command', arguments: { command } };
+  const acceptance = { callId, name: 'run_command', arguments: { command } };
+  const reserve = config.limits.finalizationReserveWallMs;
+  if (config.limits.maxWallMs === null || reserve <= 0 || tool.workspaceChangePolicy !== 'observed-command/v1') return acceptance;
+  const timing = acceptanceTiming(snapshot, digest(command));
+  if (!timing || timing.comparableRevisions < 2) return acceptance;
+  // Keep room for the supervisor to settle the process and for the model to use the failed receipt.
+  const timeout = Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
+  if (config.limits.maxWallMs - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
+  const bounded = { ...acceptance, arguments: { command, timeout } };
+  return toolInputRejection(tool, bounded) ? acceptance : bounded;
+}
+
+export function workspaceAcceptanceCallId(snapshot: Pick<RunSnapshot, 'goalRevision' | 'workspaceRevision'>,
+  command: string, digest: (value: unknown) => string): string {
+  return 'acceptance-' + digest([snapshot.goalRevision, snapshot.workspaceRevision, command]).slice(0, 32);
 }
 
 export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfiguration): string | null {
@@ -76,19 +190,45 @@ export function commandOnlyFinalText(snapshot: RunSnapshot, config: RunConfigura
 
 /** A passing checkpoint may close a workspace delivery when we already know
  * which result to deliver. A test receipt alone does not establish a required
- * model answer, undeclared artifacts, or external work. */
-function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
-  const deliveryLine = snapshot.goal.trim().split(/\r?\n/).at(-2)?.trim() ?? '';
-  return config.contract.constraints.length === 0 && config.contract.finalSubmissionSchema === null
-    && config.contract.finalOutputFormat === 'text'
-    && /^(?:交付方式[：:]\s*以工作区和验收回执交付|Delivery:\s*workspace and acceptance receipt)[。.]?$/i.test(deliveryLine);
+ * model answer, undeclared artifacts, or external work. The delivery bound at
+ * the engine entry is read first; a Run stored without it keeps its own declarations. */
+export function workspaceReceiptDeliveryRequested(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  if (config.contract.constraints.length || config.contract.finalSubmissionSchema !== null
+    || config.contract.finalOutputFormat !== 'text') return false;
+  const bound = config.hostVerification?.workspaceReceiptDelivery;
+  return executorWorkspaceCommand(config) !== null
+    || (bound === undefined ? declaredWorkspaceReceipt(snapshot.goal).delivery : bound);
+}
+
+export function boundWorkspaceReceiptDelivery(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return workspaceReceiptDeliveryRequested(snapshot, config) && workspaceAcceptanceCommand(snapshot, config) !== null;
 }
 
 /** Explicit receipt delivery can use the final available model call to repair
  * the workspace. A fresh independently verified receipt still gates delivery. */
 export function workspaceReceiptRepairPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return workspaceReceiptDeliveryRequested(snapshot, config) && currentWorkspaceCheckNeedsRepair(snapshot, config);
+}
+
+export function canRequestReasoningRepair(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+    && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length && workspaceReceiptRepairPending(snapshot, config)
+    && tools.some(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+}
+
+export function shouldReviewReasoningRepair(snapshot: RunSnapshot, config: RunConfiguration, tools: ToolDefinition[]): boolean {
+  const evidence = snapshot.executionRoutingEvidence;
+  const failure = evidence?.failure;
+  return snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision
+    && snapshot.context.reasoningRepairReviewedGoalRevision !== snapshot.goalRevision
+    && evidence?.goalRevision === snapshot.goalRevision && !!failure
+    && failure.workspaceRevision === snapshot.workspaceRevision && failure.failedEdits >= 2
+    && canRequestReasoningRepair(snapshot, config, tools);
+}
+
+export function currentWorkspaceCheckNeedsRepair(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const report = snapshot.verification;
-  return !!workspaceAcceptanceCommand(snapshot, config) && workspaceReceiptDeliveryRequested(snapshot, config)
+  return !!workspaceAcceptanceCommand(snapshot, config)
     && snapshot.workspaceRevision !== null && snapshot.checkpointWorkspaceRevision === snapshot.workspaceRevision
     && report?.workspaceDependency === 'required' && report.workspaceRevision === snapshot.workspaceRevision
     && report.contractRevision === config.contract.revision && snapshot.repairs < config.limits.maxRepairs
@@ -189,20 +329,29 @@ export function checkpointCandidate(snapshot: RunSnapshot, config: RunConfigurat
 export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguration): Partial<RunSnapshot> {
   invariant(snapshot.candidate?.purpose === 'checkpoint' && snapshot.verification, 'checkpoint_report_missing');
   const checks = snapshot.verification.checks;
-  const required = config?.outputRecoveryPolicy === 'response-boundary/v8'
+  const required = config && fullBudgetOutputRecovery(config)
     ? config.contract.acceptance.filter(check => check.required) : [];
   const verified = required.length > 0 && snapshot.verification.status === 'passed'
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
+  const context = { ...snapshot.context };
+  if (verified) delete context.reasoningRepairGoalRevision;
+  if (verified && reasoningPhasePassed(snapshot)) delete context.reasoningOffGoalRevision;
+  const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
+  const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
+    ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
+    : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
+    ...(verified && (snapshot.context.reasoningRepairGoalRevision !== undefined
+      || snapshot.context.reasoningOffGoalRevision !== undefined) ? { context } : {}),
     ...(snapshot.providerRetryNotBefore === undefined ? {} : { retryNotBefore: Math.max(snapshot.retryNotBefore, snapshot.providerRetryNotBefore) }),
     checkpointWorkspaceRevision: snapshot.workspaceRevision, checkpointWebMutationToolCall: snapshot.lastWebMutationToolCall,
     workspaceDirtySinceCheckpoint: false,
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
       instruction: verified
         ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
-        : config && workspaceReceiptRepairPending({ ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision }, config)
-          ? 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.'
+        : config && workspaceReceiptRepairPending(checkpoint, config)
+          ? repairInstruction
           : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
       ...(verified ? { passed: required.map(item => item.id) } : {}),
       contractRevision: snapshot.verification.contractRevision,
@@ -234,6 +383,18 @@ export function sealCandidate(candidate: CompletionCandidate, snapshot: RunSnaps
   } };
 }
 
+/** Only a pass on the workspace revision in front of the model ends the repair phase without thinking. */
+export function reasoningPhasePassed(snapshot: Pick<RunSnapshot, 'context' | 'workspaceRevision' | 'verification'>): boolean {
+  return snapshot.context.reasoningOffGoalRevision !== undefined && snapshot.verification?.status === 'passed'
+    && snapshot.verification.workspaceRevision === snapshot.workspaceRevision;
+}
+
+/** The repair phase without thinking has ended; every other context field is kept. */
+export function endReasoningPhase(context: RunSnapshot['context']): RunSnapshot['context'] {
+  const { reasoningOffGoalRevision: _ended, ...rest } = context;
+  return rest;
+}
+
 /** Only a pinned required check with host-owned evidence can qualify completion. */
 export function reduceVerification(snapshot: RunSnapshot, report: VerificationReport, config: RunConfiguration,
   digest: (value: unknown) => string = canonical, policies = new NativePolicyRegistry()): Partial<RunSnapshot> {
@@ -245,6 +406,9 @@ export function reduceVerification(snapshot: RunSnapshot, report: VerificationRe
     pendingIntent: null, phase: 'finalizing', verification: report, outcome,
     verificationToolCalls: reportBound ? snapshot.usage.toolCalls : null,
     reason: snapshot.candidate?.purpose === 'checkpoint' ? `checkpoint_${reason}` : reason,
+    // A pass on the workspace in front of the model ends the repair phase without thinking.
+    ...(outcome === 'verified' && reasoningPhasePassed({ ...snapshot, verification: report })
+      ? { context: endReasoningPhase(snapshot.context) } : {}),
     ...policies.forRun(config).review.scheduleDeliveryReview({ ...snapshot, verification: report,
       verificationToolCalls: reportBound ? snapshot.usage.toolCalls : null }, config, reason, digest),
   });

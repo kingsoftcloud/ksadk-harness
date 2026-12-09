@@ -116,6 +116,11 @@ export function createNativeModelPort({
       const combined = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
       let overallTimer = null;
       const overallMs = Number(request.profile?.requestTimeoutMs);
+      const headersMs = request.responseHeadersTimeoutMs;
+      const headersTimer = Number.isSafeInteger(headersMs) && headersMs > 0 && headersMs <= 0x7fffffff
+        && (!(overallMs > 0) || headersMs < overallMs)
+        ? setTimeout(() => internal.abort(new IdleTimeout()), headersMs) : null;
+      headersTimer?.unref?.();
       if (Number.isFinite(overallMs) && overallMs > 0) {
         overallTimer = setTimeout(() => internal.abort(new IdleTimeout()), overallMs);
         overallTimer.unref?.();
@@ -138,6 +143,8 @@ export function createNativeModelPort({
         if (request.signal?.aborted) throw error;
         if (internal.signal.aborted) return withFailure(retryableResult('request_timeout'), binding, 'headers', 'stream_timeout');
         return withFailure(retryableResult(sanitizeFailureKind(error, 'network_error')), binding, 'headers', 'transport_error');
+      } finally {
+        clearTimer(headersTimer);
       }
 
       // 4. Dispatch. The overall timer stays armed through body reads so a
@@ -161,12 +168,14 @@ export function createNativeModelPort({
           observation.phase('stream');
           const idlePolicy = request.profile.streaming !== false && request.profile.streamTimeoutPolicy === 'idle/v1';
           if (idlePolicy) { clearTimer(overallTimer); overallTimer = null; }
-          return await streamResponse(response, request, binding, emitEvent, internal, {
+          const result = await streamResponse(response, request, binding, emitEvent, internal, {
             ...streamBounds, idleTimeoutMs: idlePolicy && overallMs > 0 ? Math.min(idleTimeout, overallMs) : idleTimeout,
           }, observation);
+          return withScopedThinkingEvidence(result, request, binding, built);
         }
         observation.phase('buffered');
-        return await bufferedResponse(response, request, binding, maxBytes, emitEvent, observation);
+        const result = await bufferedResponse(response, request, binding, maxBytes, emitEvent, observation);
+        return withScopedThinkingEvidence(result, request, binding, built);
       } catch (error) {
         if (request.signal?.aborted) throw error;
         if (error instanceof IdleTimeout || internal.signal.aborted) {
@@ -184,15 +193,20 @@ export function createNativeModelPort({
   });
 }
 
+function withScopedThinkingEvidence(result, request, binding, built) {
+  if (!request.scopedActionRetry || request.profile.thinkingMode !== undefined || request.profile.scopedDraftActionPolicy
+    || request.routingModel || binding.protocol !== 'openai-chat'
+    || result.kind !== 'output_limit' || result.textCommitVersion !== 'provider-finished-text/v1'
+    || !(result.reasoningOutputObserved === 'provider-thinking/v1'
+      || result.usageReported === true && result.usage.reasoningTokens > 0)
+    || JSON.parse(built.body).thinking?.type !== 'disabled') return result;
+  return { ...result, scopedThinkingOffIneffective: true };
+}
+
 async function streamResponse(response, request, binding, emit, internal, streamBounds, observation) {
   const profile = request.profile;
   const idlePolicy = profile.streaming !== false && profile.streamTimeoutPolicy === 'idle/v1';
   const budget = createModelStreamBudget(streamBounds.maxOutputBytes, streamBounds.maxBytes ?? MAX_TOOL_ARGUMENT_BYTES);
-  const state = binding.protocol === 'anthropic-messages'
-    ? createAnthropicStreamState(profile, budget)
-    : binding.protocol === 'openai-responses'
-      ? createResponsesStreamState(profile, budget)
-      : createOpenAIStreamTurn(profile, binding, budget);
   // Idle silence aborts the fetch via the internal controller so the pending
   // body read rejects cleanly instead of leaving an orphaned read to cancel.
   const abort = (reason) => internal.abort(reason);
@@ -203,21 +217,33 @@ async function streamResponse(response, request, binding, emit, internal, stream
   let visibleOutput = false;
   let sinceCheck = 0;
   let repetition = false;
+  const window = request.reasoningOnlyWindowMs;
+  const reasoningDeadline = Number.isSafeInteger(window) && window > 0 ? performance.now() + window : Infinity;
+  let reasoningWindowElapsed = false;
+  const observeReasoning = text => {
+    if (reasoning === null) return;
+    if (reasoningDeadline !== Infinity && text.trim() && performance.now() >= reasoningDeadline) reasoningWindowElapsed = true;
+    reasoning = (reasoning + text).slice(-1024);
+    sinceCheck += text.length;
+    if (reasoning.length === 1024 && sinceCheck >= 128) {
+      sinceCheck = 0;
+      if (!reasoning.trim()) return;
+      for (let size = 1; size <= 64; size++) {
+        if (reasoning.slice(size) !== reasoning.slice(0, -size)) continue;
+        repetition = true;
+        break;
+      }
+    }
+  };
+  const state = binding.protocol === 'anthropic-messages'
+    ? createAnthropicStreamState(profile, budget, observeReasoning)
+    : binding.protocol === 'openai-responses'
+      ? createResponsesStreamState(profile, budget, observeReasoning)
+      : createOpenAIStreamTurn(profile, binding, budget, observeReasoning);
   const observe = event => {
     if ((event.kind === 'text' && event.text.trim()) || event.kind === 'tool_delta') {
-      visibleOutput = true; reasoning = null;
-    }
-    if (reasoning !== null && event.kind === 'thinking' && event.text) {
-      reasoning = (reasoning + event.text).slice(-1024);
-      sinceCheck += event.text.length;
-      if (reasoning.length === 1024 && sinceCheck >= 128) {
-        sinceCheck = 0;
-        for (let size = 1; size <= 64; size++) {
-          if (reasoning.slice(size) !== reasoning.slice(0, -size)) continue;
-          repetition = true;
-          break;
-        }
-      }
+      visibleOutput = true;
+      reasoning = null;
     }
     emit(event);
   };
@@ -230,10 +256,12 @@ async function streamResponse(response, request, binding, emit, internal, stream
       frameIndex++;
       observation.frame();
       state.consume(frame, observe);
-      if (repetition && reasoning !== null && !state.done) {
-        abort(new Error('reasoning_repetition'));
+      if ((repetition || reasoningWindowElapsed) && reasoning !== null && !state.done && !state.refused) {
+        const code = repetition ? 'reasoning_repetition' : 'reasoning_window_elapsed';
+        abort(new Error(code));
         return failed({ kind: 'output_limit', text: '', toolCalls: [], usage: emptyUsage(), usageReported: false,
-          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1' }, 'reasoning_repetition');
+          textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+          reasoningOutputObserved: 'provider-thinking/v1' }, code);
       }
       if (idlePolicy) emit({ kind: 'activity', text: '' });
       if (state.done) break;
@@ -376,7 +404,7 @@ function protocolCode(error) {
 }
 function withFailure(result, binding, phase, code, fields = {}) {
   if (!['provider_terminal_error', 'provider_retryable_error', 'policy_abort', 'malformed_tool_call'].includes(result.kind)
-    && !(result.kind === 'output_limit' && ['reasoning_repetition', 'stream_frame_limit', 'stream_output_limit'].includes(code))
+    && !(result.kind === 'output_limit' && ['reasoning_repetition', 'reasoning_window_elapsed', 'stream_frame_limit', 'stream_output_limit'].includes(code))
     && !(result.kind === 'context_overflow' && fields.gateway)) return result;
   const protocol = ['openai-chat', 'openai-responses', 'anthropic-messages'].includes(binding?.protocol) ? binding.protocol : 'unknown';
   return { ...result, failureDiagnostic: { contract: fields.gateway?.rateLimitUnit ? 'model-failure-diagnostic/v5'

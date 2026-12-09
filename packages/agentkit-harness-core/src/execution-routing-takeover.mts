@@ -1,8 +1,9 @@
 import { unsettledChildren } from './child-runtime.mjs';
 import { canonical } from './values.mjs';
-import { workspaceReceiptRepairPending } from './verification.mjs';
-import type { ContextPlanningResult, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
-import type { ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
+import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
+import { reasoningOnlyCutoff } from './model-failure.mjs';
+import type { ContextPlanningResult, Message, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
+import { routingTakeoverEvidence, type ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
 
 export interface RoutingTakeoverSelection {
   modelId: string;
@@ -31,8 +32,15 @@ export function hasRoutingDeliveryTime(limits: RoutingTakeoverSelection['limits'
   return remainingMs >= limits.firstActionMs + limits.deliveryReserveMs;
 }
 
+export function returningWithinRun(snapshot: RunSnapshot): boolean {
+  const route = snapshot.executionRoutingTakeover;
+  return Boolean(route?.pending?.returnToDefault && (route.cutoffReturnAttempted || route.repairBudgetReturnAttempted));
+}
+
 export function routingConfiguration(snapshot: RunSnapshot, config: RunConfiguration): RunConfiguration {
-  const active = snapshot.executionRoutingTakeover?.active, selected = active?.limits;
+  const route = snapshot.executionRoutingTakeover;
+  const active = route?.active, selected = active?.limits;
+  if (returningWithinRun(snapshot)) return config;
   if (!selected) return config;
   const maxModelCalls = active?.budgetRunId === snapshot.runId && active.startedModelCalls !== undefined
     ? Math.min(config.limits.maxModelCalls ?? Infinity, active.startedModelCalls + selected.maxModelCalls
@@ -53,6 +61,49 @@ export function routingRateLimit(snapshot: RunSnapshot, result: ModelResult): Ro
     || result.failureDiagnostic.httpStatus !== 429 || result.text || result.toolCalls.length
     || result.usage.inputTokens || result.usage.outputTokens) return;
   return { ...state, active: { ...active, rateLimitedAttempts: (active.rateLimitedAttempts ?? 0) + 1 } };
+}
+
+function cutoffReturnWindow(snapshot: RunSnapshot, config: RunConfiguration) {
+  const state = snapshot.executionRoutingTakeover, active = state?.active;
+  const limits = active?.limits;
+  if (!state || !active || active.budgetRunId !== snapshot.runId || state.pending || state.returnRequested
+    || state.cutoffReturnAttempted || !limits?.firstActionMs || !limits.deliveryReserveMs
+    || !canRequestReasoningRepair(snapshot, config, config.tools)) return;
+  const reserve = Math.max(limits.deliveryReserveMs, config.limits.finalizationReserveWallMs);
+  return { state, active, firstActionMs: limits.firstActionMs, repairWindow: reserve + limits.firstActionMs };
+}
+
+/** Bound reasoning before the first repair while a return still leaves time to act and verify. */
+export function takeoverFirstActionMs(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number): number | undefined {
+  const window = cutoffReturnWindow(snapshot, config);
+  const startedModelCalls = window?.active.startedModelCalls;
+  if (!window || startedModelCalls === undefined || !Number.isFinite(remainingMs)) return;
+  const { active } = window;
+  const firstCall = startedModelCalls + (active.rateLimitedAttempts ?? 0) + 1;
+  // Reading the remainder of a large file does not change the failed checkpoint.
+  // Existing handoffs without a revision seal retain the first-request bound.
+  const beforeRepair = active.startingWorkspaceRevision
+    ? active.startingWorkspaceRevision === snapshot.workspaceRevision
+    : snapshot.usage.modelCalls === firstCall;
+  if (!beforeRepair) return;
+  const availableMs = remainingMs - window.repairWindow;
+  if (availableMs > window.firstActionMs) return window.firstActionMs;
+  // After the recipient has had an opportunity to act, leave room for both
+  // settling its request and returning the untouched checkpoint. Otherwise a
+  // later request can spend the entire remaining execution time on reasoning.
+  if (active.startingWorkspaceRevision && snapshot.usage.modelCalls > firstCall && availableMs >= 2)
+    return Math.floor(availableMs / 2);
+}
+
+/** Preserve a repair opportunity after a completed response with no usable action. */
+export function requestCutoffReturn(snapshot: RunSnapshot, config: RunConfiguration, result: ModelResult,
+  remainingMs: number): RoutingTakeoverState | undefined {
+  const window = cutoffReturnWindow(snapshot, config), duration = result.transportObservation?.elapsedMs;
+  if (!window || snapshot.phase !== 'preparing_context' || snapshot.reasoningStallRetry !== true
+    || duration === undefined || !reasoningOnlyCutoff(result, true)) return;
+  const { state, repairWindow } = window;
+  if (remainingMs <= repairWindow || remainingMs >= duration + repairWindow) return;
+  return { ...state, returnRequested: true, cutoffReturnAttempted: true };
 }
 
 export function grantRoutingRepair(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number, resume = false): RoutingTakeoverState | undefined {
@@ -85,12 +136,15 @@ export interface RoutingTakeoverEnvelope {
 export interface RoutingTakeoverPort {
   enabled?(runId: string): boolean;
   returnsToDefault?(): boolean;
+  returnsAfterCutoff?(): boolean;
   select(runId: string, evidence: ExecutionRoutingEvidence, signal: AbortSignal, envelope: RoutingTakeoverEnvelope): Promise<RoutingTakeoverSelection | null>;
 }
 
 export interface RoutingTakeoverState {
   evaluated: string;
   returnRequested?: true;
+  cutoffReturnAttempted?: true;
+  repairBudgetReturnAttempted?: true;
   pending?: RoutingTakeoverSelection & {
     workspaceRevision: string;
     goalRevision: number;
@@ -104,7 +158,21 @@ export interface RoutingTakeoverState {
   };
   active?: RoutingTakeoverSelection & {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
+    startingWorkspaceRevision?: string;
   };
+}
+
+/** The note that hands the next request to another model. A takeover states the workspace revision it
+ * continues on, the files changed so far and how the host opens its first request. A return to the
+ * original model keeps the instruction that model already follows. */
+export function routingHandoffNote(blocker: string, handoff: { workspaceRevision: string | null;
+  modifiedPaths: string[]; returning: boolean }): Message {
+  const { workspaceRevision, modifiedPaths, returning } = handoff;
+  return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker,
+    ...(returning ? {} : { workspaceRevision, modifiedPaths }),
+    instruction: returning
+      ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
+      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: change the related source with the edit tools, then the host checks the new revision. Read another file only when the fix cannot be written without it. Do not repeat a completed read or effect unless the workspace changed.' }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {
@@ -118,15 +186,17 @@ export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): str
 export function canRouteTakeover(snapshot: RunSnapshot): snapshot is RunSnapshot & {
   phase: 'preparing_context' | 'paused' | 'finalizing'; executionRoutingEvidence: ExecutionRoutingEvidence; workspaceRevision: string;
 } {
-  const evidence = snapshot.executionRoutingEvidence;
+  const evidence = snapshot.executionRoutingEvidence && routingTakeoverEvidence(snapshot.executionRoutingEvidence);
   const repeated = snapshot.phase === 'finalizing' && snapshot.reason === 'repeated_verification_failure'
     && evidence?.repeatedVerificationFailure === true && (evidence.failure?.failedEdits ?? 0) >= 1;
   return Boolean(evidence && evidence.goalRevision === snapshot.goalRevision
-    && (evidence.boundary === 'reasoning-cutoff' || evidence.boundary === 'verification-failure' && !!evidence.failure)
+    && (evidence.boundary === 'reasoning-cutoff'
+      || evidence.boundary === 'verification-failure' && evidence.failure?.workspaceRevision === snapshot.workspaceRevision)
     && (snapshot.phase === 'preparing_context' || snapshot.phase === 'paused' && snapshot.reason === 'output_budget_exhausted' || repeated)
     && snapshot.workspaceRevision && !snapshot.pendingIntent && !snapshot.pendingTools.length
     && !snapshot.pendingInteraction && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
     && !snapshot.executionRoutingTakeover?.active && !snapshot.executionRoutingTakeover?.pending
+    && !snapshot.executionRoutingTakeover?.cutoffReturnAttempted && !snapshot.executionRoutingTakeover?.repairBudgetReturnAttempted
     && snapshot.executionRoutingTakeover?.evaluated !== routingTakeoverIncident(evidence)
     && !snapshot.backgroundCommands.some(command => !command.notified)
     && !unsettledChildren(snapshot).length);
@@ -173,20 +243,26 @@ export function takeoverReceiptKeys(record: StoredRun): string[] | null {
   return completed.reverse().slice(-24);
 }
 
-export function completedRoutingCompaction(snapshot: RunSnapshot, plan: ContextPlanningResult,
+export function completedRoutingHandoff(snapshot: RunSnapshot, plan: ContextPlanningResult,
   digest: (value: unknown) => string): RoutingTakeoverState | null {
   const state = snapshot.executionRoutingTakeover, pending = state?.pending;
-  if (!pending || plan.action !== 'ready' || !plan.state.history?.summary?.trim()
-    || plan.state.compactions <= pending.previousCompactions
+  if (!pending || plan.action !== 'ready'
     || pending.goalRevision !== snapshot.goalRevision || pending.workspaceRevision !== snapshot.workspaceRevision) return null;
+  const checkedReturn = returningWithinRun(snapshot)
+    && plan.reason === 'routing_return_context_readmitted' && plan.admission !== null
+    && !plan.state.compaction && plan.state.compactions === pending.previousCompactions;
   const history = plan.state.history;
-  if (history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
-    || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount))) return null;
-  if (pending.returnToDefault) return { evaluated: state.evaluated };
-  if (pending.limits && (!plan.admission || history.routingInputCeiling === undefined
+  if (!checkedReturn && (!history?.summary?.trim() || plan.state.compactions <= pending.previousCompactions
+    || history.prefixCount <= (pending.previousContext?.history?.prefixCount ?? 0)
+    || history.prefixDigest !== digest(snapshot.messages.slice(0, history.prefixCount)))) return null;
+  if (pending.returnToDefault) return { evaluated: state.evaluated,
+    ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}),
+    ...(state.repairBudgetReturnAttempted ? { repairBudgetReturnAttempted: true } : {}) };
+  if (!history || pending.limits && (!plan.admission || history.routingInputCeiling === undefined
     || plan.admission.countedInputTokens > history.routingInputCeiling
     || plan.admission.countedInputTokens + 256 > pending.limits.maxInputTokens)) return null;
   return { evaluated: state.evaluated, active: { profileId: pending.profileId, modelId: pending.modelId,
+    startingWorkspaceRevision: pending.workspaceRevision,
     ...(pending.limits ? { limits: pending.limits, budgetRunId: snapshot.runId, startedModelCalls: snapshot.usage.modelCalls } : {}),
     receiptKeys: pending.receiptKeys, compactionDigest: digest(history) } };
 }
@@ -197,7 +273,9 @@ export function abortRoutingCompaction(snapshot: RunSnapshot): Partial<RunSnapsh
   const userPaused = snapshot.phase === 'paused' && snapshot.resumePhase === 'compacting' && snapshot.reason === null;
   const paused = userPaused || pending.previousPhase === 'paused';
   const finalizing = !userPaused && pending.previousPhase === 'finalizing';
-  return { pendingIntent: null, executionRoutingTakeover: { evaluated: state.evaluated, ...(state.active ? { active: state.active } : {}) },
+  return { pendingIntent: null, executionRoutingTakeover: { evaluated: state.evaluated, ...(state.active ? { active: state.active } : {}),
+      ...(state.cutoffReturnAttempted ? { cutoffReturnAttempted: true } : {}),
+      ...(state.repairBudgetReturnAttempted ? { repairBudgetReturnAttempted: true } : {}) },
     phase: paused ? 'paused' : finalizing ? 'finalizing' : 'preparing_context', resumePhase: paused ? 'preparing_context' : null,
     reason: userPaused ? snapshot.reason : paused ? 'output_budget_exhausted' : finalizing ? 'repeated_verification_failure' : null,
     outcome: finalizing ? pending.previousOutcome ?? 'unverified' : null,

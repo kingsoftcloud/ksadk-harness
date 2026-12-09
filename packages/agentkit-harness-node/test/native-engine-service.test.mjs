@@ -18,7 +18,7 @@ import { ENGINE_HOST_EFFECT, waitForHostReceipt } from '../src/native/engine-hos
 import { createEngineRuntime, engineProviderCompatibilityRule, ENGINE_EXECUTION_POLICY } from '../src/native/engine-runtime.mjs';
 import { admitProviderCompatibilityPolicy, applyProviderChatCompatibility } from '../src/native/model-provider-compat.mjs';
 import { ENGINE_VERIFICATION } from '../src/native/engine-verification.mjs';
-import { deliveryNetChanges, engineDeliveryEvidence } from '../src/native/engine-delivery-evidence.mjs';
+import { declaredWorkspaceScopePath, deliveryNetChanges, engineDeliveryEvidence } from '../src/native/engine-delivery-evidence.mjs';
 
 test('the session frame boundary accepts RPC replies and host callbacks', () => {
   const result = { jsonrpc: '2.0', id: 'reply', result: null };
@@ -27,6 +27,86 @@ test('the session frame boundary accepts RPC replies and host callbacks', () => 
   assert.deepEqual(parseEngineSessionFrame(JSON.stringify(callback)), callback);
   for (const line of ['', '{', 'null', '{"jsonrpc":"2.0","id":"reply"}'])
     assert.equal(parseEngineSessionFrame(line), null);
+});
+
+test('a passing command cannot verify delivery with a new file outside the requested scope', async t => {
+  const command = 'node --test smoke.test.cjs', checkPath = 'solution.cjs';
+  const objective = '修改范围：只改 solution.cjs，可以局部编辑或整文件写入。\n交付方式：以工作区和验收回执交付。\n验收命令：`' + command + '`';
+  assert.equal(declaredWorkspaceScopePath(objective), checkPath);
+  assert.equal(declaredWorkspaceScopePath('Only edit `src/main.js`.'), 'src/main.js');
+  assert.equal(declaredWorkspaceScopePath('Fix src/main.js.'), undefined);
+  assert.equal(declaredWorkspaceScopePath('Only edit first.js and second.js.'), undefined);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-workspace-scope-')));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  writeFileSync(join(workspace, checkPath), 'module.exports = 1;');
+  writeFileSync(join(workspace, 'smoke.test.cjs'), `
+    const assert = require('node:assert/strict');
+    const value = require('./solution.cjs');
+    if (value === 2) require('node:fs').writeFileSync('_dbg.json', '{}');
+    assert.ok(value === 2 || value === 3);
+  `);
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  let mode = 'out-of-scope', requestCount = 0, checks = 0;
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'scope-fixture', scope,
+    model: { name: 'fixture', protocol: 'openai-chat', baseUrl: 'https://model.invalid/v1', apiKey: async () => 'fixture' },
+    authorize: async () => assert.fail('Approval belongs to the Run ledger.'),
+    fetchImpl: async (_url, { body }) => {
+      const current = ++requestCount, exitsScope = mode === 'out-of-scope';
+      const final = JSON.parse(body).tools?.find(tool => tool.function.name === 'submit_final_output');
+      const action = current === 1 ? { name: 'read_workspace_file', arguments: { path: checkPath } }
+        : current === 2 ? { name: 'edit_workspace_file', arguments: { path: checkPath,
+          old_text: 'module.exports = ' + (exitsScope ? '1' : '2') + ';',
+          new_text: 'module.exports = ' + (exitsScope ? '2' : '3') + ';' } }
+        : current === 3 ? { name: 'run_command', arguments: { command } }
+        : final ? { name: final.function.name, arguments: { output: 'Done' } } : null;
+      assert.ok(current <= 4);
+      const frame = { id: 'response-' + mode + current, choices: [{ index: 0,
+        delta: action ? { tool_calls: [{ index: 0, id: 'call-' + current, type: 'function',
+          function: { name: action.name, arguments: JSON.stringify(action.arguments) } }] } : { content: 'Done' },
+        finish_reason: action ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+    callHostVerification: async input => {
+      assert.equal(input.definition.workspaceScopePath, undefined);
+      const receipt = input.evidence.calls.find(call => call.call.arguments.command === command
+        && call.content.exit_code === 0 && call.workspaceChangeObservation?.revision === input.workspaceRevision);
+      checks++;
+      return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+        status: receipt ? 'passed' : 'blocked', reason: receipt ? 'acceptance_command_passed' : 'acceptance_command_not_observed',
+        safeSummary: 'Acceptance outcome', evidenceRefs: receipt ? [receipt.eventId] : [] };
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  const verification = { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
+    verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null };
+  async function execute(runId) {
+    runtime.start({ runId, objective, hostVerification: verification, durableApprovals: true });
+    let result = await runtime.run(runId);
+    for (let index = 0; index < 3 && result.phase === 'awaiting_interaction'; index++) {
+      const approval = runtime.pendingApproval(result, runtime.load(runId).configuration);
+      assert.ok(approval.tool === 'edit_workspace_file' || approval.tool === 'run_command');
+      runtime.submit(runId, { commandId: runId + '-approve-' + index, kind: 'submit_interaction',
+        payload: { interactionId: approval.interactionId, decision: 'allow' } });
+      result = await runtime.run(runId);
+    }
+    return result;
+  }
+  const rejected = await execute('extra-file');
+  assert.equal(rejected.outcome, 'blocked', JSON.stringify({ phase: rejected.phase, reason: rejected.reason, requestCount, checks,
+    verification: rejected.verification?.reason, tools: runtime.events('extra-file', 0).filter(event => event.kind === 'tool.completed')
+      .map(({ payload }) => [payload.name, payload.status, payload.content?.code, payload.content?.exit_code]) }));
+  assert.match(rejected.verification.checks[0].safeSummary, /passed.*_dbg\.json/);
+  assert.equal(rejected.verification.reason, 'workspace_scope_changed');
+  assert.equal(readFileSync(join(workspace, '_dbg.json'), 'utf8'), '{}');
+  assert.equal((await runtime.run('extra-file')).outcome, 'blocked');
+  assert.equal(runtime.events('extra-file', 0).filter(event => event.kind === 'tool.completed'
+    && event.payload.name === 'run_command').length, 1);
+  assert.ok(checks > 0);
+
+  mode = 'already-present';
+  requestCount = 0;
+  assert.equal((await execute('within-scope')).outcome, 'verified');
+  assert.equal(readFileSync(join(workspace, '_dbg.json'), 'utf8'), '{}');
 });
 
 test('stdio can cancel a cold Run without reissuing its original Host callbacks', async t => {
@@ -1041,6 +1121,9 @@ for (const mode of ['original policy', 'custom policy', 'RouteMind leadership'])
     finally { ledger.close(); }
   };
   const firstChild = inspectChild();
+  const recovery = ({ configuration }) => [configuration.outputRecoveryPolicy, configuration.outputRestartPolicy,
+    configuration.providerRecoveryPolicy, configuration.rateLimitRetryPolicy];
+  assert.deepEqual(recovery(firstChild), ['response-boundary/v9', 'per-response/v2', 'provider-recovery/v3', 'short-exponential/v2']);
   if (leadership) {
     assert.equal(firstChild.configuration.limits.deadlineAt, deadlineAt - 10_000);
     const [brief] = firstChild.configuration.inputMessages;
@@ -1069,6 +1152,7 @@ for (const mode of ['original policy', 'custom policy', 'RouteMind leadership'])
   assert.equal((await waitFor(status => status.terminal)).phase, 'completed');
   assert.equal((await approve(second.interactionId)).status, 'duplicate');
   assert.equal(readFileSync(join(childRoot, 'child-2.txt'), 'utf8'), 'saved 2');
+  assert.deepEqual(recovery(inspectChild()), recovery(firstChild));
   assert.equal(statSync(firstFile, { bigint: true }).mtimeNs, firstStamp);
   if (leadership) assert.equal(readFileSync(join(workspace, 'child-1.txt'), 'utf8'), 'saved 1');
   else assert.equal(existsSync(join(workspace, 'child-1.txt')), false);
@@ -1167,12 +1251,14 @@ test('Studio session roles add built-ins, stay private to their session and surv
   const token = 'studio-session-roles-fixture-token';
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const custom = [{ name: 'reviewer', instructions: 'Review evidence.', tools: ['read_workspace_file'], concurrentSafe: true }];
+  const routeMindExecutor = [{ name: 'routemind-executor', instructions: 'Implement the delegated plan.',
+    tools: ['read_workspace_file'], modelProfileId: 'routemind-role:executor|fixture-executor' }];
   const catalogs = [];
   let service, origin, id = 0;
   t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true }); });
-  async function start(studioChildRoles = true) {
-    service = createEngineService({ token, startup: { studioChildRoles, workspace, stateDir, scope, approval: 'deny',
-      model: { name: 'fixture', baseUrl: 'https://example.test/v1', apiKeyEnv: 'TEST_KEY' } },
+  async function start(baseUrl = 'https://example.test/v1') {
+    service = createEngineService({ token, startup: { studioChildRoles: true, workspace, stateDir, scope, approval: 'deny',
+      model: { name: 'fixture', protocol: 'openai-chat', baseUrl, apiKeyEnv: 'TEST_KEY' } },
     env: { TEST_KEY: 'fixture-value' }, fetchImpl: async (_url, options) => {
       const body = JSON.parse(options.body);
       const role = body.tools?.find(tool => tool.function?.name === 'native_delegate')?.function.parameters.properties.role;
@@ -1222,6 +1308,25 @@ test('Studio session roles add built-ins, stay private to their session and surv
   await start();
   await initialize('custom');
   await run('custom', 'after-restart', ['explore', 'general', 'reviewer']);
+  await service.close();
+  service = undefined;
+
+  const leadUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1';
+  await start(leadUrl);
+  assert.equal((await initialize('routed', { childRoles: routeMindExecutor })).error, undefined);
+  await run('routed', 'auto-turn', ['routemind-executor']);
+  await service.close();
+  service = undefined;
+
+  await start();
+  assert.equal((await initialize('routed')).error, undefined);
+  await run('routed', 'fixed-turn', ['explore', 'general']);
+  await service.close();
+  service = undefined;
+
+  await start(leadUrl);
+  assert.equal((await initialize('routed', { childRoles: routeMindExecutor })).error, undefined);
+  await run('routed', 'return-to-auto', ['routemind-executor']);
 });
 
 test('compaction uses its admitted provider and budget while task requests use the primary binding', async t => {
@@ -1296,6 +1401,23 @@ test('explicit summary endpoint uses its own credential reference', () => {
   assert.equal(different.summaryReasoningEffort, 'low');
 });
 
+test('request-assembly switches are off unless the engine is told their admitted value', () => {
+  const primary = { AGENTKIT_ENGINE_MODEL_NAME: 'primary', AGENTKIT_ENGINE_MODEL_BASE_URL: 'https://primary.example.test/v1',
+    AGENTKIT_ENGINE_MODEL_API_KEY_ENV: 'PRIMARY_KEY' };
+  const args = ['--workspace', '.', '--state-dir', '.state'];
+  const off = engineStartupFromArgs(args, primary);
+  assert.equal(off.continuityFramePlacement, undefined);
+  assert.equal(off.boundedRetirement, undefined);
+  const on = engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT: 'after-history/v1',
+    AGENTKIT_ENGINE_BOUNDED_RETIREMENT: 'keep-until-overflow/v1' });
+  assert.equal(on.continuityFramePlacement, 'after-history/v1');
+  assert.equal(on.boundedRetirement, 'keep-until-overflow/v1');
+  assert.throws(() => engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT: 'elsewhere/v1' }),
+    /AGENTKIT_ENGINE_CONTINUITY_FRAME_PLACEMENT must be after-history\/v1/);
+  assert.throws(() => engineStartupFromArgs(args, { ...primary, AGENTKIT_ENGINE_BOUNDED_RETIREMENT: 'after-history/v1' }),
+    /AGENTKIT_ENGINE_BOUNDED_RETIREMENT must be keep-until-overflow\/v1/);
+});
+
 test('new engine Runs freeze the default recent budget and use the bound route image accounting', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'native-context-retention-'));
   const workspaceRoot = join(root, 'workspace');
@@ -1324,7 +1446,11 @@ test('new engine Runs freeze the default recent budget and use the bound route i
   assert.equal(override.profile.maxTokensPerImage, 2048);
 });
 
-test('RouteMind compacts on the original endpoint before sending a compatible request to the incoming model', async t => {
+for (const [modelName, throttleSummary] of [['auto', false], ['auto', 'repeat'], ['auto', 'beyond-window'], ['glm-5.4', false]]) test(
+  throttleSummary === 'beyond-window' ? 'RouteMind defers a summary whose Retry-After exceeds the repair window'
+    : throttleSummary ? 'RouteMind defers a repeatedly throttled takeover summary and continues on the source endpoint'
+    : modelName === 'auto' ? 'RouteMind compacts on the original endpoint before sending a compatible request to the incoming model'
+    : 'a fixed model on the same proxy recovers from truncation without consulting RouteMind', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-compaction-'));
   const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
   mkdirSync(workspace);
@@ -1332,19 +1458,27 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
   writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
   const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
   const runId = 'route-compaction';
+  let selections = 0, summaries = 0;
   const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
   const requests = [];
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
-    model: { name: 'auto', baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
-    authorize: async () => 'deny', routingTakeover: { async select(id, evidence) {
+    model: { name: modelName, baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
+    authorize: async () => 'deny', routingAdvisor: { enabled: () => modelName !== 'auto',
+      select: async () => { selections++; return null; } },
+    routingTakeover: { async select(id, evidence) {
+      selections++;
+      assert.equal(modelName, 'auto');
       assert.equal(id, runId);
       if (evidence.pureCutoffsWithoutProgress < 2) return null;
       assert.equal(evidence.pureCutoffsWithoutProgress, 2);
-      return { modelId: 'glm-5.3', profileId: 'glm-production' };
+      return { modelId: 'glm-5.3', profileId: 'glm-production', ...(throttleSummary ? { limits: {
+        contextWindow: 128000, maxInputTokens: 80000, maxOutputTokens: 128,
+        maxModelCalls: 6, firstActionMs: 1000, deliveryReserveMs: 2000,
+      } } : {}) };
     } }, fetchImpl: async (url, request) => {
       const body = JSON.parse(request.body);
-      requests.push({ url, body });
+      requests.push({ url, body, observedAt: Date.now() });
       let finish = 'stop', delta = { content: 'The verification task is finished.' }, reasoningTokens = 0;
       if (body.model === 'glm-5.3') {
         assert.match(url, /routemind-role%3Aglm-production\/v1\//);
@@ -1353,13 +1487,108 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
         assert.ok(store.events(scope, runId).some(event => event.kind === 'routing.takeover_activated'));
       } else if (!body.tools?.length) {
         assert.equal(url, baseUrl + '/chat/completions');
+        summaries++;
+        if (throttleSummary) return Response.json({ error: { code: 'rate_limit_error', message: 'Fixture throttle' } },
+          { status: 429, headers: { 'retry-after': throttleSummary === 'beyond-window' ? '60' : '1' } });
+        delta = { content: JSON.stringify({ objective: ['Summarize notes'], constraints: [], completed: [], pending: [],
+          evidence: ['Observations retained across compaction.'], failures: [], artifacts: [], nextSteps: [] }) };
+      } else if (requests.length <= 2) {
+        finish = 'tool_calls';
+        delta = { ...(throttleSummary ? { content: 'Read the file before interpreting the recorded observation. '.repeat(18) } : {}),
+          tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
+          function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
+      } else if (modelName === 'auto' && !throttleSummary || requests.length <= 4) {
+        finish = 'length';
+        reasoningTokens = 128;
+        delta = { reasoning_content: 'Working through the requested reasoning.' };
+      }
+      const frame = { id: 'fixture', choices: [{ index: 0, delta, finish_reason: finish }],
+        usage: { prompt_tokens: 100, completion_tokens: reasoningTokens || 10,
+          completion_tokens_details: { reasoning_tokens: reasoningTokens } } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  runtime.start({ runId, objective: 'Read the recorded observations and report a summary.',
+    ...(throttleSummary === 'beyond-window' ? { executionPolicy: {
+      contract: 'agentkit.engine-execution-policy/v1', strategy: 'direct', maxWallMs: 30_000, maxToolCalls: null, maxModelCalls: null,
+    } } : {}) });
+  assert.equal(runtime.load(runId).configuration.profile.scopedDraftActionPolicy,
+    modelName === 'auto' ? 'required-tool/v1' : undefined);
+  const snapshot = await runtime.run(runId);
+  assert.equal(snapshot.phase, throttleSummary === 'beyond-window' ? 'paused' : 'completed',
+    JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
+  if (modelName !== 'auto') {
+    assert.ok(requests.length >= 5);
+    assert.ok(requests.every(({url, body}) => body.model === modelName && url === baseUrl + '/chat/completions'));
+    assert.ok(!snapshot.executionRoutingTakeover?.active);
+    assert.equal(selections, 0);
+    return;
+  }
+  if (throttleSummary) {
+    const events = store.events(scope, runId);
+    const deferrals = events.filter(event => event.kind === 'routing.takeover_deferred' && event.payload.reason === 'summary_rate_limited');
+    assert.equal(deferrals.length, 1);
+    const expectedAttempts = throttleSummary === 'beyond-window' ? 1 : 2;
+    assert.equal(deferrals[0].payload.attempt, expectedAttempts);
+    assert.equal(summaries, expectedAttempts);
+    assert.ok(requests.every(({ url }) => url === baseUrl + '/chat/completions'));
+    if (throttleSummary === 'beyond-window') {
+      assert.equal(snapshot.reason, 'provider_unavailable');
+      assert.equal(snapshot.providerRetryNotBefore, deferrals[0].payload.retryAt);
+      assert.ok(!requests.at(-1).body.tools?.length);
+    } else assert.ok(requests.at(-1).observedAt >= deferrals[0].payload.retryAt);
+    assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'read_workspace_file').length, 2);
+    assert.equal(snapshot.executionRoutingTakeover.active, undefined);
+    assert.equal(snapshot.executionRoutingTakeover.pending, undefined);
+    return;
+  }
+  assert.equal(snapshot.executionRoutingTakeover.active.modelId, 'glm-5.3');
+  const target = requests.findIndex(row => row.body.model === 'glm-5.3');
+  assert.ok(target > 4);
+  assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
+});
+
+// One stall, run with the Host's RouteMind service off and then on. Off, the
+// engine keeps the source endpoint for the whole run and asks for nothing.
+for (const routeEnabled of [false, true]) test(routeEnabled
+  ? 'control for the disabled RouteMind service: the same stall takes over once the Host enables it'
+  : 'RouteMind Auto recovers from truncation without asking for a takeover while the Host keeps its RouteMind service off',
+async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-route-disabled-'));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace);
+  mkdirSync(stateDir, { mode: 0o700 });
+  writeFileSync(join(workspace, 'notes.txt'), 'A recorded observation. '.repeat(50));
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const runId = 'route-disabled';
+  let selections = 0;
+  const store = new SqliteRunStore(join(stateDir, 'runs.sqlite'));
+  const baseUrl = 'http://127.0.0.1:12345/agentkit/models/routemind-balanced%3Astarflow%7Cep-balanced-test/v1';
+  const requests = [];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
+    model: { name: 'auto', baseUrl, compatibilityRule: 'kspmas-gateway', maxOutputTokens: 128, apiKey: async () => 'fixture' },
+    authorize: async () => 'deny',
+    routingAdvisor: { enabled: () => routeEnabled, select: async () => { selections++; return null; } },
+    routingTakeover: { enabled: () => routeEnabled, async select(id, evidence) {
+      selections++;
+      return evidence.pureCutoffsWithoutProgress < 2 ? null : { modelId: 'glm-5.3', profileId: 'glm-production' };
+    } },
+    fetchImpl: async (url, request) => {
+      const body = JSON.parse(request.body);
+      requests.push({ url, body });
+      let finish = 'stop', delta = { content: 'The verification task is finished.' }, reasoningTokens = 0;
+      if (body.model === 'glm-5.3') {
+        assert.match(url, /routemind-role%3Aglm-production\/v1\//);
+      } else if (!body.tools?.length) {
+        // The compaction that precedes a takeover summarizes on the source endpoint.
         delta = { content: JSON.stringify({ objective: ['Summarize notes'], constraints: [], completed: [], pending: [],
           evidence: ['Observations retained across compaction.'], failures: [], artifacts: [], nextSteps: [] }) };
       } else if (requests.length <= 2) {
         finish = 'tool_calls';
         delta = { tool_calls: [{ index: 0, id: 'read-' + requests.length, type: 'function',
           function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'notes.txt' }) } }] };
-      } else {
+      } else if (requests.length <= 4) {
         finish = 'length';
         reasoningTokens = 128;
         delta = { reasoning_content: 'Working through the requested reasoning.' };
@@ -1373,14 +1602,23 @@ test('RouteMind compacts on the original endpoint before sending a compatible re
   t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
   runtime.start({ runId, objective: 'Read the recorded observations and report a summary.' });
   const snapshot = await runtime.run(runId);
-  assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.map(({body}) => ({ model:body.model, tools: body.tools?.length, messages: body.messages.length })), events: store.events(scope, runId).map(event => [event.kind, event.payload.reason]) }));
-  assert.equal(snapshot.executionRoutingTakeover.active.modelId, 'glm-5.3');
-  const target = requests.findIndex(row => row.body.model === 'glm-5.3');
-  assert.ok(target > 4);
-  assert.ok(requests.slice(0, target).some(row => !row.body.tools?.length));
+  const events = store.events(scope, runId);
+  // The rest of the Auto policy does not depend on the RouteMind service.
+  assert.equal(runtime.load(runId).configuration.profile.scopedDraftActionPolicy, 'required-tool/v1');
+  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'read_workspace_file').length, 2);
+  if (routeEnabled) {
+    assert.equal(snapshot.executionRoutingTakeover?.active.modelId, 'glm-5.3');
+    assert.ok(selections >= 1);
+    return;
+  }
+  assert.equal(snapshot.phase, 'completed', JSON.stringify({ reason: snapshot.reason, requests: requests.length }));
+  assert.equal(selections, 0);
+  assert.deepEqual(events.filter(event => event.kind.startsWith('routing.')), []);
+  assert.equal(snapshot.executionRoutingTakeover, undefined);
+  assert.ok(requests.every(({ url, body }) => body.model === 'auto' && url === baseUrl + '/chat/completions'));
 });
 
-for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure resolves before acceptance (${remaining}ms)`, {
+for (const scenario of [20_000, 22_000, 100_000, 120_000, 'declared-scope-list']) test(`RouteMind executor failure resolves before acceptance (${scenario})`, {
   skip: !['darwin', 'linux'].includes(process.platform),
 }, async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'studio-lead-repair-'));
@@ -1392,26 +1630,55 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
   writeFileSync(join(workspace, 'smoke.test.cjs'),
     "require('node:test')('uses repaired result', () => require('node:assert/strict').equal(require('./solution.cjs'), 42));");
   writeFileSync(join(workspace, 'solution.cjs'), 'module.exports = 41;');
+  const declaredScopeList = scenario === 'declared-scope-list';
+  const remaining = declaredScopeList ? 120_000 : scenario;
+  const plansAfterRead = scenario === 120_000;
+  const fallbackAfterFailedRead = remaining === 22_000;
+  const role = plansAfterRead || fallbackAfterFailedRead || declaredScopeList ? 'routemind-executor' : 'executor';
+  const delegationBrief = 'Replace the exported 41 with 42, using the approved test to verify.';
   let models = 0, childCalls = 0, checks = 0;
   const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope, runStore: store,
     model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
       apiKey: async () => 'fixture-key' }, authorize: async () => assert.fail('Normal durable approvals must stay in the ledger'),
     defaultChildRoles: true,
-    subAgents: [{ name: 'executor', instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
+    subAgents: [{ name: role, instructions: 'Repair the fixture.', tools: ['read_workspace_file', 'write_workspace_file'],
       modelProfileId: 'routemind-role:executor|glm-5.3-flash', maxTurns: 4 }],
     async fetchImpl(url, options) {
       if (url.includes('%3Aexecutor/')) {
         childCalls++;
+        if (plansAfterRead) assert.ok(JSON.parse(options.body).messages.some(message => String(message.content).includes(delegationBrief)));
         return Response.json({ error: { message: 'Fixture provider HTTP 400' } }, { status: 400 });
       }
       const request = JSON.parse(options.body);
       const step = ++models;
-      const [name, args] = step === 1 ? ['native_delegate', { role: 'executor', task: 'Fix the exported number.' }]
-        : step === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
-          : step === 3 ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
-          : ['run_command', { command }];
-      assert.ok(step <= 4);
-      if (step > 1) assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
+      const action = step - Number(plansAfterRead);
+      const [name, args] = declaredScopeList && step === 1 ? ['list_workspace_files', {}]
+        : fallbackAfterFailedRead && step === 1 ? ['read_workspace_file', { path: 'missing.cjs' }]
+        : action === 0 ? ['read_workspace_file', { path: 'solution.cjs' }]
+        : action === 1 ? ['native_delegate', { role, task: delegationBrief }]
+        : action === 2 ? ['read_workspace_file', { path: 'solution.cjs' }]
+        : action === 3 && plansAfterRead ? ['run_command', { command: 'node diagnostic.cjs' }]
+        : action === (plansAfterRead ? 4 : 3) ? ['write_workspace_file', { path: 'solution.cjs', content: 'module.exports = 42;', overwrite: true }]
+        : ['run_command', { command }];
+      assert.ok(action <= (plansAfterRead ? 5 : 4));
+      if (plansAfterRead && action === 1) {
+        assert.ok(request.messages.some(message => message.role === 'tool' && String(message.content).includes('module.exports = 41;')));
+        assert.deepEqual(request.tools.map(tool => tool.function.name), ['native_delegate']);
+        assert.equal(request.tool_choice, 'required');
+      }
+      if (plansAfterRead && action === 4) {
+        const last = request.messages.findLast(message => message.role === 'tool');
+        const failure = JSON.parse(last.content);
+        assert.equal(failure.code, 'routemind_lead_repair_scope');
+        assert.equal(failure.acceptanceCommand, command);
+        assert.equal(failure.executed, false);
+      }
+      if (action > 1) {
+        assert.ok(request.messages.some(message => String(message.content).includes('reassigned the current implementation')));
+        const shell = request.tools.find(tool => tool.function.name === 'run_command');
+        assert.deepEqual(shell.function.parameters.properties.command.enum, [command]);
+        assert.deepEqual(Object.keys(shell.function.parameters.properties), ['command']);
+      }
       const delta = { tool_calls: [{ index: 0, id: 'fixture-' + step, type: 'function',
         function: { name, arguments: JSON.stringify(args) } }] };
       const frame = { id: 'fixture-' + step, choices: [{ index: 0, delta, finish_reason: 'tool_calls' }],
@@ -1429,7 +1696,8 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
         safeSummary: receipt ? 'Passed' : 'Missing receipt', evidenceRefs: receipt ? [receipt.eventId] : [] };
     } });
   t.after(async () => { await runtime.close(); store.close(); await rm(root, { recursive: true, force: true }); });
-  runtime.start({ runId: 'lead', objective: 'Fix the exported number.\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+  const scopeLine = declaredScopeList ? '\nOnly edit solution.cjs' : '';
+  runtime.start({ runId: 'lead', objective: 'Fix the exported number.' + scopeLine + '\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
     durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
       verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null },
     executionPolicy: { contract: ENGINE_EXECUTION_POLICY, strategy: 'direct', maxWallMs: remaining,
@@ -1455,6 +1723,405 @@ for (const remaining of [20_000, 100_000]) test(`RouteMind executor failure reso
   }
   assert.equal(childCalls, 1);
   const events = store.events(scope, 'lead');
+  assert.equal(events.filter(event => event.kind === 'routing.executor_scheduled').length,
+    Number(fallbackAfterFailedRead || declaredScopeList));
   assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, Number(remaining >= 25_000));
-  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command').length, Number(remaining >= 25_000));
+  assert.equal(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command' && event.payload.status === 'ok').length, Number(remaining >= 25_000));
+});
+
+test('only an eligible repair retry on the RouteMind balanced endpoint turns off thinking', async () => {
+  const { projectBalancedActionRecovery } = await import('../src/native/engine-runtime.mjs');
+  const base = 'http://127.0.0.1:1234/agentkit/models/';
+  const model = { name: 'auto', baseUrl: base + 'routemind-balanced%3Afirst%7Cep-first/v1' };
+  const request = { reasoningActionRecovery: true, reasoningCutoffRetry: true, profile: { reasoningEffort: 'low', maxOutputTokens: 8192 } };
+  assert.deepEqual(projectBalancedActionRecovery(request, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
+  const advised = { ...request, reasoningCutoffRetry: undefined, advisedRepairRetry: true };
+  assert.deepEqual(projectBalancedActionRecovery(advised, model).profile, { thinkingMode: 'disabled', maxOutputTokens: 8192 });
+  for (const destination of [{ ...model, name: 'glm-5.4' }, { ...model, baseUrl: base + 'bound/v1' }]) {
+    assert.equal(projectBalancedActionRecovery(request, destination), request);
+    assert.equal(projectBalancedActionRecovery(advised, destination), advised);
+  }
+  for (const other of [{ ...request, reasoningCutoffRetry: undefined },
+    { ...request, routingModel: { modelId: 'glm-5.4', profileId: 'glm' } },
+    { ...request, profile: { ...request.profile, thinkingMode: 'enabled' } }]) {
+    assert.equal(projectBalancedActionRecovery(other, model), other);
+  }
+});
+
+test('only an Auto binding on the Studio RouteMind gateway admits routing callbacks', async () => {
+  const { studioRouteMindAuto } = await import('../src/native/engine-runtime.mjs');
+  const bound = 'http://127.0.0.1:1234/agentkit/models/bound/v1';
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound }), true);
+  for (const name of ['glm-5.4', 'kimi-k3.1-pro-highspeed', 'deepseek-flash', 'custom-model']) {
+    assert.equal(studioRouteMindAuto({ name, baseUrl: bound }), false);
+  }
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: 'https://example.test/v1' }), false);
+  assert.equal(studioRouteMindAuto({ name: 'auto', baseUrl: bound, protocol: 'anthropic-messages' }), false);
+});
+
+for (const [passes, longResult, childFails, wrongCwd, cutoffSource, cutoffRepair, reviewRead, secondCutoff, baselinePassing, largePatch, initialEvidence, duplicateDelegate] of [
+  [false, false, false, false], [true, false, false, false], [true, true, false, false],
+  [false, false, true, false], [false, false, 'outsideScope', false], [true, false, false, true],
+  [true, false, false, false, 'solution.cjs'], [true, false, false, false, 'smoke.test.cjs'],
+  [true, false, false, false, 'solution.cjs', true],
+  [true, false, false, false, undefined, undefined, true],
+  [true, false, false, false, 'solution.cjs', false, false, true],
+  [true, false, false, false, 'solution.cjs', false, false, 'rejected'],
+  [true, false, false, false, 'solution.cjs', false, false, false, true],
+  [true, false, false, false, undefined, false, false, false, false, true],
+  [false, false, true, false, undefined, false, false, false, false, true],
+  [true, false, false, false, undefined, false, false, false, false, true, true],
+  [true, false, false, false, undefined, false, false, false, true, false, true],
+  [true, false, false, false, undefined, false, false, false, false, false, 'reused'],
+  [true, false, false, false, undefined, false, false, false, false, false, false, true],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-accepted'],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-rejected'],
+  [true, false, false, false, 'solution.cjs', false, false, false, false, false, 'early-ignored'],
+  [true, false, false, false, undefined, false, false, false, false, false, 'headers-timeout'],
+  [true, false, false, false, undefined, false, false, false, false, false, 'draft-resume'],
+  [false, false, true, false, undefined, false, false, false, false, false, 'baseline-rejected'],
+  [false, false, true, false, undefined, false, false, false, true, false, 'baseline-rejected'],
+])
+test(`a settled executor patch is checked before the next lead request (passes=${passes}, longResult=${longResult}, childFails=${childFails}, wrongCwd=${wrongCwd}, cutoffSource=${cutoffSource}, cutoffRepair=${cutoffRepair}, reviewRead=${reviewRead}, secondCutoff=${secondCutoff}, baselinePassing=${baselinePassing}, largePatch=${largePatch}, initialEvidence=${initialEvidence}, duplicateDelegate=${duplicateDelegate})`, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'lead-patch-check-')));
+  const workspace = join(root, 'workspace'), stateDir = join(root, 'state');
+  mkdirSync(workspace); mkdirSync(stateDir, { mode: 0o700 });
+  const command = 'node --test smoke.test.cjs';
+  const source = n => (largePatch ? '// stable source padding\n'.repeat(720)
+    + ('// changed block value ' + n + '\n').repeat(220) : '') + 'module.exports = ' + n + ';';
+  writeFileSync(join(workspace, 'solution.cjs'), source(1));
+  writeFileSync(join(workspace, 'smoke.test.cjs'), baselinePassing
+    ? "require('node:assert/strict').ok([1,42].includes(require('./solution.cjs')));"
+    : "require('node:assert/strict').equal(require('./solution.cjs'),42);");
+  if (wrongCwd) {
+    mkdirSync(join(workspace, 'nested'));
+    writeFileSync(join(workspace, 'nested', 'smoke.test.cjs'), 'process.exit(0);');
+  }
+  const scope = { tenantId: 't', workspaceId: 'w', userId: 'u', agentId: 'a' };
+  const outsideScope = childFails === 'outsideScope';
+  const earlyAction = typeof initialEvidence === 'string' && initialEvidence.startsWith('early-');
+  const stalledHeaders = initialEvidence === 'headers-timeout';
+  const retryDraft = initialEvidence === 'draft-resume';
+  const failedBeforePatch = initialEvidence === 'baseline-rejected';
+  function reasoningCutoff() {
+    const frame = { id: 'child-cutoff', choices: [{ index: 0, delta: { reasoning_content: 'Analysis' }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 128, completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
+    return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  }
+  let childRunId, parentCalls = 0, childCalls = 0;
+  let review, trimmedNarrative, patchPages = '';
+  const write = n => ['write_workspace_file', { path: 'solution.cjs', content: source(n), overwrite: true }];
+  const runtime = await createEngineRuntime({ workspaceRoot: workspace, stateDir, sessionId: 'session', scope,
+    model: { name: 'glm-5.4', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:12345/agentkit/models/routemind-role%3Alead/v1',
+      ...(cutoffSource ? { maxOutputTokens: 8192 } : {}), apiKey: async () => 'fixture' },
+    authorize: async () => assert.fail('approval must be durable'), defaultChildRoles: true,
+    subAgents: [{ name: 'routemind-executor', instructions: 'Implement the change.',
+      tools: ['read_workspace_file', 'write_workspace_file', 'run_command', ...(cutoffSource ? ['edit_workspace_file'] : [])],
+      modelProfileId: 'routemind-role:executor|executor-model', maxTurns: wrongCwd || cutoffSource || outsideScope ? 6 : 4,
+      ...(stalledHeaders ? { timeoutSeconds: 12 } : {}),
+      ...(longResult ? { outputSchema: { type: 'object' } } : {}) }],
+    async fetchImpl(url, options) {
+      const child = url.includes('%3Aexecutor/');
+      let action;
+      if (child) {
+        childCalls++;
+        if (childCalls === 1) {
+          const messages = JSON.parse(options.body).messages;
+          assert.equal(messages.some(message => ['system', 'developer'].includes(message.role)
+            && message.content?.includes?.('The host runs the declared acceptance check after each scoped edit.')), Boolean(initialEvidence));
+        }
+        if (initialEvidence) {
+          const request = JSON.parse(options.body);
+          if (childCalls === 1) {
+            assert.ok(request.messages.some(message => {
+              if (message.role !== 'tool') return false;
+              const receipt = JSON.parse(message.content);
+              return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(1);
+            }));
+            assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
+              ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
+            if (failedBeforePatch)
+              return Response.json({ error: { message: 'Fixture provider rejected the first edit request.' } }, { status: 400 });
+            if (stalledHeaders) return new Promise((_, reject) => {
+              options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            });
+            if (earlyAction) return reasoningCutoff();
+            action = initialEvidence === 'reused' ? ['run_command', { command }] : write(retryDraft ? 2 : 42);
+          } else if (earlyAction) {
+            assert.ok(childCalls === 2 || childCalls === 3 && initialEvidence !== 'early-accepted');
+            assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.deepEqual(request.thinking, childCalls === 2 ? { type: 'disabled' } : undefined);
+            assert.equal(request.tool_choice, childCalls === 3 && initialEvidence === 'early-rejected' ? 'auto' : 'required');
+            if (childCalls === 2 && initialEvidence === 'early-ignored') return reasoningCutoff();
+            if (childCalls === 2 && initialEvidence === 'early-rejected')
+              return Response.json({ error: { message: 'Fixture gateway rejected the switch.' } }, { status: 400 });
+            action = ['edit_workspace_file', { path: 'solution.cjs', old_text: source(1), new_text: source(42) }];
+          } else if (stalledHeaders) {
+            assert.equal(childCalls, 2);
+            assert.ok(request.messages.some(message => message.content?.includes?.('1 !== 42')));
+            action = write(42);
+          } else if (retryDraft) {
+            assert.ok(request.messages.some(message => message.content?.includes?.('2 !== 42')));
+            if (childCalls === 2) return Response.json({ error: { message: 'Provider rejected the first executor repair.' } }, { status: 400 });
+            if (childCalls === 3) {
+              assert.ok(request.messages.some(message => {
+                if (message.role !== 'tool') return false;
+                const receipt = JSON.parse(message.content);
+                return receipt.path === 'solution.cjs' && receipt.partial === false && receipt.content === source(2);
+              }));
+              action = ['run_command', { command: 'node diagnostic.cjs' }];
+            } else {
+              assert.equal(childCalls, 4);
+              const feedback = request.messages.findIndex(message => message.content?.includes?.(
+                'The isolated executor cannot run that diagnostic command.'));
+              assert.ok(feedback >= 3);
+              const [issued, denied, read] = request.messages.slice(feedback - 3, feedback);
+              assert.deepEqual(issued.tool_calls.map(call => call.function.name), ['run_command', 'read_workspace_file']);
+              assert.deepEqual([denied.tool_call_id, read.tool_call_id], issued.tool_calls.map(call => call.id));
+              assert.equal(JSON.parse(read.content).path, 'solution.cjs');
+              assert.ok(!request.tools.some(tool => tool.function.name === 'run_command'));
+              action = write(42);
+            }
+          } else {
+            assert.equal(initialEvidence, 'reused');
+            assert.equal(childCalls, 2);
+            assert.ok(request.messages.some(message => message.content?.includes?.('workspace_acceptance_receipt_reused')));
+            action = write(42);
+          }
+        } else if (childCalls === 1) action = ['read_workspace_file', { path: cutoffSource ?? 'solution.cjs',
+          ...(largePatch ? { max_chars: 60_000, include_line_numbers: false } : {}) }];
+        else if (outsideScope) {
+          action = [write(42), ['write_workspace_file', { path: 'extra.txt', content: 'outside scope' }],
+            ['run_command', { command }], ['run_command', { command }]][childCalls - 2];
+          if (childCalls === 6) {
+            const request = JSON.parse(options.body);
+            assert.ok(request.messages.some(message => message.content?.includes?.('workspace_acceptance_receipt_reused')));
+            assert.ok(request.messages.some(message => message.content?.includes?.('executor_workspace_patch_outside_review_scope')));
+          }
+        }
+        else if (cutoffSource && (childCalls === 2 || secondCutoff && childCalls === 3)) {
+          const request = JSON.parse(options.body);
+          assert.equal(request.thinking, undefined);
+          if (childCalls === 3) {
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.ok(request.messages.some(message => message.content?.includes?.('1 !== 42')));
+          }
+          return reasoningCutoff();
+        } else if (cutoffSource && childCalls === (secondCutoff ? 4 : 3) || secondCutoff === 'rejected' && childCalls === 5) {
+          const request = JSON.parse(options.body);
+          assert.equal(request.max_tokens ?? request.max_completion_tokens, 8192);
+          const restored = secondCutoff === 'rejected' && childCalls === 5;
+          assert.deepEqual(request.thinking, secondCutoff && !restored ? { type: 'disabled' } : undefined);
+          assert.ok(request.messages.some(message => message.content?.includes?.(baselinePassing
+            ? 'executor_workspace_baseline_passed_without_patch' : '1 !== 42')));
+          if (cutoffSource === 'solution.cjs') {
+            assert.equal(request.tool_choice, restored ? 'auto' : 'required');
+            assert.deepEqual(request.tools.map(tool => tool.function.name), ['edit_workspace_file']);
+            assert.deepEqual(request.tools[0].function.parameters.properties.path.enum, ['solution.cjs']);
+          } else {
+            assert.equal(request.tool_choice, 'auto');
+            assert.ok(request.tools.some(tool => tool.function.name === 'read_workspace_file'));
+          }
+          if (secondCutoff === 'rejected' && !restored) return Response.json({ error: { message: 'Fixture gateway rejected the switch.' } }, { status: 400 });
+          action = cutoffSource === 'solution.cjs'
+            ? ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;',
+                new_text: cutoffRepair ? 'module.exports = 2;' : 'module.exports = 42;' }]
+            : ['read_workspace_file', { path: 'solution.cjs' }];
+        } else if (cutoffRepair && childCalls === 4) {
+          const request = JSON.parse(options.body);
+          assert.ok(request.messages.some(message => message.content?.includes?.('2 !== 42')));
+          action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 2;', new_text: 'module.exports = 42;' }];
+        } else if (cutoffSource === 'smoke.test.cjs' && childCalls === 4)
+          action = ['edit_workspace_file', { path: 'solution.cjs', old_text: 'module.exports = 1;', new_text: 'module.exports = 42;' }];
+        else if (childCalls === 2) action = write(passes ? 42 : 2);
+        else if (childCalls === 3) action = ['run_command', { command, ...(wrongCwd ? { cwd: 'nested' } : {}) }];
+        else if (wrongCwd && childCalls === 4) action = ['run_command', { command }];
+        else if (longResult) action = ['submit_final_output', { output: { summary: 'Patch available. '.repeat(600) } }];
+        else if (passes) assert.fail('A passing isolated revision does not require a final model call.');
+        else if (childFails) return Response.json({ error: { message: 'Fixture provider rejected final reply.' } }, { status: 400 });
+      } else {
+        const request = JSON.parse(options.body);
+        if (parentCalls === 1) {
+          assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(1));
+          const result = request.messages.findLast(message => message.role === 'user'
+            && typeof message.content === 'string' && message.content.includes('"source":"child_result"'));
+          const observation = JSON.parse(result.content);
+          const delegate = JSON.parse(observation.result);
+          assert.equal(observation.childRunId, childRunId);
+          assert.equal(observation.parentAcceptance, 'not_evaluated');
+          if (outsideScope) {
+            assert.equal(delegate.status, 'completed');
+            assert.equal(delegate.outcome, 'blocked');
+            assert.equal(delegate.workspace_review, undefined);
+          } else if (childFails) assert.equal(delegate.status, 'failed');
+          if (passes && !longResult) assert.equal(delegate.outcome, 'verified');
+          if (failedBeforePatch && !baselinePassing) {
+            const baseline = delegate.workspace_baseline;
+            assert.equal(baseline.path, 'solution.cjs');
+            assert.equal(baseline.child_check.command, command);
+            assert.equal(baseline.child_check.exit_code, 1);
+            assert.deepEqual(baseline.child_check.numeric_mismatches, ['1 !== 42']);
+            assert.equal(baseline.child_check.workspace_revision, runtime.load('parent').snapshot.workspaceRevision);
+            assert.equal(baseline.diff, undefined);
+            assert.equal(delegate.workspace_review, undefined);
+          } else assert.equal(delegate.workspace_baseline, undefined);
+          review = delegate.workspace_review;
+          trimmedNarrative = delegate.result_truncated;
+          const tools = request.tools.map(tool => tool.function.name);
+          if (passes && review?.child_check?.exit_code === 0) {
+            assert.deepEqual(tools, ['native_child_merge', 'read_workspace_file', ...(largePatch ? ['native_child_result'] : [])]);
+            assert.equal(request.tool_choice, 'auto');
+          } else {
+            assert.ok(tools.includes('edit_workspace_file'));
+          }
+        }
+        if (reviewRead && parentCalls === 2)
+          assert.ok(request.tools.some(tool => tool.function.name === 'list_workspace_files'));
+        if (largePatch && parentCalls > 0
+          && (parentCalls === 1 || patchPages.length < review.patch.total_chars)) {
+          if (parentCalls > 1) {
+            const message = request.messages.findLast(message => message.role === 'tool');
+            const receipt = JSON.parse(message.content);
+            const page = (receipt.content ?? receipt).workspace_patch;
+            assert.equal(page.workspace_revision, review.child_check.workspace_revision);
+            assert.equal(page.diff_digest, review.patch.diff_digest);
+            assert.equal(page.offset_chars, patchPages.length);
+            assert.equal(page.draft_only, passes ? undefined : true);
+            patchPages += page.diff;
+            assert.equal(page.next_offset_chars, patchPages.length);
+          }
+          action = patchPages.length < review.patch.total_chars
+            ? ['native_child_result', { child_run_id: childRunId, offset_chars: patchPages.length }]
+            : passes ? ['native_child_merge', { child_run_id: childRunId }]
+              : ['read_workspace_file', { path: 'solution.cjs', max_chars: 60_000, include_line_numbers: false }];
+          if (!passes && patchPages.length === review.patch.total_chars)
+            assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(1));
+          parentCalls++;
+        } else if (largePatch && !passes && parentCalls > 0) {
+          const index = parentCalls++ - Math.ceil(review.patch.total_chars / 4_000) - 2;
+          action = [write(42), ['run_command', { command }]][index];
+          assert.ok(action, 'The corrected parent revision should have passed its declared check.');
+        } else {
+          action = [['native_delegate', { role: 'routemind-executor', task: 'Fix the exported answer.' }],
+            ...(reviewRead ? [['read_workspace_file', { path: 'smoke.test.cjs' }]] : []),
+            ...(childFails ? [] : [['native_child_merge', { child_run_id: childRunId }]]),
+            ...(!passes ? [['read_workspace_file', { path: 'solution.cjs' }], write(42), ['run_command', { command }]] : [])][parentCalls++];
+          assert.ok(action, 'The parent check is verified before any extra model request.');
+        }
+      }
+      const id = (child ? 'child-' : 'parent-') + (child ? childCalls : parentCalls);
+      const delta = action ? { tool_calls: [{ index: 0, type: 'function', id,
+        function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : {
+          content: 'Patch available.' };
+      if (duplicateDelegate && action?.[0] === 'native_delegate')
+        delta.tool_calls.push({ ...delta.tool_calls[0], index: 1, id: id + '-duplicate' });
+      if (retryDraft && child && childCalls === 3)
+        delta.tool_calls.push({ index: 1, type: 'function', id: id + '-read',
+          function: { name: 'read_workspace_file', arguments: JSON.stringify({ path: 'solution.cjs' }) } });
+      const frame = { id, choices: [{ index: 0, delta, finish_reason: action ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+    async callHostVerification(input) {
+      const receipt = input.evidence.calls.find(item => item.call.arguments.command === command
+        && item.workspaceChangeObservation?.status === 'captured' && item.workspaceChangeObservation.revision === input.workspaceRevision
+        && item.content.evidence_incomplete === false);
+      const status = !receipt ? 'blocked' : receipt.content.exit_code === 0 ? 'passed' : 'failed';
+      return { contract: ENGINE_VERIFICATION, operationKey: input.operationKey, inputDigest: input.inputDigest,
+        status, reason: receipt ? 'acceptance_command_' + status : 'acceptance_command_not_observed', safeSummary: status, evidenceRefs: receipt ? [receipt.eventId] : [] };
+    } });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  const goal = initialEvidence ? 'Only modify solution.cjs.' : 'Fix solution.cjs.';
+  runtime.start({ runId: 'parent', objective: goal + '\nDelivery: workspace and acceptance receipt\nAcceptance command: `' + command + '`',
+    durableApprovals: true, hostVerification: { contract: ENGINE_VERIFICATION, verifierRef: 'engine.workspace-command-receipt',
+      verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: [], contextSourceId: null } });
+  let result = await runtime.run('parent');
+  const approvals = [];
+  while (result.phase === 'awaiting_interaction' && approvals.length < 8) {
+    const approval = runtime.pendingApproval(result, runtime.load('parent').configuration);
+    if (approval.childRunId) childRunId = approval.childRunId;
+    approvals.push(approval.tool);
+    const deniedDiagnostic = retryDraft && approval.tool === 'run_command' && approval.subject === 'node diagnostic.cjs';
+    runtime.submit('parent', { commandId: 'approve-' + approvals.length, kind: 'submit_interaction',
+      payload: { interactionId: approval.interactionId, decision: deniedDiagnostic ? 'deny' : 'allow' } });
+    result = await runtime.run('parent');
+  }
+  assert.equal(result.outcome, 'verified', JSON.stringify({ reason: result.reason, phase: result.phase, approvals, parentCalls, childCalls,
+    ...(retryDraft ? { routing: runtime.events('parent', 0).filter(event => event.kind.startsWith('routing.')
+      || event.kind === 'tool.completed' || event.kind === 'effect.failure_observed')
+      .map(event => [event.kind, event.payload.name, event.payload.status,
+        event.payload.status === 'error' ? event.payload.content : null, event.payload.cause, event.payload.continuationOf]),
+    childDelivery: result.messages.filter(message => message.kind === 'background_child_observation').map(message => JSON.parse(message.content)) } : {}) }));
+  if (passes) {
+    assert.ok(review);
+    assert.equal(review.path, 'solution.cjs');
+    if (largePatch) {
+      assert.ok(review.patch.before_bytes > 16_384);
+      assert.ok(review.patch.total_chars > 8_192);
+      assert.equal(review.diff, undefined);
+      assert.equal(patchPages.length, review.patch.total_chars);
+    }
+    assert.match(largePatch ? patchPages : review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 42;/);
+    assert.equal(review.child_check.command, command);
+    assert.ok(review.child_check.workspace_revision);
+    assert.equal(trimmedNarrative === true, longResult);
+    assert.equal(childCalls, retryDraft ? 4 : earlyAction ? (initialEvidence === 'early-accepted' ? 2 : 3)
+      : initialEvidence === 'reused' || stalledHeaders ? 2 : initialEvidence ? 1 : secondCutoff === 'rejected' ? 5
+      : longResult || wrongCwd || cutoffRepair || secondCutoff || cutoffSource === 'smoke.test.cjs' ? 4 : 3);
+  } else if (outsideScope) {
+    assert.equal(childCalls, 6);
+    assert.equal(existsSync(join(workspace, 'extra.txt')), false);
+  } else if (failedBeforePatch) {
+    assert.equal(childCalls, 1);
+    assert.equal(review, undefined);
+  } else {
+    assert.equal(review.path, 'solution.cjs');
+    assert.equal(review.draft_only, true);
+    if (largePatch) {
+      assert.equal(review.diff, undefined);
+      assert.equal(patchPages.length, review.patch.total_chars);
+    }
+    assert.match(largePatch ? patchPages : review.diff, /-module\.exports = 1;[\s\S]*\+module\.exports = 2;/);
+    assert.equal(review.child_check.command, command);
+    assert.equal(review.child_check.exit_code, 1);
+    assert.ok(review.child_check.workspace_revision);
+    assert.ok(review.child_check.event_id);
+    assert.deepEqual(review.child_check.numeric_mismatches, ['2 !== 42']);
+    assert.match(review.instruction, /declared check failed on the isolated child revision/);
+  }
+  assert.deepEqual(approvals, retryDraft ? [
+    'run_command', 'write_workspace_file', 'run_command', 'run_command', 'write_workspace_file', 'run_command', 'native_child_merge', 'run_command',
+  ] : failedBeforePatch ? ['run_command', 'write_workspace_file', 'run_command']
+    : [...(cutoffSource || initialEvidence ? ['run_command'] : []), cutoffSource ? 'edit_workspace_file' : 'write_workspace_file',
+    ...(outsideScope ? ['write_workspace_file'] : []), 'run_command', ...(wrongCwd ? ['run_command'] : []),
+    ...(cutoffRepair ? ['edit_workspace_file', 'run_command'] : []),
+    ...(childFails ? [] : ['native_child_merge', ...(passes ? ['run_command'] : [])]),
+    ...(!passes ? ['write_workspace_file', 'run_command'] : [])]);
+  assert.equal(parentCalls, largePatch ? Math.ceil(review.patch.total_chars / 4_000) + (passes ? 2 : 4)
+    : passes ? reviewRead ? 3 : 2 : childFails ? 4 : 5);
+  assert.equal(readFileSync(join(workspace, 'solution.cjs'), 'utf8'), source(42));
+  const events = runtime.events('parent', 0);
+  if (retryDraft) {
+    const childRuns = runtime.load('parent').snapshot.childRunIds;
+    assert.equal(childRuns.length, 2);
+    const resume = events.filter(event => event.kind === 'routing.executor_scheduled' && event.payload.continuationOf);
+    assert.equal(resume.length, 1);
+    assert.equal(resume[0].payload.continuationOf, childRuns[0]);
+  }
+  if (duplicateDelegate) {
+    const delegated = events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
+    assert.deepEqual(delegated.map(event => event.payload.content.status), ['started', 'already_delegated']);
+    assert.ok(delegated.every(event => event.payload.content.child_run_id === childRunId));
+    assert.deepEqual(runtime.load('parent').snapshot.childRunIds, [childRunId]);
+  }
+  assert.equal(events.filter(event => event.kind === 'routing.lead_repair_admitted').length, passes ? 0 : 1);
+  if (!passes && !childFails) {
+    assert.equal(events.find(event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge')
+      ?.payload.content.error_code, 'child_merge_unavailable');
+  }
+  assert.deepEqual(events.filter(event => event.kind === 'tool.completed' && event.payload.name === 'run_command')
+    .map(event => event.payload.content.exit_code), [0]);
+  assert.equal((await runtime.run('parent')).outcome, 'verified');
+  assert.equal(runtime.events('parent', 0).length, events.length);
 });

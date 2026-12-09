@@ -169,9 +169,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     && typeof config.hostRecoveryBinding === 'object' && !Array.isArray(config.hostRecoveryBinding), 'invalid_host_recovery_binding');
   invariant(config.guidancePolicy == null || config.guidancePolicy === 'boundary-guide/v1', 'invalid_guidance_policy');
   invariant(config.inputPolicy === undefined || config.inputPolicy === 'before-first-model/v1', 'invalid_input_policy');
-  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
+  invariant(config.outputRecoveryPolicy == null || ['task-or-delivery/v1', 'response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(config.outputRecoveryPolicy), 'invalid_output_recovery_policy');
   invariant(config.outputRestartPolicy === undefined || ['per-response/v1', 'per-response/v2'].includes(config.outputRestartPolicy)
-    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
+    && ['response-boundary/v2', 'response-boundary/v3', 'response-boundary/v4', 'response-boundary/v5', 'response-boundary/v6', 'response-boundary/v7', 'response-boundary/v8', 'response-boundary/v9'].includes(config.outputRecoveryPolicy ?? ''), 'invalid_output_restart_policy');
   invariant(config.approvalOutcomePolicy === undefined || config.approvalOutcomePolicy === 'owner-outcome/v1', 'invalid_approval_outcome_policy');
   invariant(config.rateLimitRetryPolicy == null
     || ['short-exponential/v1', 'short-exponential/v2'].includes(config.rateLimitRetryPolicy), 'invalid_rate_limit_retry_policy');
@@ -268,7 +268,7 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     const policy = profile.providerCompatibilityPolicy;
     invariant(policy !== null && typeof policy === 'object' && !Array.isArray(policy)
       && Object.keys(policy).every(key => ['contract', 'rule'].includes(key))
-      && ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9'].includes(policy.contract)
+      && ['provider-compat/v1', 'provider-compat/v2', 'provider-compat/v3', 'provider-compat/v4', 'provider-compat/v5', 'provider-compat/v6', 'provider-compat/v7', 'provider-compat/v8', 'provider-compat/v9', 'provider-compat/v10'].includes(policy.contract)
       && ['auto', 'permissive', 'openai', 'strict-openai', 'cerebras', 'groq', 'deepseek',
         'zai', 'kspmas-gateway', 'moonshot', 'mimo'].includes(policy.rule), 'invalid_provider_compatibility_policy');
   }
@@ -282,6 +282,8 @@ export function configure(input: ConfigurationInput): RunConfiguration {
     'invalid_chat_usage_policy');
   invariant(profile.controllerReasoningPolicy === undefined || profile.controllerReasoningPolicy === 'disclosed-delegate/v1',
     'invalid_controller_reasoning_policy');
+  invariant(profile.scopedDraftActionPolicy === undefined || profile.scopedDraftActionPolicy === 'required-tool/v1'
+    && profile.providerFamily === 'openai-chat', 'invalid_scoped_draft_action_policy');
   invariant(profile.promptCachePolicy === undefined || profile.promptCachePolicy === 'anthropic-prefix/v1'
     && profile.providerFamily === 'anthropic-messages', 'invalid_prompt_cache_policy');
   if (profile.anthropicPolicy !== undefined) {
@@ -317,6 +319,32 @@ export function configure(input: ConfigurationInput): RunConfiguration {
       && verifier.evidenceTools.every(name => config.tools.some(tool => tool.name === name))
       && (verifier.contextSourceId === null || config.contextSources.some(source => source.sourceId === verifier.contextSourceId)),
     'invalid_host_verification_binding');
+    invariant(verifier.executorCommand === undefined || verifier.verifierRef === 'engine.workspace-command-receipt'
+      && verifier.verifierVersion === '3' && verifier.contextSourceId === null && verifier.evidenceTools.includes('run_command')
+      && typeof verifier.executorCommand === 'string' && /^[^`\r\n]{1,1024}$/.test(verifier.executorCommand)
+      && verifier.executorCommand.trim() === verifier.executorCommand
+      && (!config.childOwnerBinding || config.childOwnerBinding.role === 'routemind-executor'
+        && config.childOwnerBinding.deliveryMode === 'foreground'), 'invalid_executor_verification_binding');
+    const target = verifier.executorTarget;
+    invariant(target === undefined || !!verifier.executorCommand && typeof target === 'string'
+      && target.length <= 1024 && !target.includes('\\') && !/[\u0000-\u001f]/.test(target)
+      && target.split('/').every(part => part && part !== '.' && part !== '..'), 'invalid_executor_target');
+    invariant(verifier.executorInitialEvidence === undefined || verifier.executorInitialEvidence === 'declared-scope/v1'
+      && typeof target === 'string' && !!verifier.executorCommand, 'invalid_executor_initial_evidence');
+    const scopePath = verifier.workspaceScopePath;
+    invariant(scopePath === undefined || verifier.verifierRef === 'engine.workspace-command-receipt'
+      && ['1', '2'].includes(verifier.verifierVersion) && typeof scopePath === 'string' && scopePath.length <= 1024
+      && !/[\\:\u0000-\u001f]/.test(scopePath) && scopePath.split('/').every(part => part && part !== '.' && part !== '..'),
+    'invalid_workspace_scope_path');
+    // The bound declarations describe only the declared-command verifier. A bound command is one
+    // complete line; the host cannot supply a partial or multi-line command through the binding.
+    const receiptDelivery = verifier.workspaceReceiptDelivery, acceptanceCommand = verifier.acceptanceCommand;
+    invariant(receiptDelivery === undefined && acceptanceCommand === undefined
+      || verifier.verifierRef === 'engine.workspace-command-receipt' && verifier.verifierVersion === '1'
+        && typeof receiptDelivery === 'boolean'
+        && (acceptanceCommand === null || typeof acceptanceCommand === 'string' && acceptanceCommand.length <= 1024
+          && acceptanceCommand.trim() === acceptanceCommand && /^[^`\r\n\u0000-\u001f]+$/.test(acceptanceCommand)),
+    'invalid_workspace_receipt_binding');
   }
   invariant(config.initialPlanPolicy === undefined || config.initialPlanPolicy === 'plan-act-observe/v1',
     'invalid_initial_plan_policy');
@@ -440,6 +468,9 @@ export function configure(input: ConfigurationInput): RunConfiguration {
         && profile.operatorGuidancePolicy === undefined)
       && (policy.continuityProjection === undefined || ['decision-input/v1', 'decision-input/v2'].includes(policy.continuityProjection)
         && config.modelSurface?.verificationProjection === 'readable-evidence/v1')
+      && (policy.continuityFramePlacement === undefined || policy.continuityFramePlacement === 'after-history/v1'
+        && policy.continuityProjection === 'decision-input/v2')
+      && (policy.boundedRetirement === undefined || policy.boundedRetirement === 'keep-until-overflow/v1')
       && (policy.commandOutputProjection === undefined || policy.commandOutputProjection === 'receipt-preview/v1'
         && config.artifactPolicy === 'runtime-artifacts/v1')
       && (policy.sourceReusePolicy === undefined || policy.sourceReusePolicy === 'captured-source/v1'

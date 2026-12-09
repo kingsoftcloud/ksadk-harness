@@ -90,6 +90,60 @@ for (const [protocol, build] of Object.entries(protocolBuilders)) {
   });
 }
 
+// The engine entry journals each Host snapshot as a user frame and sends only the
+// latest one. With the frame placement switch on, the frame closes the request, so a
+// new snapshot changes only the end.
+for (const [protocol, build] of Object.entries(protocolBuilders)) {
+  test(`${protocol}: with the switch on, a new Host snapshot changes only the end of a request that keeps the latest frame`, async () => {
+    const options = configOptions(protocol);
+    const { config, snapshot } = fixture({ ...options,
+      // The engine entry pairs the journaled frames with the readable-evidence surface.
+      modelSurface: { contract: 'bound-model-surface/v1', verificationProjection: 'readable-evidence/v1',
+        environment: { workspaceRoot: '/workspace', cwd: '/workspace', platform: 'fixture', date: '2026-01-01',
+          commandBackend: 'none', supportsImages: false } },
+      contextPolicy: { ...options.contextPolicy, continuityProjection: 'decision-input/v2',
+        continuityFramePlacement: 'after-history/v1' } });
+    const store = new MemoryRunStore();
+    const binding = { protocol, model: 'test-model', baseUrl: 'https://example.invalid/v1', apiKey: 'fixture' };
+    const requests = [];
+    let executed = 0;
+    const kernel = new NativeKernel({ owner: 'cache-test', store, digest, ports: {
+      context: { tokens: { tokenizerId: 'cache-test', tokenizerDigest: 'cache-test/v1',
+        countText: async ({ text }) => text.length,
+        countRequest: async request => JSON.stringify(request.messages).length } },
+      workspace: { observe: async () => ({ status: 'ok', revision: executed ? 'revision-2' : 'revision-1',
+        changedPaths: executed ? ['fixture.txt'] : [] }) },
+      model: { generate: async request => {
+        requests.push(request);
+        if (requests.length === 3) return { kind: 'final_candidate', text: 'Finished', toolCalls: [], usage: emptyUsage() };
+        return { kind: 'tool_calls', text: '', toolCalls: [{ callId: `read-${requests.length}`, name: 'read', arguments: {} }], usage: emptyUsage() };
+      } },
+      tools: { execute: async () => { executed++; return { status: 'ok', content: `Echo ${executed}` }; } },
+    } });
+    kernel.start(snapshot, config);
+    assert.equal((await kernel.runUntilIdle(scope, 'run')).phase, 'completed');
+    assert.equal(requests.length, 3);
+    const frames = requests.map(request => request.messages.filter(message => message.kind === observation));
+    assert.deepEqual(frames.map(items => items.length), [1, 1, 1]);
+    assert.deepEqual(frames.map(items => JSON.parse(items[0].content).workspaceRevision), ['revision-1', 'revision-2', 'revision-2']);
+    assert.deepEqual(frames[1], frames[2]);
+    for (const request of requests) {
+      assert.equal(request.messages.at(-1).kind, observation);
+      validateContextMessages(request.messages);
+    }
+    const body = requests.map(request => JSON.parse(build(binding, request).body));
+    for (let index = 1; index < body.length; index++) {
+      const previous = wireHistory(body[index - 1], protocol), current = wireHistory(body[index], protocol);
+      assert.deepEqual(current.tools, previous.tools);
+      assert.equal(current.system, previous.system);
+      assert.match(JSON.stringify(previous.at(-1)), /revision-\d/);
+      // Everything sent before the snapshot is sent again, unchanged and in the same order.
+      assert.deepEqual(current.slice(0, previous.length - 1), previous.slice(0, -1));
+      assert.ok(current.length > previous.length);
+    }
+  });
+}
+
 test('compatible Chat usage preserves cache hits, explicit zero and a missing metric separately', () => {
   const base = { prompt_tokens: 42, completion_tokens: 1 };
   assert.equal(parseOpenAIUsage(base).cachedInputTokens, undefined);

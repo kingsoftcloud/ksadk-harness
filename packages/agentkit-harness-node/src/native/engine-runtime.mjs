@@ -9,7 +9,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { scheduler } from 'node:timers/promises';
 import { NativeKernel, configure, initialSnapshot, canonical, terminal, invariant, todoToolDefinitions, toolDiscoveryDefinitions,
-  resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
+  currentWorkspaceCheckNeedsRepair, declaredWorkspaceReceipt, routedLeadCommand, resolveEnginePreset, enginePresetToolDefinitions, presetRequestOutputTokens, FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL } from '@kingsoftcloud/agentkit-harness-core';
 
 /** Control tools the kernel adds while a Run executes, beyond those listed in its configuration. */
 const KERNEL_TOOL_NAMES = [FINAL_SUBMISSION_TOOL, REVIEW_SUBMISSION_TOOL];
@@ -22,7 +22,7 @@ import { isProviderCompatibilityRule } from './model-inline-reasoning.mjs';
 import { createNativeContextPort } from './context-counter.mjs';
 import { bindNativeContext, nativeContextDefaults } from './context-profile.mjs';
 import { privateDirectory } from './local-command-state.mjs';
-import { createEngineDeliveryJournal, engineDeliveryEvidence } from './engine-delivery-evidence.mjs';
+import { createEngineDeliveryJournal, declaredWorkspaceScopePath, engineDeliveryEvidence } from './engine-delivery-evidence.mjs';
 import { createNativeWorkspaceTools } from './workspace-tools.mjs';
 import { createNativeLocalCommandTools } from './local-command-tools.mjs';
 import { createOwnedCommandResolver } from './owned-command.mjs';
@@ -110,6 +110,24 @@ export function studioRouteMindGateway(baseUrl) {
   const url = new URL(baseUrl);
   return url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
     && /^\/agentkit\/models\/(?:bound|routemind-balanced%3A[a-zA-Z0-9._-]+%7Cep-[a-zA-Z0-9-]+)\/v1$/i.test(url.pathname);
+}
+
+export function studioRouteMindAuto(model) {
+  return model.name === 'auto' && (model.protocol ?? 'openai-chat') === 'openai-chat'
+    && studioRouteMindGateway(model.baseUrl);
+}
+
+export function studioRouteMindBalanced(model) {
+  return studioRouteMindAuto(model)
+    && new URL(model.baseUrl).pathname.toLowerCase().startsWith('/agentkit/models/routemind-balanced%3a');
+}
+
+/** The StarFlow balanced endpoint implements this switch before routing. */
+export function projectBalancedActionRecovery(request, model) {
+  if (!(request.reasoningCutoffRetry || request.advisedRepairRetry) || request.routingModel || request.finalizationOnly
+    || request.profile.thinkingMode !== undefined || !studioRouteMindBalanced(model)) return request;
+  const { reasoningEffort: _effort, ...profile } = request.profile;
+  return { ...request, profile: { ...profile, thinkingMode: 'disabled' } };
 }
 
 /** Keep visual estimation separate from encoded payload size. Pi uses an
@@ -258,7 +276,7 @@ function builtInChildRoles(workspaceTools, commandTools) {
  * tool and resolves to `{ status: 'ok' | 'error', content }`. */
 export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, scope, model, summaryModel, summaryReasoningEffort, authorize, callHostTool,
   callHostContext, callHostHook, callHostVerification, callHostReceipt, owner = `engine-${process.pid}`,
-  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, subAgents, defaultChildRoles = false, runStore, onStream, onTiming, routingAdvisor, routingTakeover } = {}) {
+  fetchImpl = fetch, sourceEnv = process.env, commandSandbox, keepRecentTokens, continuityFramePlacement, boundedRetirement, subAgents, defaultChildRoles = false, runStore, onStream, onTiming, routingAdvisor, routingTakeover } = {}) {
   invariant(text(workspaceRoot) && text(stateDir) && text(sessionId) && typeof authorize === 'function'
     && scope && ['tenantId', 'workspaceId', 'userId', 'agentId'].every(key => text(scope[key])), 'engine_runtime_invalid');
   const root = realpathSync(resolve(workspaceRoot));
@@ -267,14 +285,19 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   if (windows) privateDirectory(realpathSync(stateDir));
   const startingUrl = new URL(model.baseUrl);
   const studioRolePath = /^\/agentkit\/models\/routemind-role%3A[a-zA-Z0-9._-]+\/v1$/i;
-  const leadership = defaultChildRoles && model.protocol === 'openai-chat'
+  const isRouteMindRole = role => /^routemind-role:[a-zA-Z0-9._-]+\|/.test(role.modelProfileId ?? '');
+  const configuredRoles = nativeChildRoles({ subAgents });
+  const leadership = configuredRoles.some(isRouteMindRole)
+    && defaultChildRoles && startingUrl.protocol === 'http:' && model.protocol === 'openai-chat'
     && ['127.0.0.1', '[::1]'].includes(startingUrl.hostname) && studioRolePath.test(startingUrl.pathname);
+  // A reopened Studio session can still have roles pinned from an Auto turn.
+  const customRoles = defaultChildRoles && !leadership
+    ? configuredRoles.filter(role => !isRouteMindRole(role)) : configuredRoles;
   const description = admitEngineModel(leadership ? { ...model, compatibilityRule: 'kspmas-gateway' } : model);
   const summaryDescription = summaryModel ? admitEngineModel(summaryModel) : description;
   invariant(!description.input.includes('image') || summaryDescription.input.includes('image'), 'engine_summary_model_images_unsupported');
   invariant(summaryReasoningEffort === undefined || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(summaryReasoningEffort),
     'engine_summary_reasoning_effort_invalid');
-  const customRoles = nativeChildRoles({ subAgents });
   const supportsImages = description.input.includes('image');
   const store = runStore ?? new SqliteRunStore(join(stateDir, 'runs.sqlite'));
   const approvalEvidence = request => store.toolApprovalEvidence?.(request.scope, request.runId, request.call.callId)
@@ -290,7 +313,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const local = execution.localExecution(executionOptions);
   const workspace = createNativeWorkspaceTools({ workspaceRoot: root, stateDir: join(stateDir, 'workspace'), sessionId,
     authorize: request => decide(request, true) });
-  const deliveries = createEngineDeliveryJournal(join(stateDir, 'delivery'), () => workspace.captureDelivery());
+  const deliveries = createEngineDeliveryJournal(join(stateDir, 'delivery'), () => workspace.captureDelivery(), () => workspace.captureScope());
   const commands = windows ? null : createNativeLocalCommandTools({ workspaceRoot: root, stateRoot: join(stateDir, 'commands'), sessionId,
     settings: local.settings, sourceEnv: local.environment, outputPolicy: local.outputPolicy, environmentPolicy: local.environmentPolicy,
     shellPolicy: commandSandbox,
@@ -365,25 +388,68 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const leadsRepair = run => run.context.routedLeadRepairGoal === run.goalRevision;
   const leadPatchPublished = event => event.kind === 'tool.completed' && event.payload.name === 'native_child_merge'
     && event.payload.status === 'ok';
-  const declaredAcceptance = run => run.goal.trimEnd().split(/\r?\n/).at(-1)
-    .match(/^(?:验收命令|Acceptance command)\s*[:：]\s*\x60([^\x60]+)\x60[。.]?$/i)?.[1];
+  function settledLeadDelivery(run, observation) {
+    if (!observation) return null;
+    try {
+      const item = JSON.parse(observation.content);
+      const result = JSON.parse(item.result);
+      return item.source === 'child_result' && !item.textTruncated && item.childRunId === result.child_run_id
+        && run.childBudgetReservations.some(child => child.childRunId === item.childRunId
+          && child.childScope.agentId === run.scope.agentId + ':child:routemind-executor'
+          && child.settledUsageDigest !== null) ? result : null;
+    } catch { return null; }
+  }
   function workspaceAcceptance(run, configuration) {
     if (leadsRepair(run)) return 'ready';
+    if (run.pendingTools.length) return 'waiting_for_child_patch';
     const { maxWallMs, finalizationReserveWallMs } = configuration.limits;
     const executionTime = maxWallMs === null ? Infinity
       : maxWallMs - run.activeElapsedMs - finalizationReserveWallMs;
-    if (!run.childRunIds.length && executionTime > 0) return 'waiting_for_child_patch';
+    if (!run.childRunIds.length && executionTime > 0) {
+      // A directory listing adds no repair scope when the goal already names
+      // the only target and its verification command.
+      const declaredRepair = !!declaredWorkspaceScopePath(run.goal) && !!routedLeadCommand(run.goal);
+      const canUseObservation = run.usage.modelCalls === 1 && executionTime >= 25_000
+        && run.messages.some(message => !message.history && message.role === 'tool' && message.toolOutcome === 'ok'
+          && (!declaredRepair || message.name !== 'list_workspace_files'));
+      if (!canUseObservation && run.phase === 'preparing_context' && run.usage.modelCalls > 0 && customRoles.length === 1
+        && customRoles[0].name === 'routemind-executor'
+        && !run.messages.some(message => !message.history && message.toolCalls?.some(call => call.name === 'native_delegate'))) {
+        return { kind: 'delegate_executor', role: customRoles[0].name,
+          task: 'Implement the original user goal in the isolated workspace and validate the patch against the requested checks.' };
+      }
+      return 'waiting_for_child_patch';
+    }
     const events = store.events(run.scope, run.runId);
-    if (events.some(leadPatchPublished)) return 'ready';
+    const merged = events.some(leadPatchPublished);
+    if (merged && !currentWorkspaceCheckNeedsRepair(run, configuration)) return 'merged_patch';
     const delegate = events.findLast(event => event.kind === 'tool.completed' && event.payload.name === 'native_delegate');
     const child = run.children.find(item => item.runId === delegate?.payload.content?.child_run_id);
+    const delivery = settledLeadDelivery(run, run.messages.findLast(message => !message.history && message.kind === 'background_child_observation'));
     const failed = child?.state === 'failed' || delegate?.payload.status === 'error'
-      && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string';
-    if (failed && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
+      && delegate.payload.content?.status === 'failed' && typeof delegate.payload.content.child_run_id === 'string'
+      || delivery?.status === 'completed' && delivery.outcome !== 'verified'
+        && (!delivery.workspace_review || delivery.workspace_review.draft_only === true);
+    if ((merged || failed) && !run.childBudgetReservations.some(item => item.settledUsageDigest === null)) {
+      const executor = customRoles.find(role => role.name === 'routemind-executor');
+      const review = delivery?.workspace_review;
+      const supportsFollowup = configuration.tools.some(tool => tool.name === 'native_delegate'
+        && tool.parameters.properties?.continuation_of);
+      // A follow-up still needs time in its own window, with room after it
+      // for parent review and independent verification.
+      if (!merged && run.phase === 'preparing_context' && !run.planMode?.active && !run.queuedGuidance.length
+        && !run.pendingGuidanceIds?.length && !run.workspaceModifiedPaths.length
+        && run.context.executorRepairScheduledGoal !== run.goalRevision && executionTime >= 135_000
+        && supportsFollowup && executor && declaredWorkspaceScopePath(run.goal) === review?.path
+        && review?.draft_only === true && review.child_check?.exit_code > 0
+        && !review.child_check.timed_out && (review.diff || review.patch?.diff_digest)) {
+        return { kind: 'delegate_executor', role: executor.name, continuationOf: delivery.child_run_id,
+          task: 'Repair the existing isolated draft using the recorded failed check. Keep the changes that work, edit only the requested file, and verify the changed revision.' };
+      }
       const writeAdmitted = configuration.tools.some(tool => ['write_workspace_file', 'edit_workspace_file'].includes(tool.name)
         && (configuration.contract.allowedToolNames === null || configuration.contract.allowedToolNames.includes(tool.name)));
       if (writeAdmitted && executionTime >= 25_000) return 'lead_repair';
-      return 'child_patch_unavailable';
+      return merged ? 'ready' : 'child_patch_unavailable';
     }
     return executionTime <= 0 ? 'child_patch_unavailable' : 'waiting_for_child_patch';
   }
@@ -391,15 +457,39 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     approvalPolicy: DURABLE_APPROVAL,
     execute(request, lifecycle) {
       const owner = ownerOf(request);
+      if (leadership && owner === children && request.call.name === 'native_delegate'
+        && request.call.arguments.role === 'routemind-executor') {
+        const run = store.authority(request.scope, request.runId).snapshot;
+        const continuation = request.call.arguments.continuation_of;
+        if (continuation !== undefined && !store.events(run.scope, run.runId).some(event => event.kind === 'routing.executor_scheduled'
+          && event.payload.callId === request.call.callId && event.payload.continuationOf === continuation))
+          return { status: 'error', content: { error_code: 'child_followup_not_scheduled', executed: false } };
+        const declaration = run.messages.findLast(message => message.role === 'assistant'
+          && message.toolCalls?.some(call => call.callId === request.call.callId));
+        const first = declaration?.toolCalls?.find(call => call.name === 'native_delegate'
+          && call.arguments.role === 'routemind-executor' && !call.wireArgumentsInvalid);
+        const active = run.childBudgetReservations.find(child => child.settledUsageDigest === null
+          && child.childScope.agentId === run.scope.agentId + ':child:routemind-executor'
+          && child.parentToolCallId !== request.call.callId);
+        if (active || first && first.callId !== request.call.callId) {
+          const executor = active ?? run.childBudgetReservations.find(child => child.parentToolCallId === first?.callId);
+          return { status: 'ok', content: { status: 'already_delegated', executed: false,
+            ...(executor ? { child_run_id: executor.childRunId } : {}),
+            instruction: 'This reply already assigned the executor. Use the existing child result before requesting more work.' } };
+        }
+      }
       if (leadership && (owner === workspace || owner === commands) && !request.definition.readOnly) {
         const run = store.authority(request.scope, request.runId).snapshot;
         const leadRepair = leadsRepair(run);
         const args = request.call.arguments;
-        const verifiesPatch = request.call.name === 'run_command' && args.command === declaredAcceptance(run) && !args.background
+        const verifiesPatch = request.call.name === 'run_command' && args.command === routedLeadCommand(run.goal) && !args.background
           && (!args.cwd || args.cwd === '.' || typeof args.cwd === 'string' && isAbsolute(args.cwd) && resolve(args.cwd) === root)
           && (!args.env || !Object.keys(args.env).length)
           && (leadRepair || store.events(request.scope, request.runId).some(leadPatchPublished));
         const repairsPatch = leadRepair && owner === workspace && ['write_workspace_file', 'edit_workspace_file'].includes(request.call.name);
+        if (leadRepair && !verifiesPatch && !repairsPatch) return { status: 'error', content: {
+          code: 'routemind_lead_repair_scope', executed: false, acceptanceCommand: routedLeadCommand(run.goal) ?? null,
+          message: 'You own the repair now. Read and edit the target directly. Only the declared acceptance command can run, in the foreground at the workspace root with its default environment.' } };
         if (!verifiesPatch && !repairsPatch) return { status: 'error', content: { code: 'routemind_delegate_implementation', executed: false,
             message: 'Delegate implementation to the authorized executor and publish the reviewed patch before acceptance.' } };
       }
@@ -434,6 +524,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const profile = { profileId: 'engine', profileVersion: digest(description), providerFamily: description.protocol,
     compatibilityDigest: digest(description), supportsImages, ...engineImageBudget(description), discoveredToolExposure: 'direct-after-search/v1', streamTimeoutPolicy: 'idle/v1',
     ...(chatUsage ? { chatUsagePolicy: chatUsage } : {}), maxRetries: 2, ...context.profile,
+    ...(studioRouteMindBalanced(model) ? { scopedDraftActionPolicy: 'required-tool/v1' } : {}),
     ...(description.reasoningEffort === undefined ? {} : { reasoningEffort: description.reasoningEffort }),
     maxOutputTokens: description.maxOutputTokens, contextWindow: description.contextWindow,
     requestTimeoutMs: description.requestTimeoutMs, providerReplayMode: 'reasoning_content',
@@ -487,24 +578,46 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     const providerCompatibilityPolicy = admitProviderCompatibilityPolicy('kspmas-gateway', {
       protocol: 'openai-chat', model: request.routingModel.modelId, baseUrl: description.baseUrl,
     });
+    return { ...withoutPriorRouteReplay(request), profile: { ...request.profile, providerCompatibilityPolicy } };
+  }
+  function withoutPriorRouteReplay(request) {
     const handoff = request.messages.findLastIndex(message => message.kind === 'routing_handoff');
-    const messages = handoff < 0 ? request.messages : request.messages.map((message, index) => {
+    if (handoff < 0) return request;
+    const messages = request.messages.map((message, index) => {
       if (index >= handoff) return message;
       const { providerReplay, replayToolIds, providerReplayProjection, ...portable } = message;
       return portable;
     });
-    return { ...request, profile: { ...request.profile, providerCompatibilityPolicy }, messages };
+    return { ...request, messages };
   }
+  const projectDefaultWire = request => studioRouteMindAuto(model) ? withoutPriorRouteReplay(request) : request;
   function projectLeadership(request) {
-    if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly
-      || !request.tools.some(tool => tool.name === 'native_delegate')) return request;
+    if (!leadership || (request.purpose !== undefined && request.purpose !== 'task') || request.finalizationOnly) return request;
+    const delegation = request.tools.find(tool => tool.name === 'native_delegate');
+    if (!delegation) return request;
     const run = store.authority(request.scope, request.runId).snapshot;
     if (leadsRepair(run)) return request;
     const turn = run.messages.filter(message => !message.history);
-    if (turn.some(message => message.toolCalls?.some(call => call.name === 'native_delegate'))) return request;
+    if (turn.some(message => message.toolCalls?.some(call => call.name === 'native_delegate'))) {
+      const lastReply = turn.findLastIndex(message => message.role === 'assistant');
+      const observation = turn.slice(lastReply + 1).findLast(message => message.kind === 'background_child_observation');
+      if (!observation || !request.messages.some(message => message.kind === observation.kind && message.content === observation.content)
+        || run.workspaceModifiedPaths.length || run.queuedGuidance.length || run.pendingGuidanceIds?.length) return request;
+      const merge = request.tools.find(tool => tool.name === 'native_child_merge');
+      const read = request.tools.find(tool => tool.name === 'read_workspace_file');
+      if (!merge || !read) return request;
+      const result = settledLeadDelivery(run, observation);
+      const review = result?.workspace_review;
+      if (result?.status !== 'completed' || review?.child_check?.exit_code !== 0
+        || !text(review.diff) && !review.patch) return request;
+      const page = review.patch?.total_chars && request.tools.find(tool => tool.name === 'native_child_result');
+      return { ...request, tools: [merge, read, ...(page ? [page] : [])], toolChoice: 'auto' };
+    }
     if (turn.some(message => message.role === 'tool' || message.kind === 'output_limit_reasoning_observation'
       || message.kind === 'output_limit_restart_observation')) {
-      return { ...request, toolChoice: { type: 'function', function: { name: 'native_delegate' } } };
+      // Some gateways accept a named choice but select a different advertised
+      // tool. Expose just delegation once the lead has its observation.
+      return { ...request, tools: [delegation], toolChoice: 'required' };
     }
     return { ...request, toolChoice: 'required' };
   }
@@ -513,7 +626,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     countRequest: request => request.routingModel
       ? takeoverCounter.countRequest(projectRoutedRequest(request))
       : useSummary(request) ? summaryCounter.countRequest(projectBoundSummary(request))
-        : context.port.tokens.countRequest(request) } };
+        : context.port.tokens.countRequest(projectDefaultWire(request)) } };
   const contextPolicy = { ...context.policy, taskOutputBudget: 'remaining-context/v1',
     summaryRequestBudget: 'remaining-context/v1', summaryInputPolicy: 'tool-result-preview/v1', summaryProfile,
     summaryOutputCeiling: summaryProfile.maxOutputTokens };
@@ -525,12 +638,14 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const takeoverPort = createNativeModelPort({ fetchImpl, resolveProfile: async (_profile, request) => {
     // Credentials stay in the authenticated Studio proxy.
     const url = new URL(description.baseUrl);
-    invariant(description.protocol === 'openai-chat' && studioRouteMindGateway(url), 'engine_routing_takeover_unavailable');
+    invariant(studioRouteMindAuto(model) && routingTakeover && routingTakeover.enabled?.(request.runId) !== false,
+      'engine_routing_takeover_unavailable');
     url.pathname = '/agentkit/models/' + encodeURIComponent('routemind-role:' + request.routingModel.profileId) + '/v1';
     return { protocol: 'openai-chat', baseUrl: url.href, apiKey: await model.apiKey(), model: request.routingModel.modelId };
   } });
   const runModelPort = { ...modelPort, generate(request, emit) {
-    if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request) : projectLeadership(request), emit);
+    if (!request.routingModel) return modelPort.generate(useSummary(request) ? projectBoundSummary(request)
+      : projectBalancedActionRecovery(projectLeadership(projectDefaultWire(request)), model), emit);
     return takeoverPort.generate(projectRoutedRequest(request), emit);
   } };
   const background = createBackgroundCommandPort({ scope, store, readers: commands ? { local_process: commands.reader } : {} });
@@ -546,7 +661,7 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
       const fileWorkspaces = createStudioNativeChildWorkspaces({ workspaceRoot: root, stateDir });
       const commandResource = commands ? childCommandResource({ ...local.binding,
         controls: { ...local.binding.controls, shellPolicy: commandSandbox ?? local.binding.controls.shellPolicy } }) : null;
-      children = await createNativeChildren({ roles, scope, sessionId, store, tools: childTools, fileWorkspaces,
+      children = await createNativeChildren({ roles, scope, sessionId, store, tools: childTools, fileWorkspaces, inheritParentRecovery: true,
         commandResource, isClosed: () => lifetime.signal.aborted, detachSignal: lifetime.signal,
         restrictTools: (tools, parent) => tools.flatMap(tool => {
           if (!childTools.some(definition => definition.name === tool.name)) return [tool];
@@ -610,8 +725,9 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
         ? { descriptions: roles.map(role => role.description || role.instructions.slice(0, 200)) } : undefined);
       if (leadership) {
         const delegate = delegationTools.find(tool => tool.name === 'native_delegate');
-        const { role, task } = delegate.parameters.properties;
-        delegate.parameters.properties = { role, task: { ...task, maxLength: 8000 } };
+        const { role, task, continuation_of } = delegate.parameters.properties;
+        delegate.parameters.properties = { role, task: { ...task, maxLength: 8000 },
+          continuation_of: { ...continuation_of, description: 'Reserved for an executor follow-up scheduled by the host.' } };
         delegate.description = 'Start the isolated executor and return its result. Pass only role and task. '
           + 'The executor receives the original brief separately. In task, describe the key implementation decision and risks in at most 1000 characters. '
           + 'Do not include the patch or repeat the brief.';
@@ -632,14 +748,15 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   const ports = { model: runModelPort, tools, workspace,
     context: engineContextPort(contextPort, callHostContext),
     verification: { ...engineVerificationPort(store, callHostVerification, digest,
-      request => workspace.capture(request).revision), ...(leadership ? { workspaceAcceptance } : {}) },
+      request => workspace.capture(request).revision, deliveries.scopeChanges, root), ...(leadership ? { workspaceAcceptance } : {}) },
     hooks: engineHookPort(callHostHook, request => {
       const { snapshot } = store.authority(request.scope, request.runId);
       const indexes = new Set(request.input.compaction.messageRefs.map(ref => Number(ref.split(':', 3)[1])));
       return engineUserObservations(store, request.scope, snapshot, { indexes });
     }),
     artifacts, background, ...(children ? { children: children.owner } : {}) };
-  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming, routingAdvisor, routingTakeover, yieldToHost: () => scheduler.yield() });
+  const kernel = new NativeKernel({ store, owner, digest, ports, onStream, onTiming,
+    ...(studioRouteMindAuto(model) ? { routingAdvisor, routingTakeover } : {}), yieldToHost: () => scheduler.yield() });
 
   function prepareRun({ runId, objective, conversation, inputImages, hostInstructions = '', hostTools, toolPolicy,
     hostContext, hostHooks, hostVerification, executionPolicy, preset: presetName, maxModelCalls = null,
@@ -673,6 +790,15 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
     if (verification?.verifierRef === ENGINE_COMMAND_VERIFIER) {
       invariant(verification.evidenceTools.length === 0, 'engine_command_verification_evidence_invalid');
       if (runtimeTools.some(tool => tool.name === 'run_command')) verification.evidenceTools = ['run_command'];
+      const scopePath = ['1', '2'].includes(verification.verifierVersion) && declaredWorkspaceScopePath(objective);
+      if (scopePath) verification.workspaceScopePath = scopePath;
+      // Bind the user's own trailing declarations once, with the Run. The Host cannot supply them,
+      // and later model output, examples and quoted blocks in the goal never change them.
+      if (verification.verifierVersion === '1') {
+        const declared = declaredWorkspaceReceipt(objective);
+        verification.workspaceReceiptDelivery = declared.delivery;
+        verification.acceptanceCommand = declared.single ? declared.command : null;
+      }
     }
     const effectBound = hosted.some(tool => tool.hostEffectProtocol === ENGINE_HOST_EFFECT);
     const scopedCallbacks = contextSources.length || hooks.definitions.length || effectBound || !!verification;
@@ -706,7 +832,9 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
           ...runtimeTools.map(tool => (tool.timeoutMs ?? 0) + 10000)) },
       modelRecoveryPolicy: nativeModelRecoveryPolicy(description), modelSurface,
       contextPolicy: { ...contextPolicy,
-        continuityProjection: 'decision-input/v2', commandOutputProjection: 'receipt-preview/v1' },
+        continuityProjection: 'decision-input/v2', commandOutputProjection: 'receipt-preview/v1',
+        ...(continuityFramePlacement === undefined ? {} : { continuityFramePlacement }),
+        ...(boundedRetirement === undefined ? {} : { boundedRetirement }) },
       backgroundNotificationPolicy: 'completed-before-model/v1', todoPolicy: 'session-todos/v1',
       ...(durableApprovals && children ? { childLifecyclePolicy: 'owned-background/v2', childApprovalPolicy: 'owned-child-approval/v1',
         ...(defaultChildRoles ? { childAllocationPolicy: 'parent-shared/v1' } : {}) } : {}),
@@ -721,7 +849,8 @@ export async function createEngineRuntime({ workspaceRoot, stateDir, sessionId, 
   /** Admit a new Run. The Run freezes the preset and instructions it starts with. */
   function start(input) {
     const { identity, configuration, preset, hostTools } = prepareRun(input);
-    try { deliveries.begin(input.runId); } catch { /* Optional presentation evidence. */ }
+    try { deliveries.begin(input.runId, configuration.hostVerification?.workspaceScopePath); }
+    catch { /* The verifier reports any unavailable scope observation. */ }
     kernel.start(initialSnapshot(identity, configuration, digest(configuration)), configuration);
     return { runId: input.runId, preset, hostTools };
   }

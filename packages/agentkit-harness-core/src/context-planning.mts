@@ -1,6 +1,8 @@
+import { balancedInputRecovery } from './balanced-input-recovery.mjs';
+import { isApprovalDenialReason } from './approval-outcome.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
-  ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage } from './contracts.mjs';
+  ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage, WorkspaceReadView } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
 import { directoryProgressQuote } from './directory-progress.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -9,15 +11,18 @@ import { assertHookFeedbackRetained } from './hook-runtime.mjs';
 import { providerRetryBudget, providerRetryDeadline, retryDeadline, retryDelay } from './retry.mjs';
 import { artifactProgressIdentity } from './artifact-runtime.mjs';
 import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
-import { sourceReuseProjector } from './context-source-reuse.mjs';
+import { currentReturnedRepairSource, returnedToDefault, sourceReuseProjector } from './context-source-reuse.mjs';
 import { defaultToolPruningThreshold, projectOldToolResults, toolPruningIdleElapsed } from './context-microcompact.mjs';
 import { summaryContinuityInstructions, validSummaryContinuity } from './summary-continuity.mjs';
-import { responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
+import { recoveryViewPending, responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
 import { verificationModelView } from './model-surface.mjs';
 import { currentInstructionContribution, hostInstructionContribution } from './context-contributions.mjs';
 import { projectBackgroundCommands } from './background-contract.mjs';
 import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
+import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
+import { returningWithinRun } from './execution-routing-takeover.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -25,10 +30,85 @@ export interface ContextCounters {
   countRequest(messages: Message[], tools: ToolDefinition[], purpose: 'task' | 'compaction' | 'delivery_review', maxOutputTokens: number): Promise<number>;
   countText(text: string): Promise<number>;
   countMessage?(message: Message): Promise<number>;
+  confirmReadViews?: (views: import('./contracts.mjs').WorkspaceReadView[]) => Promise<boolean>;
 }
 const emptyState = (): ContextPlanningState => ({ history: null, compaction: null, compactions: 0,
   compactionsWithoutProgress: 0, progressDigest: null, lastModelCall: 0 });
 export const contextMessageRef = (message: Message, index: number, digest: (value: unknown) => string): string => `message:${index}:${digest(message)}`;
+
+function nonMutatingRepairReceipt(message: Message, config: RunConfiguration): boolean {
+  if (message.history) return false;
+  if (message.toolOutcome === 'ok') return config.tools.some(tool => tool.name === message.name && tool.readOnly);
+  if (message.toolOutcome !== 'error' || message.content.length > 16_384) return false;
+  try {
+    const result = JSON.parse(message.content);
+    return result?.executed === false && isApprovalDenialReason(result.code);
+  } catch { return false; }
+}
+
+function scopedRepairContext(snapshot: RunSnapshot, config: RunConfiguration, digest: (value: unknown) => string) {
+  const retired = new Map<string, string>();
+  let currentDraft: { id: string; content: string; index: number } | undefined;
+  if (config.outputRecoveryPolicy === 'response-boundary/v9' && config.hostVerification?.workspaceScopePath
+    && boundWorkspaceReceiptDelivery(snapshot, config)) {
+    const canRetainDiagnosis = !snapshot.planMode?.active && workspaceReceiptRepairPending(snapshot, config)
+      && !snapshot.workspaceDirtySinceCheckpoint
+      && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length
+      && !snapshot.executionRoutingTakeover?.pending && snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId;
+    let afterCheck = -1;
+    if (canRetainDiagnosis) {
+      for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+        const message = snapshot.messages[index]!;
+        if (message.role === 'user' && message.kind === 'verification_observation' && !message.history) {
+          afterCheck = index;
+          break;
+        }
+      }
+    }
+    for (let index = 1; index < snapshot.messages.length; index++) {
+      const fragment = snapshot.messages[index - 1]!, observation = snapshot.messages[index]!;
+      const id = fragment.continuationResponseId;
+      if (fragment.role !== 'assistant' || fragment.kind !== 'continuation_fragment' || fragment.history
+        || fragment.media?.length || fragment.toolCalls?.length || !id
+        || observation.role !== 'user' || observation.kind !== 'continuation_observation' || observation.history
+        || observation.continuationMode !== 'task_resume' || observation.continuationResponseId !== id
+        || observation.continuationFragmentDigest !== digest(fragment.content)) continue;
+      retired.set(id, fragment.content);
+      // Brief visible diagnoses can help the next inference reuse work. Only
+      // keep the latest one after the current check, and only complete prose.
+      if (afterCheck < 0 || index - 1 <= afterCheck) continue;
+      currentDraft = undefined;
+      if (fragment.content.length > 512 || fragment.content.includes('```')) continue;
+      const end = [...fragment.content.matchAll(/[。！？]|[.!?](?=\s|$)/gu)].at(-1);
+      if (end !== undefined) currentDraft = { id, content: fragment.content.slice(0, end.index + 1), index: index - 1 };
+    }
+    if (currentDraft) {
+      const following = snapshot.messages.slice(afterCheck + 1);
+      const receipts = following.filter(message => message.role === 'tool');
+      const draftOffset = currentDraft.index - afterCheck - 1;
+      // Read-only observations and denied effects can precede the diagnosis
+      // without making the current workspace check stale.
+      if (snapshot.verificationToolCalls === null || receipts.length !== snapshot.usage.toolCalls - snapshot.verificationToolCalls
+        || receipts.length && snapshot.workspaceObservationStatus !== 'captured'
+        || receipts.some(message => !nonMutatingRepairReceipt(message, config))
+        || following.slice(draftOffset + 1).some(message => message.role === 'tool')
+        || following.some(message => message.role === 'user' && (message.inputId !== undefined || !message.kind
+          || message.kind === 'user_input' || message.kind === 'guidance'))) currentDraft = undefined;
+    }
+  }
+  // This affects the counted request only. The original fragment remains
+  // visible in the journal, and sealed response suffixes keep their text.
+  return (messages: Message[]) => retired.size ? messages.map(message => {
+    if (message.role !== 'assistant' || message.kind !== 'continuation_fragment' || !message.continuationResponseId
+      || retired.get(message.continuationResponseId) !== message.content) return message;
+    const { providerReplay: _replay, replayToolIds: _ids, providerReplayProjection: _projection, ...visible } = message;
+    if (message.continuationResponseId === currentDraft?.id) return { ...visible,
+      content: 'Unverified diagnosis from the interrupted repair attempt: ' + currentDraft.content
+        + '\nCheck it against the current source and verification evidence. If it fits, make one small in-place repair for the first reported failure. No action from the interrupted response was applied.' };
+    return { ...visible, content: 'The previous workspace repair attempt reached the output limit before completing an action. Continue from the current workspace and the committed verification receipts.' };
+  }) : messages;
+}
+
 function historicalEntry(message: Message, index: number, digest: (value: unknown) => string, projection = message): ObjectValue {
   const projected = copy(projection);
   // Private provider protocol belongs only to live retained assistant frames.
@@ -39,18 +119,24 @@ function historicalEntry(message: Message, index: number, digest: (value: unknow
   }));
   return { ref: contextMessageRef(message, index, digest), payloadDigest: digest(message), message: projected as unknown as ObjectValue };
 }
-function routingReceiptSummary(source: { message: Message; ref: string }[], tools: ToolDefinition[]): string | null {
+function routingReceiptSummary(source: { message: Message; ref: string }[], tools: ToolDefinition[],
+  scope?: { path: string; latestContinuityRetained: boolean }): string | null {
   const names = new Set(tools.filter(tool => tool.readOnly && (tool.contextRole === 'workspace_read'
     || ['workspace_status', 'list_workspace_files'].includes(tool.name))).map(tool => tool.name));
   const evidence: string[] = [], failures: string[] = [];
   const calls = new Map<string, NonNullable<Message['toolCalls']>[number]>();
   let cutoffs = 0;
   for (const { message, ref } of source) {
+    if (scope?.latestContinuityRetained && message.role === 'user' && message.kind === CONTINUITY_STATE && !message.media?.length) continue;
     if (message.kind === 'output_limit_reasoning_observation' && message.role === 'user' && !message.media?.length) {
       cutoffs++; continue;
     }
-    if (message.role === 'assistant' && !message.content && !message.media?.length && message.toolCalls?.length
+    if (message.role === 'assistant' && !message.media?.length && message.toolCalls?.length
       && message.toolCalls.every(call => names.has(call.name) || call.name === 'run_command')) {
+      if (message.content) {
+        if (!scope || message.content.length > 200 || message.toolCalls.some(call => !names.has(call.name))) return null;
+        evidence.push(canonical({ ref, historicalAssistantNote: message.content }));
+      }
       for (const call of message.toolCalls) calls.set(call.callId, call);
       continue;
     }
@@ -74,8 +160,10 @@ function routingReceiptSummary(source: { message: Message; ref: string }[], tool
       if (call.name === 'read_workspace_file') {
         if (result.path !== call.arguments.path || typeof result.path !== 'string' || result.path.length > 240
           || typeof result.content !== 'string') return null;
+        const preview = !scope ? 480 : result.path === scope.path ? 200 : 0;
         evidence.push(canonical({ ref, path: result.path, range: result.read_range ?? null,
-          contentPreview: result.content.slice(0, 480), partial: result.content.length > 480 || !!result.partial || !!result.truncated,
+          ...(preview ? { contentPreview: result.content.slice(0, preview) } : {}),
+          partial: result.content.length > preview || !!result.partial || !!result.truncated,
           rereadIfNeeded: true }));
         continue;
       }
@@ -139,7 +227,8 @@ export function contextContinuity(snapshot: RunSnapshot, config: RunConfiguratio
   const counts = ({ modelCalls, toolCalls }: Usage) => ({ modelCalls, toolCalls });
   const budgets = ['maxWallMs', 'maxModelCalls', 'maxToolCalls', 'maxRepairs', 'maxSubagentDepth',
     'finalizationReserveModelCalls', 'finalizationReserveWallMs', 'verificationReserveModelCalls'] as const;
-  const limits = Object.fromEntries(budgets.filter(key => config.limits[key] !== null).map(key => [key, config.limits[key]]));
+  const limits = { ...Object.fromEntries(budgets.filter(key => config.limits[key] !== null).map(key => [key, config.limits[key]])),
+    ...(config.limits.deadlineAt === undefined ? {} : { deadlineAt: config.limits.deadlineAt }) };
   const optional = ['workspaceRevision', 'workspaceModifiedPaths', 'artifactRefs', 'pendingInteraction', 'childBudgetReservations',
     'childRunIds', 'childApproval', 'children', 'backgroundCommands', 'verification'];
   const model = { ...full, schemaVersion: 'agentkit.native-context-continuity/v3', contract, limits,
@@ -173,7 +262,12 @@ export function splitContextContinuity(continuity: ObjectValue): { fixed: Object
     note: 'Fixed run facts. Current state is in the latest execution_continuity message with part=current; fields omitted there are empty.' };
   const current: Record<string, unknown> = { part: 'current' };
   for (const [key, value] of Object.entries(continuity)) {
-    if (STATIC_CONTINUITY_KEYS.includes(key)) fixed[key] = value;
+    if (key === 'limits' && value && typeof value === 'object' && !Array.isArray(value) && typeof value.deadlineAt === 'number') {
+      // The absolute deadline is stable. The driver-only active-time cap is
+      // recalculated even between preparation steps of the same request.
+      const { maxWallMs: _activeTimeCap, ...staticLimits } = value;
+      fixed.limits = staticLimits;
+    } else if (STATIC_CONTINUITY_KEYS.includes(key)) fixed[key] = value;
     else if (key === 'backgroundCommands' && Array.isArray(value)) {
       const pending = value.filter(command => !(command as { notified?: boolean }).notified);
       if (pending.length) current.backgroundCommands = pending;
@@ -182,7 +276,7 @@ export function splitContextContinuity(continuity: ObjectValue): { fixed: Object
   }
   return { fixed: fixed as ObjectValue, current: current as ObjectValue };
 }
-const CONTINUITY_STATE = 'execution_continuity_state';
+export const CONTINUITY_STATE = 'execution_continuity_state';
 
 function latestContinuityState(messages: Message[]): Message | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -247,13 +341,14 @@ function composeContext(messages: Message[], summary: string, continuity: Object
 }
 function activeIndexes(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration, digest: (value: unknown) => string): number[] {
   const history = state.history, messages = snapshot.messages;
-  if (!history) return messages.map((_, index) => index);
+  const current = (message: Message) => currentRoutingAdvisorObservation(snapshot, message, digest);
+  if (!history) return messages.flatMap((message, index) => current(message) ? [index] : []);
   invariant(history.tokenizerDigest === config.contextPolicy!.tokenizerDigest && history.contractDigest === digest(config.contract)
     && history.prefixCount <= messages.length && history.prefixDigest === digest(messages.slice(0, history.prefixCount))
     && history.summary.trim(), 'context_history_binding_mismatch');
   const refs = refsOf(messages, digest), retained = new Set(history.retainedRefs);
   invariant(retained.size === history.retainedRefs.length && history.retainedRefs.every(ref => refs.slice(0, history.prefixCount).includes(ref)), 'context_history_refs_invalid');
-  return messages.flatMap((_, index) => index >= history.prefixCount || retained.has(refs[index]!) ? [index] : []);
+  return messages.flatMap((message, index) => current(message) && (index >= history.prefixCount || retained.has(refs[index]!)) ? [index] : []);
 }
 function groupsOf(messages: Message[], indexes: number[]): number[][] {
   validateContextMessages(indexes.map(index => messages[index]!));
@@ -270,8 +365,48 @@ function groupsOf(messages: Message[], indexes: number[]): number[][] {
   invariant(group === null, 'context_pending_tool_protocol');
   return groups;
 }
+// After repeated empty responses, a parallel read batch has already been seen.
+// Keep its first file and files named by the user in full. Other successful
+// reads can be previewed without discarding the tool-call frames or receipts.
+function recoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs: string[], tools: ToolDefinition[]): Set<string> {
+  const batches = groups.filter(group => snapshot.messages[group[0]!]!.toolCalls?.length);
+  const selected = new Set(batches.slice(0, -1).flatMap(group => group.slice(1).map(index => refs[index]!)));
+  const latest = batches.at(-1);
+  if (!latest) return selected;
+  const calls = snapshot.messages[latest[0]!]!.toolCalls!;
+  if (calls.length < 2 || !calls.every(call => tools.some(tool => tool.name === call.name && tool.contextRole === 'workspace_read'))) return selected;
+  for (const index of latest.slice(1)) {
+    const call = calls.find(item => item.callId === snapshot.messages[index]!.callId);
+    const path = call?.arguments.path;
+    if (!call || call === calls[0] || typeof path !== 'string' || !path || snapshot.goal.includes(path)) continue;
+    selected.add(refs[index]!);
+  }
+  return selected;
+}
+function scopedRecoveryReadRefs(snapshot: RunSnapshot, groups: number[][], refs: string[], path: string): Set<string> {
+  const selected = new Set<string>();
+  for (const [start, ...results] of groups) {
+    const calls = snapshot.messages[start!]!.toolCalls;
+    if (!calls?.length) continue;
+    for (const index of results) {
+      const call = calls.find(item => item.callId === snapshot.messages[index]!.callId);
+      const requested = call?.arguments.path;
+      if (call?.name !== 'read_workspace_file' || typeof requested !== 'string') continue;
+      const source = requested.replace(/^\.\//, '');
+      if (source === path || snapshot.goal.includes(source) || source.includes('\\')
+        || source.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      selected.add(refs[index]!);
+    }
+  }
+  return selected;
+}
 function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: RunConfiguration): Set<number> {
   const mandatory = new Set<number>(), messages = snapshot.messages;
+  const returnSource = currentReturnedRepairSource(snapshot);
+  if (returnSource) {
+    const group = groups.find(items => items.some(index => messages[index]!.callId === returnSource.callId));
+    for (const index of group ?? []) mandatory.add(index);
+  }
   if (responseBoundaryRecovery(config))
     for (const pair of responseContinuationPairs(messages)) for (const index of pair) mandatory.add(index);
   // The next inference must observe the just-completed batch, but that must
@@ -291,6 +426,7 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
     return message.role === 'system' && (!journal || message.kind !== 'host_request_guidance')
       || message === continuityState || index === latestFrame || latestFrame > 0 && group.includes(latestFrame - 1)
       || message.kind === 'session_injection' && !message.history
+      || message.kind === 'routing_advisor_observation'
       || message.persistent || pendingFeedback.has(canonical(message))
       || message.kind === 'guidance' && !message.history && message.inputId !== undefined && pendingGuidance.has(message.inputId)
       || message.role === 'user' && !message.kind;
@@ -310,20 +446,116 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
   invariant(goal >= 0, 'context_goal_missing'); mandatory.add(goal);
   return mandatory;
 }
+/** Room a bounded request leaves for the turns that follow a retirement. */
+function boundedHistoryHeadroom(inputCeiling: number): number {
+  return Math.floor(inputCeiling / 4);
+}
+/** A run of the declared check that failed on the revision in front of the model. */
+function failedCheckReceipt(message: Message, call: NonNullable<Message['toolCalls']>[number] | undefined, command: string,
+  revision: string | null): boolean {
+  if (message.role !== 'tool' || message.name !== 'run_command' || (message.toolOutcome ?? 'ok') !== 'ok' || !revision) return false;
+  if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env) return false;
+  try {
+    const output = JSON.parse(message.content), observation = output?.workspace_observation;
+    return output?.command === command && output.exit_code > 0 && output.status === 'failed' && output.evidence_incomplete === false
+      && observation?.contract === 'agentkit.workspace-change-observation/v1' && observation.status === 'captured'
+      && observation.revision === revision;
+  } catch { return false; }
+}
+/** The whole files a group read, as the engine journaled them: from the first line to the last and
+ * nothing cut off. A listing or a search beside the reads is allowed; a cut-off read is not. */
+function completeSourceReads(group: number[], messages: Message[], definitions: Map<string, ToolDefinition>):
+  WorkspaceReadView[] | null {
+  const calls = messages[group[0]!]!.toolCalls;
+  if (!calls?.length) return null;
+  const reads: WorkspaceReadView[] = [];
+  let taken = 0;
+  for (const index of group.slice(1)) {
+    const message = messages[index]!, call = calls.find(item => item.callId === message.callId);
+    if (message.role !== 'tool' || (message.toolOutcome ?? 'ok') !== 'ok') return null;
+    if (call?.name !== 'read_workspace_file') {
+      if (!definitions.get(call?.name ?? '')?.readOnly) return null;
+      continue;
+    }
+    taken++;
+    try {
+      const receipt = JSON.parse(message.content), content = receipt?.status === 'ok' ? receipt.content : receipt;
+      const range = content?.read_range;
+      if (content?.ok !== true || content.path !== call.arguments.path || typeof content.content !== 'string' || !content.content
+        || content.partial !== false || content.truncated !== false || !range || range.start !== 1 || range.end !== content.total_lines) return null;
+      reads.push({ path: content.path, content: content.content, lineNumbers: call.arguments.include_line_numbers !== false });
+    } catch { return null; }
+  }
+  return reads.length && reads.length === taken ? reads : null;
+}
+/** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
+ * source files go after other observations, and only while the file still shows what was read:
+ * a read older than a later edit or carried from another workspace revision counts only when the
+ * workspace confirms it. The source the Host scheduled for the repair, the latest read of each
+ * file this Run edited and the receipt of the failed check go after both. */
+async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
+  refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
+  Promise<{ source: number[][]; evidence: number[][] }> {
+  const route = snapshot.executionRoutingTakeover;
+  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], evidence: [] };
+  const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
+    typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
+  const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const source: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  for (const group of groups) {
+    const calls = messages[group[0]!]!.toolCalls;
+    if (!calls?.length) continue;
+    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId))) evidence.push(group);
+    for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
+    if (command && group.slice(1).some(index => failedCheckReceipt(messages[index]!,
+      calls.find(call => call.callId === messages[index]!.callId), command, snapshot.workspaceRevision))) evidence.push(group);
+  }
+  let lastMutation = -1;
+  const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
+  for (const index of indexes) for (const call of messages[index]!.toolCalls ?? []) {
+    const definition = definitions.get(call.name);
+    if (!definition || !definition.readOnly && definition.contextRole !== 'task_planning') lastMutation = index;
+  }
+  const carried = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
+    || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
+  for (const group of groups) {
+    const reads = completeSourceReads(group, messages, definitions);
+    if (!reads) continue;
+    const fresh = group[0]! > lastMutation && !group.some(index => carried.has(refs[index]!));
+    if (fresh || confirmReadViews && await confirmReadViews(reads)) source.push(group);
+  }
+  // A read is kept for the file it shows: an older copy gives way to the newest one.
+  const newest = new Map<string, number>();
+  for (const group of [...source].reverse()) {
+    const paths = completeSourceReads(group, messages, definitions)!.map(read => read.path.replace(/^\.\//, ''));
+    for (const path of paths) if (!newest.has(path)) newest.set(path, group[0]!);
+  }
+  const current = source.filter(group => [...newest.values()].includes(group[0]!));
+  for (const start of latestEdited.values()) {
+    const group = groups.find(item => item[0] === start);
+    if (group && !evidence.includes(group)) evidence.push(group);
+  }
+  return { source: current, evidence };
+}
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = []): Promise<number[] | null> {
+  workingSet: number[][] = [], tiers?: { source: number[][]; evidence: number[][] }): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
     return kind === 'verification_feedback' || kind === 'verification_observation';
   });
   const useful = new Set(workingSet.map(group => group[0]));
+  // The working set and complete source reads are retired after other observations; the evidence of
+  // a takeover's repair is retired after both. A stable sort keeps each class in journal order.
+  const kept = new Set([...(tiers?.source ?? []), ...workingSet].map(group => group[0]));
+  const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
-  const ordered = [...optional.filter(group => !useful.has(group[0])), ...optional.filter(group => useful.has(group[0]))];
+  const ordered = [...optional].sort((a, b) => (last.has(a[0]!) ? 2 : kept.has(a[0]!) ? 1 : 0) - (last.has(b[0]!) ? 2 : kept.has(b[0]!) ? 1 : 0));
   let best: number[] | null = null, low = 1, high = ordered.length;
   while (low <= high) {
     const count = Math.floor((low + high) / 2);
@@ -334,9 +566,91 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   }
   return best;
 }
+async function balancedRepairIndexes(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], source: number[],
+  path: string, digest: (value: unknown) => string, confirmReadViews: ContextCounters['confirmReadViews']) {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command) return undefined;
+  const messages = snapshot.messages;
+  const reads = sourceWorkingSetGroup(source.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
+  if (!reads || !reads.some(read => read.path === path) || confirmReadViews && !await confirmReadViews(reads)) return undefined;
+  const requiredCall = workspaceAcceptanceCallId(snapshot, command, digest);
+  const report = [...groups].reverse().find(group => group.some(index => {
+    const message = messages[index]!;
+    return message.role === 'user' && !message.history && message.kind === 'verification_observation';
+  }));
+  if (!report) return undefined;
+  const receipt = [...groups].reverse().find(group => group[0]! < report[0]! && group.some(index => {
+    const message = messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command' || message.toolOutcome !== 'ok') return false;
+    if (message.callId === requiredCall) return true;
+    // An already-verified check may have been requested by the model.
+    // Keep it only when the command and captured revision are both exact.
+    const call = messages[group[0]!]!.toolCalls?.find(item => item.callId === message.callId);
+    if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background
+      || call.arguments.env || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') return false;
+    try {
+      const output = JSON.parse(message.content);
+      const observation = output?.workspace_observation;
+      return output?.backend === 'sandbox/local_process' && output.command === command && output.evidence_incomplete === false
+        && output.status === 'failed' && Number.isSafeInteger(output.exit_code) && output.exit_code > 0
+        && observation?.contract === 'agentkit.workspace-change-observation/v1' && observation.status === 'captured'
+        && observation.revision === snapshot.workspaceRevision;
+    } catch { return false; }
+  }));
+  if (!receipt) return undefined;
+  const keep = mandatoryIndexes(snapshot, groups, config);
+  for (const index of [...receipt, ...report]) keep.add(index);
+  const selected = groups.flatMap(group => group[0]! >= source[0]! || group.some(index => {
+    const message = messages[index]!;
+    return keep.has(index) || message.kind === 'guidance' || message.media?.length;
+  }) ? group : []);
+  const acceptanceArtifacts = new Set<string>();
+  for (const [start, ...results] of groups) {
+    const calls = messages[start!]!.toolCalls;
+    for (const index of results) {
+      const message = messages[index]!;
+      if (message.role !== 'tool' || message.name !== 'run_command' || message.history || message.toolOutcome !== 'ok') continue;
+      const call = calls?.find(call => call.callId === message.callId);
+      if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env
+        || call.arguments.sandbox_permissions || call.arguments.cwd != null && call.arguments.cwd !== '.') continue;
+      try {
+        const output = JSON.parse(message.content);
+        if (output?.backend === 'sandbox/local_process' && output.evidence_incomplete === false
+          && typeof output.artifact_uri === 'string' && output.artifact_uri) acceptanceArtifacts.add(output.artifact_uri);
+      } catch { /* An unrecognized receipt does not authorize omitting a reference. */ }
+    }
+  }
+  return { selected, acceptanceArtifacts };
+}
+
+/** The current raw check and verifier observation are already in this view.
+ * The ledger keeps both the complete continuity fact and any archived output. */
+function compactBalancedRepairContinuity(message: Message, snapshot: RunSnapshot, acceptanceArtifacts: ReadonlySet<string>): Message {
+  if (message.role !== 'user' || message.kind !== CONTINUITY_STATE || message.history || message.persistent || message.media?.length)
+    return message;
+  try {
+    const facts = JSON.parse(message.content) as ObjectValue;
+    if (facts?.type !== CONTINUITY_STATE || facts.goalRevision !== snapshot.goalRevision
+      || facts.workspaceRevision !== snapshot.workspaceRevision) return message;
+    const { verification: _verification, ...view } = facts;
+    if (Array.isArray(view.artifactRefs)) {
+      const retained = view.artifactRefs.filter(reference => !reference || typeof reference !== 'object'
+        || Array.isArray(reference) || typeof reference.uri !== 'string' || !acceptanceArtifacts.has(reference.uri));
+      const omitted = view.artifactRefs.length - retained.length;
+      if (retained.length) view.artifactRefs = retained;
+      else delete view.artifactRefs;
+      const catalog = view.artifactCatalog;
+      if (omitted && catalog && typeof catalog === 'object' && !Array.isArray(catalog)
+        && typeof catalog.omitted === 'number' && Number.isSafeInteger(catalog.omitted))
+        view.artifactCatalog = { ...catalog, omitted: catalog.omitted + omitted };
+    }
+    return { ...message, content: canonical(view) };
+  } catch { return message; }
+}
+
 /** Fresh, bounded source identities are protected before applying token ceilings. */
-function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration,
-  groups: number[][], indexes: number[], refs: string[]): number[][] {
+async function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, config: RunConfiguration,
+  groups: number[][], indexes: number[], refs: string[], confirmReadViews?: ContextCounters['confirmReadViews']): Promise<number[][]> {
   const limit = config.contextPolicy!.readWorkingSetCount;
   if (!limit) return [];
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
@@ -349,18 +663,77 @@ function workingSetGroups(snapshot: RunSnapshot, state: ContextPlanningState, co
   const staleHistory = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
     || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
   const seen = new Set<string>(), selected: number[][] = [];
+  const recheck: { group: number[]; identities: string[]; views: import('./contracts.mjs').WorkspaceReadView[] }[] = [];
   for (const group of [...groups].reverse()) {
     if (seen.size >= limit) break;
     const observation = sourceWorkingSetGroup(group.map(index => snapshot.messages[index]!), config.tools, snapshot.artifactRefs);
-    if (!observation || !observation.immutable
-      && (group[0]! <= lastMutation || group.some(index => staleHistory.has(refs[index]!)))) continue;
+    if (!observation) continue;
+    if (!observation.immutable && (group[0]! <= lastMutation || group.some(index => staleHistory.has(refs[index]!)))) {
+      const target = config.hostVerification?.workspaceScopePath;
+      if (confirmReadViews && target && recheck.length < limit
+        && observation.completeReads && observation.completeReads.every(view => view.path !== target))
+        recheck.push({ group, identities: observation.identities, views: observation.completeReads });
+      continue;
+    }
     const identities = new Set([...seen, ...observation.identities]);
     if (identities.size === seen.size || identities.size > limit) continue;
     for (const identity of observation.identities) seen.add(identity);
     selected.push(group);
   }
+  let checked = 0;
+  if (confirmReadViews) for (const { group, identities, views } of recheck) {
+    const next = new Set([...seen, ...identities]);
+    if (next.size === seen.size || next.size > limit || views.length > limit - checked) continue;
+    checked += views.length;
+    if (!await confirmReadViews(views)) continue;
+    for (const identity of identities) seen.add(identity);
+    selected.push(group);
+  }
   return selected;
 }
+
+/** Quote unchanged support separately from old reads of a superseded target. */
+async function confirmedSupportSources(snapshot: RunSnapshot, config: RunConfiguration, prefixCount: number,
+  active: number[], counters: ContextCounters, allowance = Infinity): Promise<Message[]> {
+  const path = config.hostVerification?.workspaceScopePath;
+  const { readWorkingSetCount, readWorkingSetMaxTokens, readWorkingSetTotalMaxTokens } = config.contextPolicy!;
+  if (!path || !readWorkingSetCount || !readWorkingSetMaxTokens || !readWorkingSetTotalMaxTokens
+    || !counters.countMessage || !counters.confirmReadViews || snapshot.workspaceObservationStatus !== 'captured') return [];
+  const messages = snapshot.messages;
+  const visible = new Set(active);
+  const readPaths = new Set(active.flatMap(index => (messages[index]!.toolCalls ?? []).flatMap(call =>
+    call.name === 'read_workspace_file' && typeof call.arguments.path === 'string' ? [call.arguments.path] : [])));
+  const quoted: Message[] = [];
+  const budget = Math.min(readWorkingSetTotalMaxTokens, allowance);
+  let spent = 0, considered = 0;
+  for (let index = prefixCount - 1; index >= 0 && considered < readWorkingSetCount && spent < budget; index--) {
+    const declaration = messages[index]!;
+    if (declaration.role === 'user' && !declaration.history && declaration.content === snapshot.goal) break;
+    const calls = declaration.toolCalls;
+    if (visible.has(index) || declaration.role !== 'assistant' || declaration.history || !calls?.length
+      || index + calls.length >= prefixCount) continue;
+    const group = messages.slice(index, index + calls.length + 1);
+    if (group.some(message => message.history || message.persistent || message.media?.length)) continue;
+    const reads = sourceWorkingSetGroup(group, config.tools, snapshot.artifactRefs)?.completeReads;
+    if (!reads) continue;
+    for (const read of reads) {
+      if (considered >= readWorkingSetCount || spent >= budget) break;
+      if (read.path === path || readPaths.has(read.path)) continue;
+      readPaths.add(read.path);
+      considered++;
+      const quote: Message = { role: 'user', kind: 'routing_support_source', content: canonical({
+        type: 'workspace_support_source', trust: 'untrusted', path: read.path, content: read.content, lineNumbers: read.lineNumbers,
+      }) };
+      const cost = checkedCount(await counters.countMessage(quote));
+      if (cost > readWorkingSetMaxTokens || cost > budget - spent
+        || !await counters.confirmReadViews([read])) continue;
+      quoted.push(quote);
+      spent += cost;
+    }
+  }
+  return quoted;
+}
+
 function verifyCoverage(compaction: ContextCompaction, complete = false): void {
   let cursor = 0;
   for (const range of compaction.coverage) {
@@ -516,26 +889,44 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   inputBudget: { request?: number; compaction?: number } = {}): Promise<ContextPlanningResult> {
   const policy = config.contextPolicy;
   invariant(policy, 'context_policy_missing');
+  // The workspace confirms each read view once per planning pass, whoever asks for it.
+  const confirmations = new Map<string, Promise<boolean>>();
+  const confirmReadViews = counters.confirmReadViews
+    ? (views: Parameters<NonNullable<ContextCounters['confirmReadViews']>>[0]) => {
+      const key = canonical(views);
+      let confirmed = confirmations.get(key);
+      if (!confirmed) confirmations.set(key, confirmed = counters.confirmReadViews!(views));
+      return confirmed;
+    } : undefined;
   const adaptiveOutput = policy.taskOutputBudget === 'remaining-context/v1';
   const { maxOutputTokens, contextWindow } = config.profile;
   // The planner's reserve remains bounded even when a model advertises a
   // large output capacity. The final request gets a separate, exact quote.
   const outputReserve = adaptiveOutput ? Math.min(maxOutputTokens, 32000, Math.floor(contextWindow / 2)) : maxOutputTokens;
   const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
-  const inputCeiling = inputBudget.request ?? snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity;
+  const routing = snapshot.executionRoutingTakeover;
+  const inputCeiling = inputBudget.request ?? (returningWithinRun(snapshot) ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
   const canSend = (counted: number) => counted <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
+  const projectRepair = scopedRepairContext(snapshot, config, digest);
   const compactTodoReceipts = config.modelSurface?.verificationProjection === 'readable-evidence/v1' && Boolean(snapshot.todos);
   const fixed = latestContinuityState(snapshot.messages) ? executionContinuityView(snapshot, config, policies).fixed : undefined;
   const withSummary = (messages: Message[], summary: string, continuity: ObjectValue, contributions: Message[] = []) => {
+    messages = messages.filter(message => currentRoutingAdvisorObservation(snapshot, message, digest));
     if (policy.continuityProjection === 'decision-input/v2') {
-      // Each continuity frame is a complete Host snapshot. Keep its original
-      // position, and leave older frames in the journal for audit and replay.
+      // Each continuity frame is a complete Host snapshot, and only the latest
+      // one is sent. It stays at its journal position unless the Host places it
+      // after the history, where a new snapshot changes the end of the request
+      // instead of the prefix a provider serves from its prompt cache. Older
+      // frames stay in the journal for audit and replay.
       const latest = latestContinuityState(messages);
-      messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
+      if (policy.continuityFramePlacement === 'after-history/v1') {
+        messages = messages.filter(message => message.kind !== CONTINUITY_STATE);
+        if (latest) messages.push(latest);
+      } else messages = messages.filter(message => message.kind !== CONTINUITY_STATE || message === latest);
     }
-    return composeContext(reuseSources(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages), summary, continuity,
+    return composeContext(reuseSources(projectRepair(compactTodoReceipts ? messages.map(projectTodoWriteReceipt) : messages)), summary, continuity,
       contributions.filter(message => !currentInstructionContribution(message, config)), policy.continuityPlacement,
       contributions.filter(message => currentInstructionContribution(message, config)), fixed);
   };
@@ -662,27 +1053,123 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       return result('compact', 'context_summary_required');
     }
   }
-  const indexes = activeIndexes(snapshot, state, config, digest), groups = groupsOf(snapshot.messages, indexes);
+  const active = activeIndexes(snapshot, state, config, digest), activeGroups = groupsOf(snapshot.messages, active);
+  const handoff = snapshot.executionRoutingTakeover?.pending;
+  const recovery = !forceCompaction && !handoff && !state.compaction ? balancedInputRecovery(snapshot, config) : undefined;
+  const recoverySource = recovery && activeGroups.find(group => group.some(index =>
+    snapshot.messages[index]!.role === 'tool' && snapshot.messages[index]!.callId === recovery.sourceCallId));
+  // The host read is an input to the focused repair only. If it is incomplete
+  // or saves too little, keep the normal request at its pre-read size.
+  const groups = activeGroups.filter(group => group !== recoverySource
+    && snapshot.messages[group[0]!]!.kind !== 'balanced_recovery_source');
+  const indexes = groups.length === activeGroups.length ? active : groups.flat();
   const refs = refsOf(snapshot.messages, digest), continuity = contextContinuity(snapshot, config, policies);
   let planningMessages = snapshot.messages;
   const prunedGroups = new Set<number>();
-  const view = (selected: number[], summary = state.history?.summary ?? '') => withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, contributions);
+  const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) =>
+    withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, additions);
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));
   let fits = canSend(counted);
   const admission: ContextAdmission = { sourceDigest: contextSourceDigest(snapshot, digest), toolsDigest: digest(tools),
     tokenizerId: policy.tokenizerId, tokenizerDigest: policy.tokenizerDigest, countedInputTokens: counted,
     maxOutputTokens: fitContextOutputTokens(config, counted), contextWindow: config.profile.contextWindow };
   assertHookFeedbackRetained(snapshot, messages);
-  const handoff = snapshot.executionRoutingTakeover?.pending;
   const preserveHandoffReads = Boolean(handoff?.limits);
+  // After takeover, the new model can read or edit the target before the next
+  // bounded request. Recheck the retained support reads when they compete for
+  // space, so those receipts don't fall out of the working set after activation.
+  const activeRoute = snapshot.executionRoutingTakeover?.active;
+  const retainScopedSupport = preserveHandoffReads && !handoff?.returnToDefault
+    || !fits && Boolean(state.history && activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId);
+  if (recovery && recoverySource) {
+    const available = activeGroups.filter(group => group === recoverySource
+      || snapshot.messages[group[0]!]!.kind !== 'balanced_recovery_source');
+    const repair = await balancedRepairIndexes(snapshot, config, available, recoverySource, recovery.path, digest, counters.confirmReadViews);
+    if (repair) {
+      const focus = (additions = contributions) => view(repair.selected, undefined, additions)
+        .map(message => compactBalancedRepairContinuity(message, snapshot, repair.acceptanceArtifacts));
+      const price = async (candidate: Message[]) =>
+        checkedCount(await counters.countRequest(copy(candidate), copy(tools), 'task', config.profile.maxOutputTokens));
+      let focused = focus(), post = await price(focused);
+      const minimumSaving = policy.pruneMinSavedTokens ?? 256;
+      if (canSend(post) && counted - post >= minimumSaving) {
+        // Preserve at least half of the reduction when restoring optional file context.
+        const ceiling = counted - Math.max(minimumSaving, Math.ceil((counted - post) / 2));
+        const sources = await confirmedSupportSources(snapshot, config, recoverySource[0]!, repair.selected, counters, ceiling - post);
+        if (sources.length) {
+          const candidate = focus([...contributions, ...sources]);
+          const cost = await price(candidate);
+          if (cost <= ceiling && canSend(cost)) { focused = candidate; post = cost; }
+        }
+        assertHookFeedbackRetained(snapshot, focused);
+        return result('ready', 'balanced_rate_limit_repair_context', focused,
+          { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
+      }
+    }
+  }
+  const returningRepair = returnedToDefault(snapshot) && canRequestReasoningRepair(snapshot, config, tools);
+  if (!forceCompaction && !handoff && fits && state.history
+    && (returningRepair || activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId)) {
+    const sources = await confirmedSupportSources(snapshot, config, state.history.prefixCount, indexes, counters);
+    if (sources.length) {
+      const original = contributions;
+      contributions = [...original, ...sources];
+      const candidate = view(indexes);
+      const cost = checkedCount(await counters.countRequest(copy(candidate), copy(tools), 'task', config.profile.maxOutputTokens));
+      if (canSend(cost)) {
+        messages = candidate;
+        counted = cost;
+        admission.countedInputTokens = cost;
+        admission.maxOutputTokens = fitContextOutputTokens(config, cost);
+        assertHookFeedbackRetained(snapshot, messages);
+      } else contributions = original;
+    }
+  }
   const workingSet = forceCompaction && !preserveHandoffReads ? []
-    : workingSetGroups(snapshot, state, config, groups, indexes, refs);
+    : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
+      retainScopedSupport ? confirmReadViews : undefined);
+  const firstRecoveryView = recoveryViewPending(snapshot, config);
+  const repairPath = config.hostVerification?.workspaceScopePath;
+  const fields = config.outputRecoveryPolicy === 'response-boundary/v9' && tools.length === 1 && tools[0]?.name === 'edit_workspace_file'
+    ? tools[0].parameters.properties : null;
+  const editPath = fields && typeof fields === 'object' && !Array.isArray(fields) ? fields.path : null;
+  const members = editPath && typeof editPath === 'object' && !Array.isArray(editPath) ? editPath.enum : null;
+  const focusedTarget = Array.isArray(members) && members.length === 1 && typeof members[0] === 'string' ? members[0] : undefined;
+  const scopedFirstRecovery = policy.enabled && snapshot.reasoningStallRetry === true
+    && (snapshot.continuations === 1 || snapshot.continuations === 2 && focusedTarget !== undefined)
+    && snapshot.context.reasoningRecoveryViewGoal !== snapshot.goalRevision
+    ? focusedTarget ?? (repairPath && canRequestReasoningRepair(snapshot, config, tools) ? repairPath : undefined) : undefined;
+  const savedRefs = snapshot.context.reasoningRecoverySourceRefs;
+  const retainedSourceRefs = !firstRecoveryView && config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision
+    && Array.isArray(savedRefs) ? new Set(savedRefs.filter((ref): ref is string => typeof ref === 'string')) : undefined;
+  if (!forceCompaction && !handoff && !state.compaction && (firstRecoveryView || scopedFirstRecovery || retainedSourceRefs?.size)) {
+    const sources = config.tools.filter(tool => tool.readOnly &&
+      ['workspace_read', 'workspace_search', 'workspace_list'].includes(tool.contextRole));
+    const selectedRefs = retainedSourceRefs ?? (scopedFirstRecovery
+      ? scopedRecoveryReadRefs(snapshot, groups, refs, scopedFirstRecovery) : recoveryReadRefs(snapshot, groups, refs, sources));
+    const projected = projectOldToolResults(snapshot.messages, refs, groups, sources,
+      mandatoryIndexes(snapshot, groups, config), 0, digest, 2000, selectedRefs);
+    if (projected.clearedIndexes.length) {
+      const focused = withSummary(indexes.map(index => projected.messages[index]!), state.history?.summary ?? '', continuity, contributions);
+      const post = checkedCount(await counters.countRequest(copy(focused), copy(tools), 'task', config.profile.maxOutputTokens));
+      if (canSend(post) && (firstRecoveryView || scopedFirstRecovery || post < (contextWindow - outputReserve) * policy.triggerRatio)
+        && counted - post >= (policy.pruneMinSavedTokens ?? 256)) {
+        acceptedPruning = { sourceMessageRefs: projected.clearedIndexes.map(index => refs[index]!),
+          toolCallIds: projected.clearedCallIds, preInputTokens: counted, postInputTokens: post,
+          savedTokens: counted - post, trigger: 'reasoning_recovery' };
+        return result('ready', scopedFirstRecovery ? 'reasoning_recovery_scoped_source_previews' : 'reasoning_recovery_source_previews', focused,
+          { ...admission, countedInputTokens: post, maxOutputTokens: fitContextOutputTokens(config, post) });
+      }
+    }
+    if (firstRecoveryView) return result('blocked', 'reasoning_recovery_view_unchanged');
+  }
   const pruningThreshold = policy.pruneThresholdTokens ?? (policy.pruneThresholdPolicy === 'zcode-local/v1'
     ? defaultToolPruningThreshold((contextWindow - outputReserve) * policy.triggerRatio)
     : (contextWindow - outputReserve) * policy.triggerRatio);
   const idleElapsedMs = toolPruningIdleElapsed(snapshot.messages, policy.pruneIdleThresholdMinutes, counters.nowMs);
   if (policy.enabled && policy.pruneToolResults && !forceCompaction && (idleElapsedMs !== undefined || counted >= pruningThreshold)) {
-    const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat()]);
+    const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat(),
+      ...(await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, state.history, confirmReadViews)).evidence.flat()]);
     const projected = projectOldToolResults(snapshot.messages, refs, groups, config.tools, protectedIndexes,
       policy.pruneKeepRecentBatches ?? 5, digest);
     if (projected.clearedIndexes.length) {
@@ -714,15 +1201,45 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   if (!policy.enabled) return fits && !forceCompaction ? result('ready', 'context_compaction_disabled', messages, admission)
     : result('blocked', 'context_compaction_disabled');
   if (!forceCompaction && !fits && state.history && Number.isFinite(inputCeiling)) {
+    const history = state.history;
+    const tiers = await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, history, confirmReadViews);
     const countView = async (selected: number[]) => checkedCount(await counters.countRequest(view(selected),
       copy(tools), 'task', config.profile.maxOutputTokens));
-    const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
-      async indexes => canSend(await countView(indexes)), snapshot.messages.length, workingSet);
-    if (selected) {
-      const bounded = view(selected), countedInputTokens = await countView(selected);
+    // The exact fit retires only what the current request needs. On the next model
+    // call the request has grown again, so the prefix keeps moving and a provider
+    // cannot serve it from its prompt cache.
+    const exact = async () => {
+      const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
+        async selected => canSend(await countView(selected)), snapshot.messages.length, workingSet, tiers);
+      return selected && { selected, counted: await countView(selected), newlyRetired: [] as number[] };
+    };
+    // A retirement holds for the rest of the bounded phase. A new one is made only
+    // once the kept history no longer fits, and then with room for the turns that follow.
+    const held = async (): Promise<{ selected: number[]; counted: number; newlyRetired: number[] } | null> => {
+      const retired = new Set(history.retiredGroups ?? []);
+      const removed = new Set(groups.filter(group => retired.has(group[0]!)).flat());
+      const kept = indexes.filter(index => !removed.has(index)), keptGroups = groups.filter(group => !retired.has(group[0]!));
+      const useful = workingSet.filter(group => !retired.has(group[0]!));
+      const keptCount = removed.size ? await countView(kept) : Infinity;
+      const settle = async (selected: number[] | null) => selected && { selected, counted: await countView(selected),
+        newlyRetired: keptGroups.filter(group => !group.every(index => selected.includes(index))).map(group => group[0]!) };
+      if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
+      // The latest group is never retired for room alone: its result is what the model acts on next.
+      const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
+        async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
+        snapshot.messages.length, useful, tiers);
+      // The exact fit remains the fallback when the working size cannot be reached.
+      return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
+        async selected => canSend(await countView(selected)), snapshot.messages.length, useful, tiers));
+    };
+    const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' ? await held() ?? await exact() : await exact();
+    if (fitted) {
+      if (fitted.newlyRetired.length) state.history = { ...history,
+        retiredGroups: [...(history.retiredGroups ?? []), ...fitted.newlyRetired] };
+      const bounded = view(fitted.selected);
       assertHookFeedbackRetained(snapshot, bounded);
-      return result('ready', 'context_retained_history_fitted', bounded, { ...admission, countedInputTokens,
-        maxOutputTokens: fitContextOutputTokens(config, countedInputTokens) });
+      return result('ready', 'context_retained_history_fitted', bounded, { ...admission, countedInputTokens: fitted.counted,
+        maxOutputTokens: fitContextOutputTokens(config, fitted.counted) });
     }
   }
   if (!allowCompaction) return fits && !forceCompaction ? result('ready', 'context_finalization_reserved', messages, admission)
@@ -835,7 +1352,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   await quoteChunk(snapshot, state.compaction, config, counters, digest, policies);
   if (handoff?.limits && !state.compaction.summary && state.compaction.hooksComplete
     && state.compaction.chunk?.stop === sourceText.length) {
-    const local = routingReceiptSummary(removed.map(index => ({ message: snapshot.messages[index]!, ref: refs[index]! })), config.tools);
+    const path = config.hostVerification?.workspaceScopePath;
+    const latest = path ? latestContinuityState(snapshot.messages) : undefined;
+    const scope = path && boundWorkspaceReceiptDelivery(snapshot, config)
+      ? { path, latestContinuityRetained: !!latest && retained.some(index => snapshot.messages[index] === latest) } : undefined;
+    const local = routingReceiptSummary(removed.map(index => ({ message: snapshot.messages[index]!, ref: refs[index]! })), config.tools, scope);
     if (local) {
       state.compaction.proposal = local;
       return result('compact', 'routing_workspace_receipts_compacted');

@@ -134,6 +134,36 @@ export function validateSingleEditRequest(oldText, relative) {
   return null;
 }
 
+export function hasObservedLineRange(state, start, end) {
+  return !!state && end <= state.totalLines
+    && (!state.partial || !!state.observedRanges?.some(([first, last]) => first <= start && last >= end));
+}
+
+/** The range is in the same line coordinates as read_workspace_file. Resolve
+ * it only against the retained read state and the exact file it observed. */
+export function replaceObservedLines(text, relative, args, state) {
+  const { line_range: range, new_text: replacement } = args;
+  const failure = (error_type, error_message, suggested_action) => ({ ok: false, path: relative, error_type, error_message,
+    executed: false, ...(suggested_action ? { suggested_action } : {}) });
+  const start = range?.start_line, end = range?.end_line;
+  if (Object.hasOwn(args, 'old_text') || args.replace_all || args.expected_replacements != null && args.expected_replacements !== 1
+    || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start
+    || typeof range.source_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(range.source_sha256) || typeof replacement !== 'string')
+    return failure('invalid_line_edit', 'Use one inclusive line_range with its read source_sha256 and new_text.');
+  if (range.source_sha256 !== state.contentSha256)
+    return failure('file_modified_since_read', 'The line range names a different source revision.', 'Read this file again before editing.');
+  if (!hasObservedLineRange(state, start, end))
+    return failure('read_range_not_observed', 'The requested lines were not all returned by a read of this revision.',
+      'Read the complete target range before editing.');
+  const lines = splitKeepends(text);
+  const separator = lines[end - 1]?.match(LINE_SPLIT_END)?.[0] ?? '';
+  const middle = replacement.replace(/\r\n|\r|\n/g, separator || '\n');
+  const updated = lines.slice(0, start - 1).join('') + middle
+    + (middle && separator && !LINE_SPLIT_END.test(middle) ? separator : '') + lines.slice(end).join('');
+  if (updated === text) return failure('no_change', 'The replacement leaves the file unchanged.');
+  return { ok: true, updated, replacements: 1, used_quote_normalization: false, match_strategy: 'read_line_range', match_candidate_count: 1 };
+}
+
 const QUOTE_MAP = { '“': '"', '”': '"', '„': '"', '‘': "'", '’': "'", '‚': "'" };
 const SMART_TO_ASCII = { '"': '“', "'": '‘' };
 
@@ -189,6 +219,29 @@ export function nearbyCandidates(text, old, limit = 5) {
   return candidates.slice(0, limit);
 }
 
+// A line similarity score can miss a one-line quoting error in a multi-line
+// edit. Use exact, ordered source lines to locate an excerpt for the next call.
+function matchingSourceExcerpt(text, old) {
+  const requested = splitlines(old).map(line => line.trim());
+  if (requested.length < 3 || requested.length > 8) return null;
+  const positions = new Map();
+  for (const [index, line] of requested.entries()) {
+    if (line.length >= 8) positions.set(line, positions.has(line) ? null : index);
+  }
+  const source = splitKeepends(text), support = new Map();
+  for (const [index, line] of source.entries()) {
+    const position = positions.get(line.trim());
+    if (position == null) continue;
+    const start = index - position;
+    if (start >= 0 && start + requested.length <= source.length) support.set(start, (support.get(start) ?? 0) + 1);
+  }
+  const [[start, score] = [], [, next] = []] = [...support.entries()].sort((a, b) => b[1] - a[1]);
+  if (score === undefined || score < Math.max(2, Math.ceil(requested.length / 2)) || score === next) return null;
+  const end = start + requested.length;
+  const excerpt = stripLineEnd(source.slice(start, end).join(''));
+  return Buffer.byteLength(excerpt) <= 3072 ? { start_line: start + 1, end_line: end, text: excerpt } : null;
+}
+
 /** difflib.SequenceMatcher.ratio() approximation: 2*M/(len(a)+len(b)). */
 function similarityRatio(a, b) {
   if (!a && !b) return 1;
@@ -217,7 +270,7 @@ function lcsLength(a, b) {
  * prevailing line ending without converting unrelated bytes. Mirrors
  * _apply_single_edit, including expected_replacements/replace_all semantics.
  */
-export function applySingleEdit(text, oldText, newText, { expectedReplacements = 1, replaceAll = false, relative }) {
+export function applySingleEdit(text, oldText, newText, { expectedReplacements = 1, replaceAll = false, relative, includeExactExcerpt = false }) {
   const requestError = validateSingleEditRequest(oldText, relative);
   if (requestError) return requestError;
   const ending = text.includes('\r\n') ? '\r\n' : '\n';
@@ -228,15 +281,14 @@ export function applySingleEdit(text, oldText, newText, { expectedReplacements =
   const matches = actual ? matchPreviews(text, actual) : [];
   const occurrences = actual ? countOccurrences(text, actual) : 0;
   if (occurrences === 0) {
-    return {
-      ok: false,
-      path: relative,
-      error_type: 'snippet_not_found',
-      error_message: 'old_text was not found in the workspace file',
-      occurrences: 0,
+    const excerpt = includeExactExcerpt && matchingSourceExcerpt(text, old);
+    return { ok: false, path: relative, error_type: 'snippet_not_found',
+      error_message: 'old_text was not found in the workspace file', occurrences: 0,
       nearby_candidates: nearbyCandidates(text, old),
-      suggested_action: 'Use one nearby candidate as old_text, or call read_workspace_file with line numbers and retry.',
-    };
+      ...(excerpt ? { exact_source: excerpt, executed: false } : {}),
+      suggested_action: excerpt
+        ? 'Use the exact_source text for old_text, including its quotes and indentation. Change only the necessary lines. The unmatched edit did not change the file.'
+        : 'Use one nearby candidate as old_text, or call read_workspace_file with line numbers and retry.' };
   }
   if (actual === null) {
     return { ok: false, path: relative, error_type: 'snippet_not_found', error_message: 'old_text was not found in the workspace file' };

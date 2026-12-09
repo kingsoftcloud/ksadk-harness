@@ -19,6 +19,16 @@ export function transition(snapshot: RunSnapshot, changes: Partial<RunSnapshot>,
       kind: 'input.guidance_discarded', payload: { inputId, reason: changes.reason ?? changes.phase ?? snapshot.phase },
     })), ...facts.filter(fact => fact.kind === 'run.terminal')];
   }
+  const advisory = changes.executionRoutingAdvisor ?? snapshot.executionRoutingAdvisor;
+  const consultation = advisory?.consultations.at(-1);
+  if (terminal(changes.phase ?? snapshot.phase) && advisory && consultation?.status === 'dispatched') {
+    changes = { ...changes, executionRoutingAdvisor: { ...advisory,
+      consultations: [...advisory.consultations.slice(0, -1), { ...consultation, status: 'unconfirmed' }] },
+      diagnostics: { ...(changes.diagnostics ?? snapshot.diagnostics), providerUsageIncomplete: true } };
+    facts = [...facts.filter(fact => fact.kind !== 'run.terminal'),
+      { kind: 'routing.advisor_unconfirmed', payload: { modelId: consultation.modelId, reason: 'run_ended' } },
+      ...facts.filter(fact => fact.kind === 'run.terminal')];
+  }
   const diagnostics = changes.diagnostics ?? snapshot.diagnostics;
   facts = facts.map(fact => fact.kind === 'run.terminal' ? { ...fact, payload: { ...fact.payload,
     usageComplete: diagnostics.providerUsageIncomplete !== true && diagnostics.descendantUsageIncomplete !== true,
@@ -73,11 +83,15 @@ export function reduceCommand(snapshot: RunSnapshot, command: RunCommand, pendin
     const replaced = reason === 'applied' && guidanceCanReplaceModel(snapshot, pending) ? pending : null;
     const hookState = copy(snapshot.hookState);
     if (hookState) { hookState.stop = null; delete hookState.precompact; }
+    const context: ObjectValue = { ...snapshot.context, preparedCursor: null };
+    delete context.reasoningRepairGoalRevision;
+    delete context.reasoningRepairReviewedGoalRevision;
+    delete context.reasoningOffGoalRevision;
     return transition(snapshot, reason === 'applied' ? {
       phase: 'preparing_context', pendingIntent: null, messages: [...snapshot.messages, bindOperatorInput(snapshot.messages, { role: 'user', kind: 'guidance',
         content: command.payload.text as string, inputId: command.commandId, inputGoalRevision: snapshot.goalRevision }, bindings.configuration.profile)],
       pendingGuidanceIds: [...(snapshot.pendingGuidanceIds ?? []), command.commandId], preparedContext: null,
-      context: { ...snapshot.context, preparedCursor: null },
+      context,
       contextState: snapshot.contextState ? { ...snapshot.contextState, compaction: null } : null,
       candidate: null, verification: null, verificationToolCalls: null,
       hookState, stopHookContinuations: 0, continuations: 0, retryNotBefore: snapshot.providerRetryNotBefore ?? 0,

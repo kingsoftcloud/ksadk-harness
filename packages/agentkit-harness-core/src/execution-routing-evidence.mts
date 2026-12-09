@@ -1,5 +1,7 @@
 import type { ModelResult, RunConfiguration, RunSnapshot, VerificationReport } from './contracts.mjs';
 import { reasoningOnlyCutoff } from './output-recovery.mjs';
+import { boundWorkspaceReceiptDelivery } from './verification.mjs';
+import { routingAdvisorChecks } from './execution-routing-advisor.mjs';
 
 export interface ExecutionRoutingEvidence {
   goalRevision: number;
@@ -10,7 +12,8 @@ export interface ExecutionRoutingEvidence {
   cutoffIncident?: string;
   repeatedVerificationFailure?: true;
   passedChecks: string[];
-  failure: { fingerprint: string; workspaceRevision: string; failedEdits: number } | null;
+  failure: { fingerprint: string; workspaceRevision: string; failedEdits: number;
+    advisorDiagnostic?: { digest: string; repeated: boolean } } | null;
 }
 
 function current(snapshot: RunSnapshot) {
@@ -18,7 +21,12 @@ function current(snapshot: RunSnapshot) {
   return evidence?.goalRevision === snapshot.goalRevision ? evidence : undefined;
 }
 
-export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult, operationKey: string): ExecutionRoutingEvidence | undefined {
+function needsVerifiedProgress(snapshot: RunSnapshot, config: RunConfiguration | undefined): boolean {
+  return config?.outputRecoveryPolicy === 'response-boundary/v9' && boundWorkspaceReceiptDelivery(snapshot, config);
+}
+
+export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult, operationKey: string,
+  config?: RunConfiguration): ExecutionRoutingEvidence | undefined {
   const previous = current(snapshot);
   if (result.kind === 'provider_retryable_error' || result.kind === 'provider_terminal_error'
     || result.kind === 'user_abort' || result.kind === 'policy_abort') return undefined;
@@ -31,6 +39,10 @@ export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult,
       cutoffIncident: previous?.pureCutoffsWithoutProgress ? previous.cutoffIncident ?? previous.operationKey : operationKey,
       passedChecks: previous?.passedChecks ?? [], failure: previous?.failure ?? null };
   }
+  // A proposed edit or another read is not evidence that a failed check
+  // improved. Preserve the incident while the authorized verifier catches up.
+  if (previous?.pureCutoffsWithoutProgress && needsVerifiedProgress(snapshot, config))
+    return inputTokens === undefined || inputTokens === previous.inputTokens ? undefined : { ...previous, inputTokens };
   if (inputTokens === undefined && !previous?.pureCutoffsWithoutProgress) return undefined;
   if (inputTokens === previous?.inputTokens && !previous?.pureCutoffsWithoutProgress) return undefined;
   return { goalRevision: snapshot.goalRevision, operationKey, boundary: 'progress', pureCutoffsWithoutProgress: 0,
@@ -39,7 +51,7 @@ export function modelRoutingEvidence(snapshot: RunSnapshot, result: ModelResult,
 }
 
 export function verificationRoutingEvidence(snapshot: RunSnapshot, config: RunConfiguration, report: VerificationReport,
-  changes: Partial<RunSnapshot>, operationKey: string): ExecutionRoutingEvidence | undefined {
+  changes: Partial<RunSnapshot>, operationKey: string, digest: (value: unknown) => string): ExecutionRoutingEvidence | undefined {
   if (changes.verificationToolCalls !== snapshot.usage.toolCalls) return undefined;
   const required = new Set(config.contract.acceptance.filter(item => item.required).map(item => item.id));
   const checks = report.checks.filter(check => required.has(check.id)
@@ -56,9 +68,26 @@ export function verificationRoutingEvidence(snapshot: RunSnapshot, config: RunCo
   if (!fingerprint?.trim() || !workspaceRevision || report.status !== 'failed'
     || !checks.some(check => check.status === 'failed' && (check.repairable || report.repairable) && check.safeSummary?.trim()))
     return undefined;
-  const priorFailure = previous?.failure?.fingerprint === fingerprint ? previous.failure : null;
-  if (priorFailure?.workspaceRevision === workspaceRevision) return undefined;
+  const priorFailure = previous?.failure;
+  const sameRevision = priorFailure?.workspaceRevision === workspaceRevision;
+  const sameFailure = priorFailure?.fingerprint === fingerprint;
+  if (sameRevision && sameFailure) return undefined;
+  const diagnostic = digest(routingAdvisorChecks(report));
+  const cutoffs = needsVerifiedProgress(snapshot, config) ? previous?.pureCutoffsWithoutProgress ?? 0 : 0;
   return { goalRevision: snapshot.goalRevision, operationKey, boundary: 'verification-failure',
-    pureCutoffsWithoutProgress: 0, ...(previous?.inputTokens === undefined ? {} : { inputTokens: previous.inputTokens }),
-    passedChecks, failure: { fingerprint, workspaceRevision, failedEdits: priorFailure ? priorFailure.failedEdits + 1 : 0 } };
+    pureCutoffsWithoutProgress: cutoffs,
+    ...(cutoffs && previous?.cutoffIncident ? { cutoffIncident: previous.cutoffIncident } : {}),
+    ...(previous?.inputTokens === undefined ? {} : { inputTokens: previous.inputTokens }),
+    // A different failed test still means the edited revision did not pass.
+    // Keep exact diagnostic repetition separate from the failed-edit count.
+    passedChecks, failure: { fingerprint, workspaceRevision,
+      failedEdits: priorFailure ? priorFailure.failedEdits + Number(!sameRevision) : 0,
+      advisorDiagnostic: { digest: diagnostic,
+        repeated: sameFailure && priorFailure?.advisorDiagnostic?.digest === diagnostic } } };
+}
+
+/** Project the persisted verifier diagnostic into the RouteMind policy request. */
+export function routingTakeoverEvidence(evidence: ExecutionRoutingEvidence): ExecutionRoutingEvidence {
+  return evidence.boundary === 'verification-failure' && evidence.failure?.advisorDiagnostic?.repeated === true
+    ? { ...evidence, repeatedVerificationFailure: true } : evidence;
 }

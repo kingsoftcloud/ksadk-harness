@@ -10,6 +10,16 @@ const safePath = path => typeof path === 'string' && path.length <= 2048
 const screenshotPath = path => safePath(path) && /\.(?:png|jpe?g|webp)$/i.test(path);
 const generatedPythonCache = path => path.split('/').includes('__pycache__') && /\.py[co]$/i.test(path);
 
+/** Only an explicit single-file constraint authorizes this comparison. */
+export function declaredWorkspaceScopePath(goal) {
+  const paths = new Set();
+  for (const line of goal.split(/\r?\n/)) {
+    const match = /^(?:修改范围[：:]\s*(?:只改|仅修改)|(?:edit scope:\s*)?only (?:edit|modify)\s+)\s*[`"]?([^\s`"，。,;；]+?)[`"]?(?:[。.]?$|[，,]\s*(?:可以|可|允许))/i.exec(line.trim());
+    if (match && safePath(match[1]) && match[1].length <= 1024) paths.add(match[1]);
+  }
+  return paths.size === 1 ? [...paths][0] : undefined;
+}
+
 /** Committed effects for this Run only. The snapshot's workspaceModifiedPaths
  * also contains paths inherited from earlier Turns. */
 export function engineDeliveryEvidence(record, netChanges) {
@@ -69,10 +79,11 @@ export function deliveryNetChanges(before, after) {
 
 /** Private snapshots survive engine restart. Only the sealed summary is
  * returned to the host. Runs without a baseline retain their legacy evidence. */
-export function createEngineDeliveryJournal(directory, capture) {
+export function createEngineDeliveryJournal(directory, capture, captureScope) {
   const paths = runId => {
     const key = createHash('sha256').update(runId).digest('hex');
-    return { baseline: join(directory, key + '.baseline'), summary: join(directory, key + '.json') };
+    return { baseline: join(directory, key + '.baseline'), summary: join(directory, key + '.json'),
+      scope: join(directory, key + '.scope') };
   };
   const read = path => {
     const fd = openPrivate(path, constants.O_RDONLY);
@@ -80,15 +91,34 @@ export function createEngineDeliveryJournal(directory, capture) {
     finally { closeSync(fd); }
   };
   return {
-    begin(runId) {
-      const { baseline } = paths(runId);
+    begin(runId, scopePath) {
+      const { baseline, scope } = paths(runId);
+      if (scopePath && !existsSync(scope)) {
+        privateDirectory(directory, true);
+        atomicPrivate(scope, JSON.stringify({ path: scopePath, entries: captureScope() }));
+      }
       if (!existsSync(baseline)) {
         privateDirectory(directory, true);
         atomicPrivate(baseline, JSON.stringify(capture()));
       }
     },
+    scopeChanges(runId, scopePath) {
+      const { scope } = paths(runId);
+      if (!existsSync(scope)) return null;
+      const baseline = read(scope);
+      if (baseline.path !== scopePath) return null;
+      const before = baseline.entries, after = captureScope();
+      return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(path => {
+        const previous = Object.hasOwn(before, path) ? before[path] : undefined;
+        const current = Object.hasOwn(after, path) ? after[path] : undefined;
+        if (path === scopePath || previous === current) return false;
+        // Creating the requested file may also create its parent directories.
+        return !(scopePath.startsWith(path + '/') && previous === undefined && current?.startsWith('directory:'));
+      });
+    },
     seal(record) {
-      const { baseline, summary } = paths(record.snapshot.runId);
+      const { baseline, summary, scope } = paths(record.snapshot.runId);
+      if (existsSync(scope)) unlinkSync(scope);
       if (!existsSync(baseline)) return;
       try {
         if (record.snapshot.phase === 'completed' && !existsSync(summary)) {

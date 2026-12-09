@@ -716,6 +716,22 @@ test('responses: reasoning mode none drops reasoning from stream and replay', as
   assert.ok(!events.some((e) => e.kind === 'thinking'));
 });
 
+test('responses: repeated private reasoning is detected without display or replay', async () => {
+  const handler = () => ({ status: 200, headers: SSE_HEADERS, body: [
+    sse(rcreated()),
+    sse({ type: 'response.reasoning_summary_text.delta', response_id: 'resp-1', delta: ' — **hmm'.repeat(180) }),
+    sse(rtext('too late')),
+    sse(rcompleted('resp-1')),
+  ] });
+  const { result, events } = await collect(handler, makeRequest());
+  assert.equal(result.kind, 'output_limit');
+  assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
+  assert.equal(result.reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(result.providerReplay, undefined);
+  assert.equal(result.usageReported, false);
+  assert.ok(events.every(event => event.kind !== 'thinking'));
+});
+
 test('responses: anthropic_content replay mode is rejected at build time (not silently downgraded)', async () => {
   const server = await startServer(() => ({ status: 200, headers: SSE_HEADERS, body: [sse(rcreated()), sse(rtext('ok')), sse(rcompleted('resp-1'))] }));
   try {

@@ -3,7 +3,7 @@ import { NativeKernel, NativeError, isNativeError, CHILD_OWNER_CONTRACT, canonic
   addUsage, admittedToolBudget, childLifecycleRequest, childReadyProbe, scopeKey, terminal,
   CHILD_TASK_POLICY, COORDINATOR_RESPONSE_POLICY, activePlanMode, isPlanChildCall, planModeWriteDenial, childResumeAllowed,
   CHILD_PLAN_POLICY, CHILD_PLAN_MODE_POLICY, defaultPolicyBindings } from '@kingsoftcloud/agentkit-harness-core';
-import { loadSessionChild, accountedChildDelivery, hasUnsafeChildReceipt, childNeedsApproval } from './owned-child.mjs';
+import { loadSessionChild, accountedChildDelivery, hasUnsafeChildReceipt, childNeedsApproval, isExecutorCheckpointTimeout } from './owned-child.mjs';
 import { CHILD_ALLOCATION_POLICY, CHILD_ALLOCATION_DEFAULTS, LEGACY_CALL_DEFAULTS,
   roleAllocationDefaults, resolveChildCallLimits } from './child-budget-allocation.mjs';
 
@@ -33,7 +33,7 @@ async function observeWhileLive(operation, signal) {
  * Host bindings; they provide already admitted models/tools/workspaces, never
  * an environment/profile fallback. This service does not advertise model tools.
  */
-export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve,
+export function createNativeChildOwner({ scope, childScopes = [scope], store, resolveChild, restoreChild, waitForIdle, canWaitForReceipt, onStream, now = Date.now, parentDeliveryReserve, reviewChild, reviewChildBaseline,
   childAllocationPolicy, admitRequirements, detachSignal, owner = `native-children-${randomUUID()}` }) {
   const parentScope = copy(scope), entries = new Map();
   scopeKey(parentScope);
@@ -189,9 +189,21 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
   const terminalReceipt = (record, reservation, includeResponses = true) => {
     check(terminal(record.snapshot.phase) && record.snapshot.phase !== 'interrupted' && !unsafeReceipt(record), 'child_receipt_unavailable');
     const parent = store.load(record.configuration.childOwnerBinding.parent.scope, record.configuration.childOwnerBinding.parent.runId);
-    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error', content: {
+    const review = reviewChild?.(parent, record);
+    const baseline = !review && reviewChildBaseline?.(parent, record);
+    let content = {
       child_run_id: record.snapshot.runId, status: record.snapshot.phase, outcome: record.snapshot.outcome,
-      reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' },
+      reason: record.snapshot.reason, result: record.snapshot.finalText, parent_acceptance: 'not_evaluated' };
+    if (review || baseline) {
+      const reviewed = { ...content, ...(review ? { workspace_review: review } : { workspace_baseline: baseline }) };
+      if (canonical(reviewed).length <= 8192) content = reviewed;
+      else {
+        // The verified evidence fits before the optional prose from the child journal.
+        const compact = { ...reviewed, result: '', result_truncated: true };
+        if (canonical(compact).length <= 8192) content = compact;
+      }
+    }
+    return { status: record.snapshot.phase === 'completed' ? 'ok' : 'error', content,
     resourceUsage: addUsage(record.snapshot.usage, record.snapshot.descendantUsage),
     ...(includeResponses && parent.configuration.childTaskPolicy === CHILD_TASK_POLICY
       ? { coordinatorResponses: responses(record, parent.snapshot.childResponseCursors) } : {}),
@@ -200,7 +212,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
       childRequestDigest: reservation.childRequestDigest, terminalSnapshotDigest: hash(record.snapshot) },
     metadata: { usageReported: record.snapshot.diagnostics.providerUsageIncomplete !== true
       && record.snapshot.diagnostics.descendantUsageIncomplete !== true
-      && !record.receipts.some(receipt => receipt.status === 'uncertain') } };
+      && !record.receipts.some(receipt => receipt.status === 'uncertain' && !isExecutorCheckpointTimeout(record, receipt)) } };
   };
   const childApproval = (record, reservation) => {
     const pending = record.snapshot.pendingInteraction;
@@ -378,7 +390,12 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const parentDeadline = parentDeliveryReserve && foreground
           ? Math.min(request.childWorkDeadlineAt ?? Infinity, parentLimits.deadlineAt === undefined ? Infinity
             : parentLimits.deadlineAt - Math.max(10_000, parentLimits.finalizationReserveWallMs)) : Infinity;
-        if (Number.isFinite(parentDeadline)) check(now() < parentDeadline, 'child_delivery_window_closed');
+        const workRemaining = parentDeadline - now();
+        if (Number.isFinite(parentDeadline)) check(workRemaining > 0, 'child_delivery_window_closed');
+        // Keep a third of the remaining execution window for lead repair and merge.
+        // Acceptance already has its own reserve beyond parentDeadline.
+        const childDeadline = args.role === 'routemind-executor' && Number.isFinite(parentDeadline)
+          ? parentDeadline - Math.floor(workRemaining / 3) : parentDeadline;
         const source = continuationSource(request);
         const childSessionId = source?.child.snapshot.sessionId ?? runId;
         if (source) {
@@ -403,7 +420,7 @@ export function createNativeChildOwner({ scope, childScopes = [scope], store, re
         const childConfiguration = { ...copy(bound.configuration), delegationDepth: request.budget.depth + 1,
           ...(inheritedPlan ? { planModePolicy: CHILD_PLAN_MODE_POLICY, planModeInitialActive: binding.planMode } : {}),
           limits: { ...bound.configuration.limits, maxModelCalls: binding.maxModelCalls, maxToolCalls: binding.maxToolCalls,
-            ...(Number.isFinite(parentDeadline) ? { deadlineAt: Math.min(parentDeadline, bound.configuration.limits.deadlineAt ?? Infinity) } : {}) }, childOwnerBinding: binding };
+            ...(Number.isFinite(parentDeadline) ? { deadlineAt: Math.min(childDeadline, bound.configuration.limits.deadlineAt ?? Infinity) } : {}) }, childOwnerBinding: binding };
         // This is a newly admitted child, not an upgrade of a stored run.
         // Inherited Plan mode adds a required strategy to its own frozen set.
         const modules = childConfiguration.policyModules ?? defaultPolicyBindings(childConfiguration);

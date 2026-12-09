@@ -266,7 +266,7 @@ export function parseOpenAIBuffered(bodyText, request, { captureReplay = false, 
       failureKind: 'incomplete_response', reasoning: '', captureReplay,
     });
   }
-  const reasoning = captureReplay || onThinking ? chatReasoning(message) : '';
+  const reasoning = chatReasoning(message, captureReplay || Boolean(onThinking));
   const result = finalizeResult({
     kind: null, text, toolCalls: calls, reportedUsage, request, finishReason: finish,
     streamComplete: true, reasoning, captureReplay,
@@ -339,13 +339,19 @@ function chatRefusal(value) {
   return value.length > 0;
 }
 
-function chatReasoning(message) {
+function chatReasoning(message, strict = true) {
   const native = message.reasoning_content;
   const alias = message.reasoning;
   for (const value of [native, alias]) {
-    if (value != null && typeof value !== 'string') throw new ProtocolError('invalid private reasoning field', 'delta_invalid');
+    if (value != null && typeof value !== 'string') {
+      if (!strict) return '';
+      throw new ProtocolError('invalid private reasoning field', 'delta_invalid');
+    }
   }
-  if (native && alias && native !== alias) throw new ProtocolError('conflicting private reasoning fields', 'delta_invalid');
+  if (native && alias && native !== alias) {
+    if (!strict) return '';
+    throw new ProtocolError('conflicting private reasoning fields', 'delta_invalid');
+  }
   return native || alias || '';
 }
 
@@ -353,8 +359,9 @@ function chatReasoning(message) {
 // assembled tool batch and reported usage across SSE frames. Mirrors
 // ksadk._StreamTurn. Frame errors throw ProtocolError; finalize preserves the
 // accumulated text/usage and classifies the attempt.
-export function createOpenAIStreamTurn(profile, binding, budget) {
+export function createOpenAIStreamTurn(profile, binding, budget, observeReasoning) {
   const compatibility = resolveProviderCompatibility(profile.providerCompatibilityPolicy, binding);
+  const studioProxy = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/agentkit\/models\/[^/?#]+\/v1\/?$/.test(binding.baseUrl);
   const modern = compatibility?.modern === true;
   const finishOnEof = compatibility?.finishOnEof === true;
   const captureReplay = profile.providerReplayMode !== 'none';
@@ -366,6 +373,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
   return {
     text: '',
     reasoning: '',
+    sawReasoning: false,
     finish: null,
     usage: null,
     usageFrameIndex: null,
@@ -387,6 +395,14 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       try { payload = strictParseJson(data); } catch { throw new ProtocolError('invalid stream json', 'json_invalid'); }
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw new ProtocolError('invalid stream envelope', 'envelope_invalid');
+      }
+      // After HTTP 200, Studio's loopback proxy can only report a broken
+      // upstream connection in-band. This frame cannot seal a tool batch.
+      if (studioProxy && frame.event === 'error' && payload.type === 'error' && Object.keys(payload).length === 3
+        && typeof payload.message === 'string' && ['MODEL_PROXY_FAILED', 'UPSTREAM_STREAM_TRUNCATED'].includes(payload.code)) {
+        throw Object.assign(new ProtocolError('Studio model proxy stream interrupted', 'provider_error'), {
+          streamError: { kind: 'provider_retryable_error', failureKind: 'incomplete_response' },
+        });
       }
       if ('error' in payload) {
         if (payload.choices != null && (!Array.isArray(payload.choices) || payload.choices.length)) {
@@ -442,6 +458,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       if (this.finish != null && reasoning) throw new ProtocolError('private reasoning continued after finish', 'termination_conflict');
       budget?.output(content);
       budget?.output(reasoning);
+      this.sawReasoning ||= Boolean(reasoning.trim());
       if (captureReplay) this.reasoning += reasoning;
       if (this.finish != null && (content || delta.tool_calls)) {
         throw new ProtocolError('content continued after finish', 'termination_conflict');
@@ -458,7 +475,10 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
       this.text += visibleText;
       const publicContent = projector.push(visibleText);
       if (publicContent) emit({ kind: 'text', text: publicContent });
-      if (reasoning && emitThinking) emit({ kind: 'thinking', text: reasoning });
+      if (reasoning) {
+        observeReasoning?.(reasoning);
+        if (emitThinking) emit({ kind: 'thinking', text: reasoning });
+      }
       try {
         if ('function_call' in delta) throw new ProtocolError('legacy function calls are unsupported');
         this.addToolFragments(delta.tool_calls, emit);
@@ -565,7 +585,7 @@ export function createOpenAIStreamTurn(profile, binding, budget) {
         calls = [{}];
       }
       const normalized = normalizeResponse({ text: this.text, toolCalls: calls, finishReason: finish,
-        hasReasoning: Boolean(this.reasoning.trim()) });
+        hasReasoning: this.sawReasoning });
       return sealModelReplay({ ...normalized, usage, usageReported }, profile, this.reasoning);
     },
 

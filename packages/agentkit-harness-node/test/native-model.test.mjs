@@ -56,30 +56,142 @@ test('idle policy HTTP: comments cannot keep a silent provider alive', async () 
   assert.equal(result.transportObservation.lastFrameMs, null);assert.equal(result.transportObservation.lastOutputMs, null);
 });
 
-test('repetitive thinking is cut off before the provider finishes, without claiming usage', async () => {
-  const pattern = ' — **hmm';
-  const chunks = pattern.repeat(180).match(/.{1,23}/g);
-  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS,
-    body: [...chunks.map(part => sse(ochunk({ reasoning_content: part }))),
-      { delay: 200 }, sse(ochunk({ content: 'too late' }, 'stop')), sseDone()] }),
-  makeRequest({ profile: makeProfile({ providerThinkingDisplay: true }) }));
-  assert.equal(result.kind, 'output_limit');
-  assert.equal(result.outputBoundary, 'no-visible-output/v1');
-  assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
-  assert.equal(result.usageReported, false);
-  assert.deepEqual(result.toolCalls, []);
-  assert.equal(result.text, '');
+test('repetitive thinking is stopped regardless of display without inventing usage', async t => {
+  const chunks = ' — **hmm'.repeat(180).match(/.{1,23}/g);
+  const handler = () => ({ headers: SSE_HEADERS, body: [
+    ...chunks.map(part => sse(ochunk({ reasoning_content: part }))),
+    { delay: 200 }, sse(ochunk({ content: 'too late' }, 'stop')), sseDone(),
+  ] });
+  for (const providerThinkingDisplay of [true, false]) await t.test(`display=${providerThinkingDisplay}`, async () => {
+    const request = makeRequest({ tools: [makeTool('edit_workspace_file')], profile: makeProfile({
+      providerThinkingDisplay, reasoningEffort: 'low',
+      providerCompatibilityPolicy: { contract: 'provider-compat/v7', rule: 'kspmas-gateway' },
+    }) });
+    const { result, events, requests } = await collect(null, 'openai-chat', handler, { ...request, scopedActionRetry: true });
+    assert.deepEqual(JSON.parse(requests[0].body).thinking, { type: 'disabled' });
+    assert.equal(result.kind, 'output_limit');
+    assert.equal(result.outputBoundary, 'no-visible-output/v1');
+    assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
+    assert.equal(result.reasoningOutputObserved, 'provider-thinking/v1');
+    assert.equal(result.scopedThinkingOffIneffective, true);
+    assert.equal(result.usageReported, false);
+    assert.equal(events.some(event => event.kind === 'thinking'), providerThinkingDisplay);
+    assert.deepEqual(result.toolCalls, []);
+    assert.equal(result.text, '');
+  });
 });
 
-test('transport observation distinguishes waiting for headers from a silent response stream', async () => {
+test('an answer arriving in the same frame as repeated hidden reasoning is preserved', async () => {
+  const { result, events } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: [
+    sse(ochunk({ reasoning_content: ' — **hmm'.repeat(180), content: 'Answer' })),
+    sse(ochunk({}, 'stop')), sseDone(),
+  ] }), makeRequest({ profile: makeProfile({ providerThinkingDisplay: false }) }));
+  assert.equal(result.kind, 'final_candidate');
+  assert.equal(result.text, 'Answer');
+  assert.ok(events.every(event => event.kind !== 'thinking'));
+});
+
+for (const output of ['none', 'text', 'tool']) test(`a reasoning window yields only while there is no visible output (${output})`, async () => {
+  const delta = { reasoning_content: 'A distinct thought that arrives after the window.' };
+  if (output === 'text') delta.content = 'Delivered.';
+  if (output === 'tool') delta.tool_calls = [{ index: 0, id: 'repair-1', type: 'function',
+    function: { name: 'read', arguments: '{}' } }];
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: [
+    sse(ochunk({ reasoning_content: 'First thought.' })), { delay: 65 },
+    sse(ochunk(delta)), sse(ochunk({}, output === 'tool' ? 'tool_calls' : 'stop')), sseDone(),
+  ] }), { ...makeRequest({ tools: [makeTool('read')], profile: makeProfile({ providerThinkingDisplay: false }) }),
+    reasoningOnlyWindowMs: 25 });
+  if (output === 'none') {
+    assert.equal(result.kind, 'output_limit');
+    assert.equal(result.failureDiagnostic.code, 'reasoning_window_elapsed');
+    assert.equal(result.usageReported, false);
+    assert.equal(result.providerReplay, undefined);
+    assert.deepEqual(result.toolCalls, []);
+  } else if (output === 'text') {
+    assert.equal(result.kind, 'final_candidate');
+    assert.equal(result.text, 'Delivered.');
+  } else {
+    assert.equal(result.kind, 'tool_calls');
+    assert.equal(result.toolCalls[0].callId, 'repair-1');
+  }
+});
+
+test('hidden reasoning recovery resumes after the committed tool result', async () => {
+  let generations = 0;
+  let executions = 0;
+  const handler = () => {
+    const responses = [
+      [sse(ochunk({ tool_calls: [{ index: 0, id: 'read-1', type: 'function',
+        function: { name: 'read', arguments: '{}' } }] }, 'tool_calls')), sseDone()],
+      [sse(ochunk({ reasoning_content: ' — **hmm'.repeat(180) })), { delay: 200 }],
+      [sse(ochunk({ content: 'Delivered.' }, 'stop')), sseDone()],
+    ];
+    return { headers: SSE_HEADERS, body: responses[generations++] };
+  };
+  await withServer(handler, async server => {
+    const { config, snapshot } = coreFixture({
+      outputRecoveryPolicy: 'response-boundary/v9',
+      profile: makeProfile({ compatibilityDigest: 'hidden-reasoning-recovery/v1', requestTimeoutMs: 2000 }),
+      tools: [coreTool()],
+    });
+    const store = new MemoryRunStore();
+    store.create(config, snapshot);
+    const kernel = new NativeKernel({ store, digest: coreDigest, owner: 'hidden-reasoning-recovery', ports: {
+      model: makePort({ port: server.port, protocol: 'openai-chat' }),
+      tools: { execute: async () => { executions++; return { status: 'ok', content: 'Committed evidence' }; } },
+    } });
+    const result = await kernel.runUntilIdle(coreScope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.equal(result.finalText, 'Delivered.');
+    assert.equal(executions, 1);
+    assert.equal(server.requests.length, 3);
+    const retry = JSON.parse(server.requests[2].body);
+    const evidence = retry.messages.find(message => message.role === 'tool' && message.tool_call_id === 'read-1');
+    assert.match(JSON.stringify(evidence ?? null), /Committed evidence/);
+    const stopped = store.load(coreScope, 'run').receipts.find(receipt => receipt.result.failureDiagnostic?.code === 'reasoning_repetition');
+    assert.equal(stopped.result.usageReported, false);
+    assert.equal(stopped.result.providerReplay, undefined);
+  });
+});
+
+test('anthropic: repeated private thinking is detected without display or replay', async () => {
+  const { result, events } = await collect(null, 'anthropic-messages', () => ({ headers: SSE_HEADERS, body: [
+    ae('message_start', { type: 'message_start', message: { id: 'm1', model: 'fake-model', role: 'assistant',
+      usage: { input_tokens: 3, output_tokens: 0 } } }),
+    ae('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    ae('content_block_delta', { type: 'content_block_delta', index: 0, delta: {
+      type: 'thinking_delta', thinking: ' — **hmm'.repeat(180),
+    } }),
+    { delay: 200 },
+  ] }), makeRequest());
+  assert.equal(result.kind, 'output_limit');
+  assert.equal(result.failureDiagnostic.code, 'reasoning_repetition');
+  assert.equal(result.reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(result.providerReplay, undefined);
+  assert.equal(result.usageReported, false);
+  assert.ok(events.every(event => event.kind !== 'thinking'));
+});
+
+for (const headersOnly of [false, true]) test(`transport observation records a timeout before headers (separate deadline=${headersOnly})`, async () => {
   await withServer(async () => { await sleep(150);return { headers: SSE_HEADERS, body: sseDone() }; }, async server => {
     const port = makePort({ port: server.port, protocol: 'openai-chat' });
-    const result = await port.generate(makeRequest({ profile: makeProfile({ requestTimeoutMs: 60 }) }));
+    const result = await port.generate({ ...makeRequest({ profile: makeProfile({ requestTimeoutMs: headersOnly ? 1000 : 60 }) }),
+      ...(headersOnly ? { responseHeadersTimeoutMs: 60 } : {}) });
     assert.equal(result.failureKind, 'request_timeout');assert.equal(result.transportObservation.phase, 'headers');
     assert.equal(result.transportObservation.headersMs, null);assert.equal(result.transportObservation.lastByteMs, null);
     assert.equal(result.transportObservation.bodyBytes, 0);assert.ok(result.transportObservation.elapsedMs >= 50);
     assert.doesNotMatch(JSON.stringify(result.transportObservation), /fake-key|http:|localhost/);
   });
+});
+
+test('a response header deadline does not cut off an established stream', async () => {
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS,
+    body: [{ delay: 160 }, sse(ochunk({ content: 'Answer' }, 'stop')), sseDone()] }),
+  { ...makeRequest({ profile: makeProfile({ streaming: true, streamTimeoutPolicy: 'idle/v1', requestTimeoutMs: 1000 }) }),
+    responseHeadersTimeoutMs: 120 });
+  assert.equal(result.kind, 'final_candidate');
+  assert.equal(result.text, 'Answer');
+  assert.ok(result.transportObservation.elapsedMs >= 160);
 });
 
 test('thinking display HTTP: OpenAI display and private replay are independent', async t => {
@@ -295,6 +407,48 @@ test('failure diagnostic HTTP: protocol failures retain typed provenance without
   }
 });
 
+test('Studio proxy disconnects after streaming stay retryable and never commit partial tool calls', async () => {
+  const disconnected = ae('error', { type: 'error', code: 'MODEL_PROXY_FAILED', message: 'PRIVATE_PROXY_ERROR' });
+  const partialWrite = streamedWrite(['{"content":"interrupted"}'])[0].replace('write-1', 'interrupted-2');
+  const writes = [];
+  const store = new MemoryRunStore();
+  const tool = coreTool({ name: 'write', readOnly: false, concurrentSafe: false });
+  const { config, snapshot } = coreFixture({ tools: [tool], profile: makeProfile({ compatibilityDigest: 'studio-proxy/v1',
+    requestTimeoutMs: 4000, retryInitialDelayMs: 1 }) });
+  store.create(config, snapshot);
+
+  await withServer((_request, _body, attempt) => ({ headers: SSE_HEADERS, body: [
+    streamedWrite(['{"content":"committed"}']).join(''),
+    partialWrite + disconnected,
+    sse(ochunk({ content: 'Delivered.' }, 'stop')) + sseDone(),
+  ][attempt] }), async server => {
+    const model = makePort({ port: server.port, protocol: 'openai-chat', bindingExtra: {
+      baseUrl: `http://127.0.0.1:${server.port}/agentkit/models/bound/v1`,
+    } });
+    const ports = { model, tools: { execute: async ({ call }) => {
+      writes.push(call.arguments.content);
+      return { status: 'ok', content: 'Written once.' };
+    } } };
+    const result = await new NativeKernel({ store, digest: coreDigest, owner: 'studio-proxy', ports }).runUntilIdle(coreScope, 'run');
+    assert.equal(result.phase, 'completed');
+    assert.deepEqual(writes, ['committed']);
+    assert.equal(server.requests.length, 3);
+    const retryMessages = JSON.parse(server.requests[2].body).messages;
+    const committedReceipt = retryMessages.find(message => message.role === 'tool' && message.tool_call_id === 'write-1');
+    assert.equal(committedReceipt?.content, JSON.stringify('Written once.'));
+    assert.doesNotMatch(JSON.stringify(retryMessages), /interrupted-2/);
+    const { receipts } = store.load(coreScope, 'run');
+    const failure = receipts.map(receipt => receipt.result).find(receipt => receipt.kind === 'provider_retryable_error');
+    assert.equal(failure.failureKind, 'incomplete_response');
+    assert.deepEqual(failure.toolCalls, []);
+    assert.doesNotMatch(JSON.stringify(failure), /PRIVATE_PROXY_ERROR/);
+  });
+
+  const { result } = await collect(null, 'openai-chat', () => ({ headers: SSE_HEADERS, body: disconnected }), makeRequest());
+  assert.equal(result.kind, 'provider_terminal_error');
+  assert.equal(result.failureDiagnostic.code, 'choice_invalid');
+});
+
 for (const protocol of ['openai-chat', 'openai-responses']) for (const streaming of [false, true]) {
   test(`provider diagnostic HTTP: ${protocol}, streaming=${streaming} retains safe evidence for known and unknown envelopes`, async () => {
     const observed = [];
@@ -339,6 +493,7 @@ for (const protocol of ['openai-chat', 'openai-responses']) for (const streaming
 test('HTTP throttling preserves the reported token quota unit without copying the gateway body', async () => {
   for (const [message, expected] of [
     ['TPM (Tokens Per Minute) limit exceeded. PRIVATE_PROVIDER_BYTES', 'tokens_per_minute'],
+    ['模型服务返回 429（TPM）', 'tokens_per_minute'],
     ['RPM or TPM rate limit exceeded. PRIVATE_PROVIDER_BYTES', undefined],
     ['Too many requests. PRIVATE_PROVIDER_BYTES', undefined],
   ]) {
@@ -349,6 +504,19 @@ test('HTTP throttling preserves the reported token quota unit without copying th
     assert.equal(result.failureDiagnostic.gateway?.rateLimitUnit, expected);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROVIDER_BYTES/);
   }
+});
+
+test('HTTP throttling records the allowlisted gateway type without assuming a quota unit', async () => {
+  const { result, requests } = await collect(0, 'openai-chat', () => ({
+    status: 429, headers: { ...JSON_HEADERS, 'Retry-After': '7' },
+    body: JSON.stringify({ error: { type: 'IPM Ratelimit', message: 'Endpoint throttle PRIVATE_PROVIDER_BYTES' } }),
+  }), makeRequest());
+  assert.equal(requests.length, 1);
+  assert.equal(result.kind, 'provider_retryable_error');
+  assert.equal(result.failureKind, 'rate_limit');
+  assert.equal(result.retryAfterMs, 7000);
+  assert.deepEqual(result.failureDiagnostic.gateway, { type: 'IPM Ratelimit' });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROVIDER_BYTES/);
 });
 
 test('provider diagnostic HTTP: SQLite cold reopen preserves safe provenance after retries exhaust', async () => {
@@ -897,6 +1065,35 @@ test('openai: empty/reasoning-only response is not a final', async () => {
     makeRequest({ profile: makeProfile({ providerReplayMode: 'reasoning_content' }) }));
   assert.equal(result.kind, 'empty_response');
   assert.equal(result.text, '');
+});
+
+test('openai: a scoped thinking-off attempt can still reason and truncate a tool draft', async () => {
+  const handler = () => ({
+    status: 200, headers: SSE_HEADERS,
+    body: [
+      sse(ochunk({ reasoning_content: 'private' })),
+      sse(ochunk({ tool_calls: [{ index: 0, id: 'partial', type: 'function',
+        function: { name: 'edit_workspace_file', arguments: '{"path":' } }] }, 'length')),
+      sse({ id: 'c1', choices: [],
+        usage: { prompt_tokens: 10, completion_tokens: 8192, total_tokens: 8202,
+          completion_tokens_details: { reasoning_tokens: 7663 } } }),
+      sseDone(),
+    ],
+  });
+  const request = makeRequest({ tools: [makeTool('edit_workspace_file')], profile: makeProfile({
+    reasoningEffort: 'low', providerCompatibilityPolicy: { contract: 'provider-compat/v7', rule: 'kspmas-gateway' },
+  }) });
+  const focused = await collect(0, 'openai-chat', handler, { ...request, scopedActionRetry: true });
+  assert.deepEqual(JSON.parse(focused.requests[0].body).thinking, { type: 'disabled' });
+  assert.equal(focused.result.outputBoundary, 'tool-call/v1');
+  assert.deepEqual(focused.result.toolCalls, []);
+  assert.equal(focused.result.scopedThinkingOffIneffective, true);
+  const ordinary = await collect(0, 'openai-chat', handler, request);
+  assert.equal(JSON.parse(ordinary.requests[0].body).thinking, undefined);
+  assert.equal(ordinary.result.scopedThinkingOffIneffective, undefined);
+  const automatic = await collect(0, 'openai-chat', handler, { ...request, scopedActionRetry: true,
+    profile: { ...request.profile, scopedDraftActionPolicy: 'required-tool/v1' } });
+  assert.equal(automatic.result.scopedThinkingOffIneffective, undefined);
 });
 
 test('openai: malformed JSON frame is terminal invalid_response', async () => {

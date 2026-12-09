@@ -1,26 +1,96 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNativeWorkspaceTools } from '../src/native/workspace-tools.mjs';
 
-function setup() {
+function setup(workspaceEditPolicy) {
   const base = mkdtempSync(join(tmpdir(), 'nws-edit-'));
   const workspaceRoot = join(base, 'workspace');
   const stateDir = join(base, 'state');
   mkdirSync(workspaceRoot, { recursive: true });
-  const tools = createNativeWorkspaceTools({ workspaceRoot, stateDir, sessionId: 's1', authorize: async () => 'allow' });
+  const open = () => createNativeWorkspaceTools({ workspaceRoot, stateDir, sessionId: 's1', authorize: async () => 'allow' });
+  let tools = open();
   let seq = 0;
   const call = (name, args) => tools.execute({
     call: { callId: `c-${name}-${++seq}`, name, arguments: args },
-    definition: tools.definitions.find((d) => d.name === name),
+    definition: { ...tools.definitions.find((d) => d.name === name),
+      ...(workspaceEditPolicy && name === 'edit_workspace_file' ? { workspaceEditPolicy } : {}) },
     operationKey: `op-${name}`,
     signal: new AbortController().signal,
     sessionId: 's1',
   });
-  return { base, workspaceRoot, call, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return { base, workspaceRoot, call, reopen: () => { tools = open(); }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
+
+test('writing identical file content does not publish a mutation', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'existing.txt', target = join(workspaceRoot, path), content = '\uFEFFsame\r\n';
+  writeFileSync(target, content);
+  const before = statSync(target, { bigint: true });
+  const args = { path, content };
+  assert.equal((await call('write_workspace_file', args)).content.error_type, 'file_not_read');
+  await call('read_workspace_file', { path });
+  for (const [tool, parameters] of [
+    ['write_workspace_file', args],
+    ['edit_workspace_file', { path, old_text: 'same', new_text: 'same' }],
+    ['multi_edit_workspace_file', { path, edits: [{ old_text: 'same', new_text: 'same' }] }],
+  ]) {
+    const result = await call(tool, parameters);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.content.unchanged, true);
+    assert.equal(result.workspaceChangedPaths, undefined);
+    const after = statSync(target, { bigint: true });
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeNs, before.mtimeNs);
+  }
+  const result = await call('write_workspace_files', { files: [args, { path: 'empty.txt', content: '' }] });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.content.written[0].unchanged, true);
+  assert.deepEqual(result.workspaceChangedPaths, ['empty.txt']);
+  assert.equal(readFileSync(join(workspaceRoot, 'empty.txt'), 'utf8'), '');
+  assert.equal(readFileSync(target, 'utf8'), content);
+});
+
+test('version-bound line edits use only lines observed on the same revision and survive reopen', async t => {
+  const { call, workspaceRoot, cleanup, reopen } = setup('zcode-match/v2');
+  t.after(cleanup);
+  const path = 'parser.py', file = join(workspaceRoot, path);
+  const original = 'alpha\r\nrepeat\r\n\r\nrepeat\r\nomega';
+  writeFileSync(file, original);
+  const first = await call('read_workspace_file', { path, start_line: 1, end_line: 2 });
+  const line_range = { start_line: 2, end_line: 4, source_sha256: first.content.source_sha256 };
+  const edit = { path, line_range, new_text: 'first\nsecond' };
+  assert.equal((await call('edit_workspace_file', edit)).content.error_type, 'read_range_not_observed');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  await call('read_workspace_file', { path, start_line: 3, end_line: 4 });
+  reopen();
+  const changed = await call('edit_workspace_file', edit);
+  assert.equal(changed.status, 'ok');
+  assert.equal(changed.content.match_strategy, 'read_line_range');
+  assert.deepEqual(changed.workspaceChangedPaths, [path]);
+  assert.equal(readFileSync(file, 'utf8'), 'alpha\r\nfirst\r\nsecond\r\nomega');
+  assert.equal((await call('edit_workspace_file', edit)).content.error_type, 'file_modified_since_read');
+  const fresh = await call('read_workspace_file', { path });
+  writeFileSync(file, 'alpha\r\nother\r\nsecond\r\nomega');
+  const stale = await call('edit_workspace_file', { ...edit, line_range: { ...line_range, source_sha256: fresh.content.source_sha256 } });
+  assert.equal(stale.content.error_type, 'file_modified_since_read');
+  assert.equal(readFileSync(file, 'utf8'), 'alpha\r\nother\r\nsecond\r\nomega');
+});
+
+test('a line replacement can delete a whole line without affecting its neighbors', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'a.txt', file = join(workspaceRoot, path);
+  writeFileSync(file, 'hello\n\nworld\n');
+  const read = await call('read_workspace_file', { path });
+  const edit = { path, line_range: { start_line: 2, end_line: 2, source_sha256: read.content.source_sha256 }, new_text: '' };
+  assert.equal((await call('edit_workspace_file', { ...edit, old_text: '\n' })).content.error_type, 'invalid_line_edit');
+  assert.equal((await call('edit_workspace_file', edit)).status, 'ok');
+  assert.equal(readFileSync(file, 'utf8'), 'hello\nworld\n');
+});
 
 test('edit_workspace_file replaces exact text after a read and records the new revision', async () => {
   const { call, workspaceRoot, cleanup } = setup();
@@ -86,6 +156,41 @@ test('edit_workspace_file reports snippet_not_found and ambiguous_edit', async (
     assert.equal(two.content.replacements, 2);
     assert.equal(readFileSync(join(workspaceRoot, 'a.txt'), 'utf-8'), 'x\nx\nbar\n');
   } finally { cleanup(); }
+});
+
+test('a multi-line edit miss returns one exact source excerpt when its location is certain', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const lines = ['    escaped = encode(raw)', `    fragment = escaped + '"}'`, '    output.append(fragment)', '    return current_value'];
+  const exact = lines.join('\r\n');
+  const wrong = [lines[0], String.raw`    fragment = escaped + '\"}'`, ...lines.slice(2)].join('\n');
+  const prefix = 'def process(raw):\r\n';
+  const original = prefix + exact + '\r\n';
+  const path = 'parser.py';
+  const file = join(workspaceRoot, path);
+  writeFileSync(file, original);
+  await call('read_workspace_file', { path, end_line: 2 });
+  const partial = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(partial.content.error_type, 'snippet_not_found');
+  assert.equal(partial.content.line_range, undefined, 'The error cannot extend the recorded read scope.');
+  const read = await call('read_workspace_file', { path });
+  const failed = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(failed.content.error_type, 'snippet_not_found');
+  assert.equal(failed.content.executed, false);
+  assert.deepEqual(failed.content.exact_source, { start_line: 2, end_line: 5, text: exact });
+  assert.deepEqual(failed.content.line_range, { start_line: 2, end_line: 5, source_sha256: read.content.source_sha256 });
+  assert.equal(readFileSync(file, 'utf8'), original);
+  const updated = exact.replace('return current_value', 'return updated_value');
+  const edit = await call('edit_workspace_file', { path, line_range: failed.content.line_range, new_text: updated });
+  assert.equal(edit.status, 'ok');
+  assert.equal(edit.content.match_strategy, 'read_line_range');
+  assert.equal(readFileSync(file, 'utf8'), prefix + updated + '\r\n');
+
+  writeFileSync(file, original + original);
+  await call('read_workspace_file', { path });
+  const ambiguous = await call('edit_workspace_file', { path, old_text: wrong, new_text: 'updated_value' });
+  assert.equal(ambiguous.content.exact_source, undefined);
+  assert.equal(readFileSync(file, 'utf8'), original + original);
 });
 
 test('edit_workspace_file replace_all replaces every occurrence', async () => {
@@ -213,6 +318,48 @@ test('write_workspace_file rejects overwriting a partially read file', async () 
     const ok = await call('write_workspace_file', { path: 'a.txt', content: 'replaced\n' });
     assert.equal(ok.status, 'ok');
   } finally { cleanup(); }
+});
+
+test('complete same-revision pages authorize overwrite after reopening, and a gap still blocks it', async t => {
+  const { call, workspaceRoot, reopen, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'source.txt';
+  const file = join(workspaceRoot, path);
+  const original = 'line one\nline two\nline three\nline four\nline five\n';
+  const write = { path, content: 'replacement\n', overwrite: true };
+  writeFileSync(file, original);
+  await call('read_workspace_file', { path, start_line: 4 });
+  await call('read_workspace_file', { path, end_line: 2 });
+  reopen();
+  const gap = await call('write_workspace_file', write);
+  assert.equal(gap.content.error_type, 'file_not_fully_read');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  const last = await call('read_workspace_file', { path, start_line: 3, end_line: 3 });
+  assert.equal(last.content.partial, true);
+  reopen();
+  const written = await call('write_workspace_file', write);
+  assert.equal(written.status, 'ok');
+  assert.equal(readFileSync(file, 'utf8'), write.content);
+});
+
+test('a clipped first line and pages of two revisions never authorize a complete read', async t => {
+  const { call, workspaceRoot, cleanup } = setup();
+  t.after(cleanup);
+  const path = 'source.txt';
+  const file = join(workspaceRoot, path);
+  const original = 'x'.repeat(2200) + '\nlast line\n';
+  const write = { path, content: 'replacement\n', overwrite: true };
+  writeFileSync(file, original);
+  const preview = await call('read_workspace_file', { path, max_chars: 1000 });
+  assert.equal(preview.content.line_count, 0);
+  await call('read_workspace_file', { path, start_line: 2 });
+  assert.equal((await call('write_workspace_file', write)).content.error_type, 'file_not_fully_read');
+  await call('read_workspace_file', { path, end_line: 1 });
+  const externallyChanged = original.replace('last line', 'some line');
+  writeFileSync(file, externallyChanged);
+  await call('read_workspace_file', { path, start_line: 2 });
+  assert.equal((await call('write_workspace_file', write)).content.error_type, 'file_not_fully_read');
+  assert.equal(readFileSync(file, 'utf8'), externallyChanged);
 });
 
 test('a successful write satisfies the edit precondition without a re-read', async () => {

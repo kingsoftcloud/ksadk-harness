@@ -60,7 +60,7 @@ export function nativeChildReaderDefinitions() {
   return [resultDefinition, tasksDefinition];
 }
 
-export function createNativeChildResultTools({ scope, childScopes = [scope], store, roles, now = Date.now }) {
+export function createNativeChildResultTools({ scope, childScopes = [scope], store, roles, now = Date.now, readWorkspacePatch }) {
   const parentScope = copy(scope);
   scopeKey(parentScope);
   const scopes = copy(childScopes);
@@ -131,26 +131,8 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
     return parentRecord;
   }
 
-  // --- Internal: check terminal-safe delivery ------------------------------
-
-  function isTerminalSafe(record) {
-    const snapshot = record.snapshot;
-    if (!terminal(snapshot.phase)) return false;
-    if (snapshot.phase === 'interrupted') return false;
-    // Check for uncertain receipts that make the delivery unsafe
-    for (const receipt of record.receipts) {
-      if (receipt.status === 'uncertain') {
-        const intent = record.intents.find(item => item.operationKey === receipt.operationKey);
-        if (intent?.kind !== 'model' && !(receipt.result.retryScheduled === true
-          && ['safe-read/v1', 'workspace-observation/v1'].includes(receipt.result.recoveryPolicy))) return false;
-      }
-    }
-    return true;
-  }
-
   // --- Internal: unsafe (non-model, non-safe-read) receipt -----------------
-  // Same uncertain-receipt predicate as isTerminalSafe and child-owner.mjs
-  // unsafeReceipt, exposed as a standalone check for non-terminal children.
+  // Keep active child controls conservative while a tool effect is unresolved.
 
   function hasUnsafeReceipt(record) {
     for (const receipt of record.receipts) {
@@ -187,17 +169,19 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
     const binding = childRecord.configuration.childOwnerBinding;
 
     // Only read terminal-safe deliveries
-    const reservation = parent.childBudgetReservations.find(item => item.childRunId === childRunId);
     const settled = accountedChildDelivery(parentRecord, childRecord);
-    const available = Boolean(reservation.settledUsageDigest && settled && isTerminalSafe(childRecord));
+    const available = Boolean(settled);
     const finalText = available ? child.finalText : '';
-    const charCount = [...finalText].length;
-    if (offsetChars > charCount)
+    const chars = [...finalText];
+    const charCount = chars.length;
+    const patch = available ? readWorkspacePatch?.(parentRecord, childRecord) : null;
+    const patchChars = patch ? [...patch.diff] : [];
+    if (offsetChars > Math.max(charCount, patchChars.length))
       return { status: 'error', content: { error_code: 'child_result_offset_invalid' } };
 
-    const chars = [...finalText];
     const sliced = chars.slice(offsetChars, offsetChars + limitChars).join('');
-    const stop = offsetChars + [...sliced].length;
+    const stop = Math.min(charCount, offsetChars + [...sliced].length);
+    const patchEnd = Math.min(patchChars.length, offsetChars + Math.min(limitChars, 4_000));
 
     return {
       status: 'ok',
@@ -223,6 +207,13 @@ export function createNativeChildResultTools({ scope, childScopes = [scope], sto
         next_offset_chars: stop,
         complete: stop === charCount,
         total_chars: charCount,
+        ...(patch && offsetChars < patchChars.length ? { workspace_patch: {
+          path: patch.path, workspace_revision: patch.revision, diff_digest: patch.digest,
+          ...(patch.draftOnly ? { draft_only: true } : {}),
+          diff: patchChars.slice(offsetChars, patchEnd).join(''),
+          offset_chars: offsetChars, next_offset_chars: patchEnd,
+          total_chars: patchChars.length, complete: patchEnd === patchChars.length,
+        } } : {}),
         parent_acceptance: 'not_evaluated',
         execution_started: false,
         resource_usage_accounted_again: false,

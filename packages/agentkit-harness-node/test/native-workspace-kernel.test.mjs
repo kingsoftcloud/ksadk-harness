@@ -92,6 +92,47 @@ function setup(t) {
   return { base, workspaceRoot, stateDir, configFor, create, generate };
 }
 
+test('a committed line-range edit is admitted by the kernel and retained on reopen', async t => {
+  const { base, workspaceRoot, configFor, create } = setup(t);
+  const file = join(workspaceRoot, 'file.txt');
+  writeFileSync(file, 'original\noriginal\n');
+  const database = join(base, 'range-recovery.sqlite');
+  let store = new SqliteRunStore(database);
+  t.after(() => store.close());
+  const tools = create(async () => 'allow');
+  const config = configFor(tools);
+  let edits = 0;
+  const model = { generate: async request => {
+    const receipts = request.messages.filter(message => message.role === 'tool');
+    if (receipts.length === 2) return { kind: 'final_candidate', text: 'Edited file.txt', toolCalls: [], usage: emptyUsage() };
+    const path = 'file.txt';
+    const read = { callId: 'range-source', name: 'read_workspace_file', arguments: { path } };
+    if (receipts.length === 0) return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [read] };
+    const envelope = JSON.parse(receipts[0].content);
+    const source = envelope.status === 'ok' ? envelope.content : envelope;
+    const line_range = { start_line: 2, end_line: 2, source_sha256: source.source_sha256 };
+    return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [
+      { callId: 'range-edit', name: 'edit_workspace_file', arguments: { path, line_range, new_text: 'updated' } },
+    ] };
+  } };
+  const observedTools = { ...tools, async execute(request, options) {
+    if (request.call.name === 'edit_workspace_file') edits++;
+    return tools.execute(request, options);
+  } };
+  const kernel = new NativeKernel({ store, owner: 'range-owner', digest, ports: { model, tools: observedTools, workspace: tools } });
+  kernel.start(initialSnapshot(identity, config, digest(config)), config);
+  assert.equal((await kernel.runUntilIdle(scope, 'run')).phase, 'completed');
+  assert.equal(readFileSync(file, 'utf8'), 'original\nupdated\n');
+  const saved = store.load(scope, 'run').receipts;
+  assert.equal(saved.flatMap(receipt => receipt.result.results ?? []).filter(result => result.content?.match_strategy === 'read_line_range').length, 1);
+  store.close();
+  store = new SqliteRunStore(database);
+  const resumed = new NativeKernel({ store, owner: 'range-reopened', digest, ports: { model, tools: observedTools, workspace: tools } });
+  assert.equal((await resumed.runUntilIdle(scope, 'run')).phase, 'completed');
+  assert.deepEqual(store.load(scope, 'run').receipts, saved);
+  assert.equal(edits, 1);
+});
+
 test('a lost write before its checkpoint is observed without executing it again', async t => {
   const { base, workspaceRoot, stateDir, configFor } = setup(t);
   const create = () => createNativeWorkspaceTools({ workspaceRoot, stateDir, sessionId: identity.sessionId,

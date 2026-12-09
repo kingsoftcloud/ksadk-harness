@@ -8,7 +8,8 @@ export const MODEL_FAILURE_CODES = [
   'envelope_invalid', 'provider_error', 'identity_conflict', 'usage_invalid', 'usage_conflict',
   'choice_invalid', 'delta_invalid', 'termination_conflict', 'framing_invalid', 'body_limit',
   'stream_frame_limit', 'stream_output_limit', 'tool_argument_limit',
-  'body_encoding', 'transport_error', 'stream_timeout', 'stream_incomplete', 'tool_payload_invalid', 'reasoning_repetition',
+  'body_encoding', 'transport_error', 'stream_timeout', 'stream_incomplete', 'tool_payload_invalid',
+  'reasoning_repetition', 'reasoning_window_elapsed',
 ] as const;
 /** Closed provider identifiers only; arbitrary provider strings can contain credentials. */
 export const MODEL_PROVIDER_ERROR_CODES = Object.freeze([
@@ -26,7 +27,9 @@ export const MODEL_PROVIDER_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR
   'NotFoundError', 'AuthenticationError', 'PermissionDeniedError', 'RateLimitError',
 ] as const);
 export const MODEL_GATEWAY_ERROR_CODES = Object.freeze([...MODEL_PROVIDER_ERROR_CODES, 'context_length_exceeded'] as const);
-export const MODEL_GATEWAY_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR_TYPES, 'context_length_exceeded'] as const);
+export const MODEL_GATEWAY_ERROR_TYPES = Object.freeze([...MODEL_PROVIDER_ERROR_TYPES,
+  'context_length_exceeded', 'IPM Ratelimit',
+] as const);
 // Only structured correlation identifiers from the gateway are retained.
 export function isModelGatewayRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
@@ -142,9 +145,10 @@ export function reasoningOnlyCutoff(result: ModelResult, allowObservedThinking: 
     || result.failureDiagnostic || result.usageReported !== true) return false;
   const { outputTokens, reasoningTokens } = result.usage;
   if (outputTokens <= 0) return false;
-  // Some providers report only total output even when the sealed stream
-  // exclusively contained thinking. Keep that evidence separate from billing.
-  if (reasoningTokens === undefined) return allowObservedThinking && result.reasoningOutputObserved === 'provider-thinking/v1';
-  return reasoningTokens > 0 && reasoningTokens <= outputTokens
-    && outputTokens - reasoningTokens <= 16 && reasoningTokens >= outputTokens * .99;
+  // The provider may omit the split or report more reasoning than total
+  // output. A sealed thinking-only stream still supplies recovery evidence.
+  // Leave both counters unchanged for billing and diagnostics.
+  if (reasoningTokens === undefined || reasoningTokens > outputTokens)
+    return allowObservedThinking && result.reasoningOutputObserved === 'provider-thinking/v1';
+  return reasoningTokens > 0 && outputTokens - reasoningTokens <= 16 && reasoningTokens >= outputTokens * .99;
 }

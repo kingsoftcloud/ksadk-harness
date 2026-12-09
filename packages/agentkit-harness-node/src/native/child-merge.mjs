@@ -61,7 +61,9 @@ export function createStudioNativeChildMerge({ scope, sessionId, store, roles, f
           && decision.interactionId ? decision : error('child_merge_permission_denied');
         const parent = store.load(boundScope, request.runId).snapshot;
         const resolved = loadSessionChild({ store, childScopes, parent, childRunId: original.child_run_id });
-        if (!resolved || !accountedChildDelivery(resolved.parent, resolved.child)) return error('child_not_accounted');
+        const delivery = resolved && accountedChildDelivery(resolved.parent, resolved.child);
+        if (!delivery) return error('child_not_accounted');
+        if (delivery.content?.workspace_review?.draft_only) return error('child_merge_unavailable');
         const child = resolved.child, childSnapshot = child.snapshot;
         const role = byRole.get(child.configuration.childOwnerBinding?.role);
         const writing = role?.tools.some(name => ['write_workspace_file', 'write_workspace_files', 'edit_workspace_file',

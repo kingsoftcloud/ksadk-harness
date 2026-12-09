@@ -15,10 +15,14 @@ test('continuity splits into fixed run facts and the non-empty current state', (
     backgroundCommands: [{ taskId: 'b', notified: false }], reportedBackgroundCommands: 1 });
 });
 
-test('the fixed part is identical while only current state changes', () => {
-  const base = { schemaVersion: 's', authority: 'host_record', goal: 'g', goalRevision: 0, contract: {}, limits: {}, hostBindingDigest: 'h' };
-  const first = splitContextContinuity({ ...base, usage: { modelCalls: 1 } });
-  const later = splitContextContinuity({ ...base, usage: { modelCalls: 9 }, backgroundCommands: [{ taskId: 'x', notified: true }] });
+test('the fixed part is identical when the effective wall cap and usage change', () => {
+  const base = { schemaVersion: 's', authority: 'host_record', goal: 'g', goalRevision: 0, contract: {}, hostBindingDigest: 'h' };
+  const limits = { maxModelCalls: 40, deadlineAt: 1_796_457_600_000 };
+  const first = splitContextContinuity({ ...base, limits: { ...limits, maxWallMs: 130_000 }, usage: { modelCalls: 1 } });
+  const later = splitContextContinuity({ ...base, limits: { ...limits, maxWallMs: 128_500 }, usage: { modelCalls: 9 },
+    backgroundCommands: [{ taskId: 'x', notified: true }] });
   assert.deepEqual(first.fixed, later.fixed);
-  assert.notDeepEqual(first.current, later.current);
+  assert.deepEqual(first.fixed.limits, limits);
+  assert.equal(Object.hasOwn(first.current, 'maxWallMs'), false);
+  assert.equal(Object.hasOwn(later.current, 'maxWallMs'), false);
 });

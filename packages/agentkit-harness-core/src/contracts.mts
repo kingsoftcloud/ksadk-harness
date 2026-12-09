@@ -113,7 +113,7 @@ export interface ModelProfile {
   /** Absent on older Runs; projection policy is frozen at admission. */
   inlineReasoningPolicy?: { contract: 'profiled-content/v1' | 'profiled-content/v2'; rule: 'auto' | 'permissive' | 'openai'
     | 'strict-openai' | 'cerebras' | 'groq' | 'deepseek' | 'zai' | 'kspmas-gateway' | 'moonshot' | 'mimo' };
-  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8' | 'provider-compat/v9'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
+  providerCompatibilityPolicy?: { contract: 'provider-compat/v1' | 'provider-compat/v2' | 'provider-compat/v3' | 'provider-compat/v4' | 'provider-compat/v5' | 'provider-compat/v6' | 'provider-compat/v7' | 'provider-compat/v8' | 'provider-compat/v9' | 'provider-compat/v10'; rule: NonNullable<ModelProfile['inlineReasoningPolicy']>['rule'] };
   streaming?: boolean; outputTokenParameter?: 'max_tokens' | 'max_completion_tokens';
   streamTimeoutPolicy?: 'idle/v1'; providerThinkingDisplay?: boolean;
   /** Absent on historical Runs, whose OpenAI usage reports required equality. */
@@ -123,6 +123,8 @@ export interface ModelProfile {
   /** Absence retains old local discovery; each new model binding freezes its own mode. */
   providerToolSearchPolicy?: 'local-only/v1' | 'anthropic-deferred/v1';
   controllerReasoningPolicy?: 'disclosed-delegate/v1';
+  /** An admitted gateway supports required selection for a sealed repair continuation. */
+  scopedDraftActionPolicy?: 'required-tool/v1';
   anthropicPolicy?: { contract: 'anthropic-wire/v1'; midSystem: boolean; blockBinding: 'drop_block' | 'disabled' };
   promptCachePolicy?: 'anthropic-prefix/v1';
   operatorGuidancePolicy?: 'journaled-system/v1';
@@ -152,6 +154,14 @@ export interface AcceptanceItem {
 export interface HostVerificationBinding {
   verifierRef: string; verifierVersion: string; bindingDigest: string;
   evidenceTools: string[]; contextSourceId: string | null;
+  executorCommand?: string;
+  executorTarget?: string;
+  executorInitialEvidence?: 'declared-scope/v1';
+  workspaceScopePath?: string;
+  /** The user's trailing delivery and command declarations, bound once at the engine entry.
+   * Runs stored before this binding existed are parsed from their goal instead. */
+  workspaceReceiptDelivery?: boolean;
+  acceptanceCommand?: string | null;
 }
 export interface TaskContract {
   objective: string; revision: string; constraints: string[]; acceptance: AcceptanceItem[];
@@ -217,6 +227,11 @@ export interface ContextPlanningPolicy {
   continuityPlacement?: 'after-history/v1' | 'split-after-history/v1';
   /** Keep model-facing continuity focused on decisions; the Run retains full accounting. */
   continuityProjection?: 'decision-input/v1' | 'decision-input/v2';
+  /** Send the latest journaled continuity frame after the history. Absence keeps it at its journal position. */
+  continuityFramePlacement?: 'after-history/v1';
+  /** Keep each retirement of a bounded request until the kept history no longer fits. Absence retires
+   * only what each request needs, which moves the request prefix on later model calls. */
+  boundedRetirement?: 'keep-until-overflow/v1';
   /** Archive large automatic command receipts and keep a bounded model-facing preview. */
   commandOutputProjection?: 'receipt-preview/v1';
   /** Replace older identical proven captured-source bodies in request views. */
@@ -244,6 +259,9 @@ export interface ContextHistory {
   retainedRefs: string[]; summary: string;
   workspaceRevision?: string | null;
   routingInputCeiling?: number;
+  /** Journal indexes at which groups retired by a bounded request start. They stay
+   * retired for the rest of the bounded phase, so the request prefix stops moving. */
+  retiredGroups?: number[];
 }
 export interface ContextChunk {
   start: number; stop: number; sourceDigest: string; projectionDigest: string;
@@ -283,7 +301,7 @@ export interface ContextPlanningResult {
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];
   preInputTokens: number; postInputTokens: number; savedTokens: number;
-  trigger?: 'idle' | 'token_pressure'; idleElapsedMs?: number;
+  trigger?: 'idle' | 'token_pressure' | 'reasoning_recovery'; idleElapsedMs?: number;
 }
 export interface ContextSourceDefinition {
   contract: 'agentkit.native-context-source/v1'; sourceId: string; bindingDigest: string;
@@ -347,7 +365,7 @@ export interface RunConfiguration {
   stopHookContinuationLimit: number; delegationDepth: number;
   modelRecoveryPolicy: 'manual' | 'pure-inference/v1';
   guidancePolicy?: 'boundary-guide/v1' | null;
-  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | 'response-boundary/v8' | null;
+  outputRecoveryPolicy?: 'task-or-delivery/v1' | 'response-boundary/v2' | 'response-boundary/v3' | 'response-boundary/v4' | 'response-boundary/v5' | 'response-boundary/v6' | 'response-boundary/v7' | 'response-boundary/v8' | 'response-boundary/v9' | null;
   /** Restart allowance belongs to one interrupted response chain. v2 pauses
    * exhausted chains for explicit resume instead of terminating the Run.
    * Legacy Runs retain their frozen accounting and exhaustion behavior. */
@@ -436,6 +454,8 @@ export interface ModelResult {
   outputBoundary?: 'assistant-text/v1' | 'tool-call/v1' | 'no-visible-output/v1';
   /** The sealed response contained thinking but no visible text or tool-call frame. */
   reasoningOutputObserved?: 'provider-thinking/v1';
+  /** A sealed fixed-model Chat repair still reasoned and hit its limit after the wire disabled thinking. */
+  scopedThinkingOffIneffective?: true;
   /** False means counters are partial/absent; zero must not imply known free usage. */
   usageReported?: boolean;
   providerReplay?: ObjectValue; retryAfterMs?: number; failureKind?: string;
@@ -476,6 +496,8 @@ export interface ToolErrorStreak {
 export interface ToolErrorRecovery {
   action: { name: string; argumentsDigest: string | null }; failureFingerprint: string;
   startedModelCall: number; priorModelCallsSpent: number; observationRevision: number;
+  /** Bounded recipient calls already excluded from this source recovery. */
+  routedModelCalls?: number;
   goalRevision: number; workspaceRevision: string | null;
   diagnosticObservationSeen: boolean; diagnosticModelCall: number | null;
   trialConsumed: boolean; trialCallId: string | null; trialModelCall: number | null;
@@ -497,6 +519,8 @@ export interface PreparedContext {
   sourceDigest: string;
   admission?: ContextAdmission;
   toolResultPruning?: ToolResultPruning;
+  /** A narrow repair view with a rechecked source and current failed acceptance. */
+  balancedRepair?: true;
   /** Uncached contributors must be read again when another lease admits a model. */
   sourceFence?: number;
 }
@@ -688,9 +712,21 @@ export interface ModelRequest extends PortContext {
   /** Validated destination attached only after a new compaction is committed. */
   routingModel?: import('./execution-routing-takeover.mjs').RoutingTakeoverSelection;
   disableRoutingSummaryThinking?: true;
+  /** A workspace repair request during recovery from a reasoning cutoff. */
+  reasoningActionRecovery?: true;
+  /** The first workspace repair request immediately after a reasoning cutoff. */
+  reasoningCutoffRetry?: true;
+  /** First repair using matching advisor evidence after repeated reasoning cutoffs. */
+  advisedRepairRetry?: true;
+  /** Second scoped attempt after another reasoning-only cutoff. */
+  scopedActionRetry?: true;
   purpose?: 'task' | 'compaction' | 'delivery_review';
   /** Task generation before the first tool dispatch in this Run, including provider retries. */
   beforeFirstTool?: true;
+  /** Optional transport budget before the response headers arrive. */
+  responseHeadersTimeoutMs?: number;
+  /** Yield this streamed attempt only while the provider is still producing reasoning alone. */
+  reasoningOnlyWindowMs?: number;
   profile: ModelProfile; messages: Message[]; tools: ToolDefinition[]; finalizationOnly: boolean;
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   maxInlineImageBytes: number;
@@ -742,7 +778,12 @@ export interface WorkspaceObservationSubject {
 }
 export interface WorkspaceObservation { revision: string | null; changedPaths: string[]; status: 'ok' | 'unavailable'; reason: string | null;
   subject?: WorkspaceObservationSubject }
-export interface WorkspacePort { observe(request: PortContext & { subject?: WorkspaceObservationSubject }): Promise<WorkspaceObservation> }
+export interface WorkspaceReadView { path: string; content: string; lineNumbers: boolean }
+export interface WorkspacePort {
+  observe(request: PortContext & { subject?: WorkspaceObservationSubject }): Promise<WorkspaceObservation>;
+  /** Revalidates previously admitted complete text views without running a tool or granting write authority. */
+  confirmReadViews?(request: PortContext & { views: WorkspaceReadView[] }): Promise<boolean>;
+}
 /** Claim Host-admitted input only after its Native intent has been persisted. */
 export interface TurnInputMessage extends ToolContextMessage { retention?: 'persistent' | 'normal' }
 export interface TurnInputPort {
@@ -783,7 +824,8 @@ export interface SourceReadBudget {
   counterId: string; tokenizerDigest: string; sourceGroupSize: number;
   maxSourceUnits: number; maxResultUnits: number; maxResultBytes: number;
 }
-export type WorkspaceAcceptanceAdmission = 'ready' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair';
+export type WorkspaceAcceptanceAdmission = 'ready' | 'merged_patch' | 'waiting_for_child_patch' | 'child_patch_unavailable' | 'lead_repair'
+  | { kind: 'delegate_executor'; role: string; task: string; continuationOf?: string };
 
 export interface VerificationPort {
   workspaceAcceptance?(snapshot: RunSnapshot, configuration: RunConfiguration): WorkspaceAcceptanceAdmission;

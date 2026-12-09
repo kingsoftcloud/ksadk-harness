@@ -5,6 +5,8 @@ import { transition } from './transitions.mjs';
 import { reviewPending } from './delivery-review.mjs';
 import { webObservationDue, webVerificationOnly } from './task-policy.mjs';
 import { parseNativeJson } from './model-json.mjs';
+import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
+import { currentPendingRepairAdvice } from './execution-routing-advisor.mjs';
 
 /** Retire only the original undispatched effect; no claim or port invocation. */
 export function wallBudgetStop(snapshot: RunSnapshot, intent: EffectIntent): CommitBatch {
@@ -22,12 +24,30 @@ const claimed = (s: RunSnapshot, kind: 'model' | 'tool') => s.usage[kind === 'mo
 export function reasoningRecoveryReserve(snapshot: RunSnapshot, config: RunConfiguration): number {
   const route = snapshot.executionRoutingTakeover?.active;
   const routingReserve = route?.budgetRunId === snapshot.runId ? route.limits?.deliveryReserveMs ?? 0 : 0;
-  return Math.max(config.limits.finalizationReserveWallMs, routingReserve);
+  return Math.max(workspaceRepairCanUseReserve(snapshot, config) ? 0 : config.limits.finalizationReserveWallMs, routingReserve);
 }
 export function wallDeliveryOnly(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const quote = snapshot.executionBudgetObservation, reserve = config.limits.finalizationReserveWallMs;
   return reserve > 0 && config.limits.maxWallMs !== null && !!quote && quote.runId === snapshot.runId
     && quote.goalRevision === snapshot.goalRevision && quote.wallMsRemaining !== null && quote.wallMsRemaining <= reserve;
+}
+export function workspaceRepairInDeliveryWindow(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const read = snapshot.context.recoveryRepairRead;
+  const readForRepair = read && typeof read === 'object' && !Array.isArray(read)
+    && read.goalRevision === snapshot.goalRevision && read.workspaceRevision === snapshot.workspaceRevision
+    && read.modelCalls === snapshot.usage.modelCalls;
+  return wallDeliveryOnly(snapshot, config) && workspaceRepairCanUseReserve(snapshot, config)
+    && (snapshot.context.routedLeadRepairGoal === snapshot.goalRevision || snapshot.reasoningStallRetry === true || !!readForRepair
+      // Committing a repair clears the cutoff flag. A fresh failed check can
+      // still require a follow-up edit within the already bound scope.
+      || !!config.hostVerification?.workspaceScopePath && snapshot.context.reasoningRepairGoalRevision === snapshot.goalRevision);
+}
+/** A failed, current required check still needs work. Leave runtime/route hard limits in force. */
+export function workspaceRepairCanUseReserve(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active && !snapshot.queuedGuidance.length
+    && workspaceReceiptRepairPending(snapshot, config) && config.tools.some(tool => !tool.readOnly
+      && (tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file')
+      && (config.contract.allowedToolNames === null || config.contract.allowedToolNames.includes(tool.name)));
 }
 /** A committed preparation quote, never a deadline extension or tool grant. */
 export function observeExecutionBudget(snapshot: RunSnapshot, config: RunConfiguration) {
@@ -57,20 +77,23 @@ export function rememberDeliveryWrite(snapshot: RunSnapshot, call: ToolCall, res
   if (!path || path.startsWith('/') || path.includes('\\') || path.split('/').some(part => !part || ['.', '..'].includes(part))) return {};
   return { deliveryArtifacts: { goalRevision: snapshot.goalRevision, paths: [...new Set([...writtenDeliveryPaths(snapshot), path])].slice(0, 2048) } };
 }
-export function scopedDeliveryReader(tool: ToolDefinition, snapshot: RunSnapshot): ToolDefinition | null {
-  const paths = writtenDeliveryPaths(snapshot);
-  if (tool.deliveryArtifactRole !== 'read' || !tool.readOnly || tool.contextRole !== 'workspace_read' || !paths.length) return null;
+export function workspacePathParameters(tool: ToolDefinition, paths: string[]) {
   const parameters = copy(tool.parameters), properties = parameters.properties && typeof parameters.properties === 'object'
     && !Array.isArray(parameters.properties) ? parameters.properties : {};
   const path = properties.path && typeof properties.path === 'object' && !Array.isArray(properties.path) ? properties.path : {};
   parameters.properties = { ...properties, path: { ...path, enum: paths } };
   parameters.allOf = [...Array.isArray(parameters.allOf) ? parameters.allOf : [], { properties: { path: { enum: paths } }, required: ['path'] }];
-  return { ...copy(tool), parameters, description: tool.description
+  return parameters;
+}
+export function scopedDeliveryReader(tool: ToolDefinition, snapshot: RunSnapshot): ToolDefinition | null {
+  const paths = writtenDeliveryPaths(snapshot);
+  if (tool.deliveryArtifactRole !== 'read' || !tool.readOnly || tool.contextRole !== 'workspace_read' || !paths.length) return null;
+  return { ...copy(tool), parameters: workspacePathParameters(tool, paths), description: tool.description
     + ' In the deadline delivery window, inspect only these paths already successfully written by this Run for its current goal. '
     + 'This permits checking exact text before an edit; it grants no further exploration or acceptance.' };
 }
 export function deliveryReadOutsidePaths(snapshot: RunSnapshot, config: RunConfiguration, calls: ToolCall[]): boolean {
-  if (!wallDeliveryOnly(snapshot, config)) return false;
+  if (!wallDeliveryOnly(snapshot, config) || workspaceRepairInDeliveryWindow(snapshot, config)) return false;
   const readers = new Set(config.tools.filter(tool => tool.deliveryArtifactRole === 'read').map(tool => tool.name));
   return calls.some(call => readers.has(call.name) && !writtenDeliveryPaths(snapshot).includes(String(call.arguments.path)));
 }
@@ -131,8 +154,13 @@ function deliveryFeedbackMessages(snapshot: RunSnapshot, config: RunConfiguratio
 }
 /** Detached, countable model view. Canonical receipts and private replay remain immutable. */
 export function deliveryTaskMessages(snapshot: RunSnapshot, config: RunConfiguration, messages: Message[]): Message[] {
+  if (currentPendingRepairAdvice(snapshot)?.focusNextAction === true && config.hostVerification?.workspaceScopePath
+    && canRequestReasoningRepair(snapshot, config, config.tools)) return [...messages, {
+    role: 'system', kind: 'host_request_guidance',
+    content: 'The host already has a failed acceptance receipt for this workspace revision. Use the available file tools to make the smallest scoped repair. If needed, read only the supporting source. Shell and delegation are unavailable for this step. The host will check the new revision after an edit.',
+  }];
   if (!wallDeliveryOnly(snapshot, config) || reviewPending(snapshot) || webObservationDue(snapshot, config)
-    || webVerificationOnly(snapshot, config)
+    || webVerificationOnly(snapshot, config) || workspaceRepairInDeliveryWindow(snapshot, config)
     || config.limits.maxModelCalls !== null && config.limits.maxModelCalls - claimed(snapshot, 'model') <= config.limits.finalizationReserveModelCalls
     || config.limits.maxToolCalls !== null && claimed(snapshot, 'tool') >= config.limits.maxToolCalls) return messages;
   const view = config.wallDeliveryPolicy == null || config.wallDeliveryPolicy === 'deadline-delivery/v7'

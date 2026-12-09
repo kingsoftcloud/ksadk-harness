@@ -1,8 +1,10 @@
+import { balancedInputRecovery, balancedRepairToolChoice, confirmedBalancedInputRecovery } from './balanced-input-recovery.mjs';
+import { recoveryViewPending } from './response-continuation.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
 import type { NativePolicyModule } from './policy-registry.mjs';
 import { emptyUsage, terminal } from './contracts.mjs';
 import type { CommitBatch, EffectIntent, EffectReceipt, Lease, Message, ModelRequest, ModelResult, ModelStreamEvent, ModelStreamRecord, NativePorts, ObjectValue, PortContext,
-  RunCommand, RunConfiguration, RunDrivingState, RunIdentity, RunScope, RunSnapshot, RunStore, ToolCall, ToolResult, VerificationReport, WorkspaceObservation,
+  RunCommand, RunConfiguration, RunDrivingState, RunIdentity, RunScope, RunSnapshot, RunStore, ToolCall, ToolDefinition, ToolResult, VerificationReport, WorkspaceObservation,
   HookInvocation, HookInvocationResult, ContextPlanningResult } from './contracts.mjs';
 import { initialSnapshot } from './configuration.mjs';
 import { discoveryAfterCleanup } from './tool-discovery.mjs';
@@ -14,19 +16,21 @@ import { executeTimedTool } from './tool-execution.mjs';
 import { executeKernelTool, kernelToolPolicy } from './kernel-tool-staging.mjs';
 import type { ToolDispatchProof, ToolFailureObservation } from './tool-execution.mjs';
 import { reduceCommand, transition } from './transitions.mjs';
-import { addUsage, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel,
-  reduceTools, settle, validateModelResult } from './machine.mjs';
+import { addUsage, scopedInitialEditAfterCutoff, focusedReceiptRepair, initialPlanMessages, initialPlanPending, modelToolCatalog, modelRoom, objectValue, plan, reduceModel, scopedActionRetry, toolRoom,
+  recoveredEditRequired, reduceTools, retainRejectedRepairRead, scopedDraftEditPath, settle, validateModelResult, verifiedCutoffRepairToolChoice } from './machine.mjs';
 import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
+import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
-import { modelRoutingEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
-import { routingConsultationEvidence } from './execution-routing-advisor.mjs';
-import type { RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingCompaction, grantRoutingRepair, hasRoutingDeliveryTime, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
+import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
+import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
+import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
 import { effectiveRunConfiguration } from './task-contract.mjs';
 import { prepareToolReceipt, reduceToolReceipt, toolReceiptRequest, waitingToolReceipt } from './tool-receipt.mjs';
@@ -35,6 +39,7 @@ import { recoverClaimed, safeReadRecoveryCalls } from './recovery.mjs';
 import { observedEffectFailure } from './effect-diagnostics.mjs';
 import { toolInputRejection } from './tool-input.mjs';
 import { contextSourceDigest, modelContextMessages, validateContextMessages } from './context-view.mjs';
+import { retainedTakeoverSource, returnedToDefault } from './context-source-reuse.mjs';
 import { assertHookFeedbackRetained, deniedByHook, reduceHook, stagePostHooks } from './hook-runtime.mjs';
 import { hookBytes, hookResult } from './hook-contract.mjs';
 import { contextSummaryProfile, fitContextOutputTokens, planNativeContext, reduceContextModel } from './context-planning.mjs';
@@ -42,8 +47,8 @@ import type { ContextCounters } from './context-planning.mjs';
 import { collectContextContributions, contextSourceUnavailable, expiredHostContribution } from './context-contributions.mjs';
 import { validateInstructionScopes } from './instruction-scopes.mjs';
 import { refreshContextSources } from './context-source-refresh.mjs';
-import { outputRestartPayload, reasoningStallRetryTokens } from './output-recovery.mjs';
-import { responseContinuationPending } from './response-continuation.mjs';
+import { outputRestartPayload, reasoningStallRetryTokens, reasoningWindowRoute } from './output-recovery.mjs';
+import { fullBudgetOutputRecovery, responseContinuationPending } from './response-continuation.mjs';
 import { reduceTurnInput } from './turn-input.mjs';
 import { modelStreamCapture } from './model-stream.mjs';
 import { browserRecoveryTransition } from './browser-runtime.mjs';
@@ -58,7 +63,7 @@ import type { ChildLifecycleResult, ChildTaskControlState } from './child-contra
 import { childControlDelivery } from './child-control.mjs';
 import type { BackgroundCommandObservation, BackgroundCommandRequest } from './background-contract.mjs';
 import { toolResourceUsageFacts, unknownToolResourceUsageFacts } from './tool-resource-usage.mjs';
-import { deliverySummaryAllowed, deliveryTaskMessages, reasoningRecoveryReserve, wallBudgetStop } from './deadline-delivery.mjs';
+import { deliverySummaryAllowed, deliveryTaskMessages, reasoningRecoveryReserve, wallBudgetStop, workspaceRepairCanUseReserve, workspaceRepairInDeliveryWindow } from './deadline-delivery.mjs';
 
 export interface RunTiming {
   runId: string;
@@ -80,6 +85,16 @@ export interface KernelOptions {
   routingTakeover?: RoutingTakeoverPort;
   yieldToHost?: () => Promise<void>;
 }
+type PendingRoutingConsultation = {
+  id: string;
+  evidence: Pick<RoutingAdvisorEvidence, 'goalRevision' | 'workspaceRevision' | 'fingerprint'>;
+  revalidationDigest?: string;
+  controller: AbortController;
+  firstAdvice?: { deadline: number; messageStart: number; modelCalls: number; toolCalls: number; beforeStalledRepair: boolean; waited?: true };
+  waitingForAdvice?: true;
+  result?: Awaited<ReturnType<RoutingAdvisorPort['consult']>> | null;
+};
+
 /** Durable, single-owner driver. Host ports receive no writable ledger capability. */
 export class NativeKernel {
   readonly store: RunStore;
@@ -101,6 +116,7 @@ export class NativeKernel {
   private readonly retryWaiters = new Map<string, () => void>();
   private readonly clockAnchors = new Map<string, number>();
   private readonly childObservers = new Map<string, { controller: AbortController; canPause: boolean }>();
+  private readonly approvalConsultations = new Map<string, PendingRoutingConsultation>();
   constructor(options: KernelOptions) {
     invariant(options.owner.trim(), 'worker_identity_missing');
     this.policies = new NativePolicyRegistry(options.policyModules);
@@ -366,6 +382,10 @@ export class NativeKernel {
       } catch (error) { leaseError = error; controller.abort(new NativeError('lease_lost')); }
     }, Math.max(10, Math.floor(initial.configuration.limits.leaseMs / 3)));
     let deliveredRevision = -1;
+    const heldConsultation = this.approvalConsultations.get(key);
+    const advisory: { pending?: PendingRoutingConsultation } = heldConsultation ? { pending: heldConsultation } : {};
+    this.approvalConsultations.delete(key);
+    let awaitingApproval = false;
     let recoveredChildControls = false;
     const wokenChildControls = new Set<string>();
     let browserChecked = !(initial.snapshot.browserSessionRefs?.length || initial.snapshot.lastBrowserObservation);
@@ -431,6 +451,7 @@ export class NativeKernel {
           }
           continue;
         }
+        if (this.settleRoutingAdvisor(snapshot, lease, advisory)) continue;
         if (!recoveredChildControls) {
           recoveredChildControls = true;
           // The pair transaction may have committed immediately before a
@@ -477,21 +498,48 @@ export class NativeKernel {
           }
         }
         const route = snapshot.executionRoutingTakeover;
-        if (route?.active && route.returnRequested && !route.pending
-          && snapshot.phase === 'preparing_context' && !snapshot.pendingIntent && !snapshot.pendingInteraction
-          && !snapshot.pendingTools.length && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
-          && snapshot.workspaceRevision && config.contextPolicy?.enabled && modelRoom(snapshot, config) >= 2
+        const repairBudgetReturn = route?.active?.budgetRunId === runId && !!route.active.limits
+          && snapshot.phase === 'paused' && snapshot.reason === 'delivery_repair_budget_exhausted'
+          && !route.cutoffReturnAttempted && !route.repairBudgetReturnAttempted
+          && this.routingTakeover?.returnsToDefault?.() === true && this.routingTakeover.enabled?.(runId) !== false
+          && modelRoom(snapshot, config) <= 0 && canRequestReasoningRepair(snapshot, config, config.tools)
+          && toolRoom(snapshot, config) >= 2 && (config.limits.maxWallMs === null
+            || route.active.limits.firstActionMs !== undefined && route.active.limits.deliveryReserveMs !== undefined
+              && hasRoutingDeliveryTime(route.active.limits, config.limits.maxWallMs - this.elapsed(snapshot)));
+        if (route?.active && (repairBudgetReturn || route.returnRequested && snapshot.phase === 'preparing_context') && !route.pending
+          && !snapshot.pendingIntent && !snapshot.pendingInteraction && !snapshot.pendingTools.length
+          && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
+          && snapshot.workspaceRevision && config.contextPolicy?.enabled
+          // A return continues the Run with the original model, so its room is the Run's own and not
+          // the allowance the takeover model has left.
+          && modelRoom(snapshot, admittedConfiguration) >= 2
           && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length) {
-          const previous = snapshot.parentRunId ? this.store.load(scope, snapshot.parentRunId) : null;
-          const receiptKeys = previous && takeoverReceiptKeys(previous);
+          const sameRun = repairBudgetReturn || route.cutoffReturnAttempted;
+          const sourceRun = sameRun ? runId : snapshot.parentRunId;
+          const returnAvailable = !route.cutoffReturnAttempted
+            || this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(runId) !== false
+              && canRequestReasoningRepair(snapshot, config, config.tools)
+              && hasRoutingDeliveryTime(route.active.limits, config.limits.maxWallMs === null
+                ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot));
+          const receiptKeys = returnAvailable && sourceRun ? takeoverReceiptKeys(this.store.load(scope, sourceRun)) : null;
           const pending = receiptKeys ? { ...route.active, returnToDefault: true as const, receiptKeys,
+            ...(sameRun ? { startedModelCalls: snapshot.usage.modelCalls } : {}),
             workspaceRevision: snapshot.workspaceRevision, goalRevision: snapshot.goalRevision,
             previousCompactions: snapshot.contextState?.compactions ?? 0, previousContext: snapshot.contextState,
             previousPhase: 'preparing_context' as const } : null;
+          if (repairBudgetReturn && !pending) return snapshot;
+          const { returnRequested: _request, ...retainedRoute } = route;
+          const repairPath = pending && config.hostVerification?.workspaceScopePath;
+          const repairRead = repairPath && retainedTakeoverSource(snapshot, snapshot.messages, repairPath, this.digest);
           const batch = transition(snapshot, {
-            executionRoutingTakeover: { evaluated: route.evaluated, active: route.active, ...(pending ? { pending } : {}) },
+            executionRoutingTakeover: { ...retainedRoute, ...(pending ? { pending } : {}),
+              ...(repairBudgetReturn ? { repairBudgetReturnAttempted: true as const } : {}) },
             ...(pending ? { phase: 'compacting', preparedContext: null,
-              context: { ...snapshot.context, preparedCursor: null } } : {}),
+              ...(repairBudgetReturn ? { resumePhase: null, reason: null } : {}),
+              context: { ...snapshot.context, preparedCursor: null,
+                ...(sameRun ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}),
+                ...(repairRead ? { returnedRepairSource: { path: repairPath, callId: repairRead, goalRevision: snapshot.goalRevision,
+                  workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls } } : {}) } } : {}),
           }, pending ? [{ kind: 'routing.return_compaction_started', payload: { previousModelId: route.active.modelId } }] : [],
           { requireNoPendingCommands: true });
           try { this.commit(snapshot, lease, batch); }
@@ -509,7 +557,10 @@ export class NativeKernel {
         }
         if (snapshot.phase === 'paused' && snapshot.reason === 'output_budget_exhausted'
           && this.routingTakeover && await this.considerRoutingTakeover(snapshot, config, () => lease, controller.signal)) continue;
-        if (snapshot.phase === 'paused' || snapshot.phase === 'awaiting_interaction' || snapshot.phase === 'awaiting_reconciliation') return snapshot;
+        if (snapshot.phase === 'paused' || snapshot.phase === 'awaiting_interaction' || snapshot.phase === 'awaiting_reconciliation') {
+          awaitingApproval = snapshot.phase === 'awaiting_interaction';
+          return snapshot;
+        }
         const wallExpired = config.limits.maxWallMs !== null && this.elapsed(snapshot) >= config.limits.maxWallMs;
         if (wallExpired && snapshot.pendingIntent === null && snapshot.phase !== 'finalizing') {
           this.commit(snapshot, lease, transition(snapshot, { phase: 'finalizing', outcome: 'budget_exhausted', reason: 'execution_budget_exhausted' },
@@ -520,7 +571,10 @@ export class NativeKernel {
           const repair = grantRoutingRepair(snapshot, admittedConfiguration, config.limits.maxWallMs === null
             ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot));
           if (repair) {
-            this.commit(snapshot, lease, transition(snapshot, { executionRoutingTakeover: repair },
+            this.commit(snapshot, lease, transition(snapshot, { executionRoutingTakeover: repair,
+              ...(config.outputRecoveryPolicy === 'response-boundary/v9' ? { preparedContext: null,
+                messages: [...snapshot.messages, { role: 'system' as const, kind: 'host_request_guidance',
+                  content: 'The current workspace failed its required check. The remaining takeover calls are reserved for a concrete repair. Use the source already read and change the requested implementation. The host will check the new revision.' }] } : {}) },
               [{ kind: 'routing.repair_budget_reserved', payload: { modelCalls: repair.active!.repairModelCalls! } }]));
             continue;
           }
@@ -541,7 +595,7 @@ export class NativeKernel {
             ? snapshot.contextState?.compaction?.providerErrors ?? 0 : snapshot.providerErrors;
           const providerWaiting = providerAttempts > 0 || config.rateLimitRetryPolicy != null
             && (snapshot.providerRetryNotBefore ?? 0) > this.now();
-          const recoveryReserve = snapshot.reasoningStallRetry && config.outputRecoveryPolicy === 'response-boundary/v8'
+          const recoveryReserve = snapshot.reasoningStallRetry && fullBudgetOutputRecovery(config)
             && snapshot.phase === 'preparing_context' && !responseContinuationPending(snapshot, config)
             ? reasoningRecoveryReserve(snapshot, config) : 0;
           if (config.providerRecoveryPolicy === 'provider-recovery/v3' && providerWaiting
@@ -558,13 +612,22 @@ export class NativeKernel {
           // poll also notices control rows enqueued by a different worker.
           const stopTiming = this.startTiming(runId, 'retry_wait');
           try {
-            await this.waitAtRetryBoundary(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
+            await this.waitForRunWake(key, Math.max(0, Math.min(500, wallRemaining, snapshot.retryNotBefore - this.now())),
               controller.signal);
           } finally { stopTiming?.(); }
           continue;
         }
-        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && (this.routingAdvisor || snapshot.executionRoutingAdvisor)
-          && await this.considerRoutingAdvisor(snapshot, config, () => lease, controller.signal)) continue;
+        const adviceWait = advisory.pending && this.advisorJoinWait(snapshot, config, advisory.pending);
+        if (adviceWait && advisory.pending?.firstAdvice) {
+          const pending = advisory.pending;
+          advisory.pending.firstAdvice.waited = true;
+          pending.waitingForAdvice = true;
+          try { await this.waitForRunWake(key, adviceWait, controller.signal); }
+          finally { delete pending.waitingForAdvice; }
+          continue;
+        }
+        if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingAdvisor
+          && await this.considerRoutingAdvisor(snapshot, config, () => lease, controller.signal, advisory)) continue;
         if (!wallExpired && !deadlineAcceptanceReason(snapshot) && this.routingTakeover
           && await this.considerRoutingTakeover(snapshot, config, () => lease, controller.signal)) continue;
         const backgroundIntent = record.pendingIntent;
@@ -578,7 +641,7 @@ export class NativeKernel {
               try {
                 const timeout = AbortSignal.timeout(Math.min(1000, config.limits.effectTimeoutMs, Math.ceil(remainingBeforeProbe / 2)));
                 const signal = AbortSignal.any([controller.signal, timeout]);
-                ready = await probeChildReadiness(signal, () => readyChildren.call(this.ports.children, { ...childProbe, signal }));
+                ready = await withinSignal(signal, () => readyChildren.call(this.ports.children, { ...childProbe, signal }));
                 break;
               } catch (error) {
                 if (controller.signal.aborted || !transientChildReadinessError(error)) throw error;
@@ -637,7 +700,7 @@ export class NativeKernel {
           const claimedSnapshot = (this.store.authority?.(scope, runId) ?? this.store.load(scope, runId)).snapshot;
           const stopEffectTiming = this.startTiming(runId, 'effect', claimed.kind);
           let batch: CommitBatch;
-          try { batch = await this.execute(claimedSnapshot, config, claimed, controller.signal, lease.fence, detachSignal); }
+          try { batch = await this.execute(claimedSnapshot, config, admittedConfiguration, claimed, controller.signal, lease.fence, detachSignal); }
           finally { stopEffectTiming?.(); }
           this.commit(claimedSnapshot, lease, batch);
           continue;
@@ -657,6 +720,10 @@ export class NativeKernel {
         catch (error) { if (isNativeError(error) && error.code === 'pending_command_conflict') continue; throw error; }
       }
     } finally {
+      // An approval yields the driver without ending the run. Retain the
+      // existing host request for the next lease on this worker.
+      if (awaitingApproval && advisory.pending) this.approvalConsultations.set(key, advisory.pending);
+      else advisory.pending?.controller.abort();
       clearInterval(heartbeat); this.active.delete(key); this.clockAnchors.delete(key);
       signal?.removeEventListener('abort', externalAbort);
       detachSignal?.removeEventListener('abort', detach);
@@ -664,7 +731,7 @@ export class NativeKernel {
       catch (error) { if (!(isNativeError(error) && error.code === 'stale_fence')) throw error; }
     }
   }
-  private waitAtRetryBoundary(key: string, delay: number, signal: AbortSignal): Promise<void> {
+  private waitForRunWake(key: string, delay: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const wake = () => {
@@ -862,7 +929,8 @@ export class NativeKernel {
   private canCheckWorkspace(config: RunConfiguration): boolean {
     return !!this.ports.workspace && !!this.ports.verification && this.ports.verification.available?.(config) !== false;
   }
-  private async execute(snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent, signal: AbortSignal,
+  private async execute(snapshot: RunSnapshot, configuration: RunConfiguration, defaultConfiguration: RunConfiguration,
+    intent: EffectIntent, signal: AbortSignal,
     executionFence: number, detachSignal?: AbortSignal): Promise<CommitBatch> {
     const started = this.monotonicNow(), abort = new AbortController();
     const effectSignal = AbortSignal.any([signal, abort.signal]);
@@ -889,22 +957,39 @@ export class NativeKernel {
     const handoff = intent.kind === 'model' && configuration.modelRecoveryPolicy === 'pure-inference/v1'
       && intent.payload.purpose !== 'delivery_review' && !intent.payload.finalizationOnly
       && reserve > 0 && Number.isFinite(wallRemaining) && wallRemaining > reserve;
-    const routing = snapshot.executionRoutingTakeover?.active;
+    const takeover = snapshot.executionRoutingTakeover, routing = takeover?.active;
+    const pendingSummary = intent.kind === 'model' && intent.payload.purpose === 'compaction' ? takeover?.pending : undefined;
+    const summaryLimits = pendingSummary?.limits;
+    const summaryReserve = summaryLimits?.firstActionMs
+      ? summaryLimits.firstActionMs + Math.max(summaryLimits.deliveryReserveMs ?? 0, reserve) : 0;
     const taskRecovery = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
-      && intent.payload.finalizationOnly !== true && configuration.outputRecoveryPolicy === 'response-boundary/v8'
+      && intent.payload.finalizationOnly !== true && fullBudgetOutputRecovery(configuration)
       && snapshot.reasoningStallRetry && !responseContinuationPending(snapshot, configuration) && Number.isFinite(wallRemaining);
+    // A cutoff handback can need a summary before the original model can act.
+    const outerModelRoom = routing ? modelRoom(snapshot, defaultConfiguration) : 0;
+    const roomToReturn = outerModelRoom >= 2;
     let routingReserve = intent.kind === 'model' && (intent.payload.purpose === undefined || intent.payload.purpose === 'task')
       && intent.payload.finalizationOnly !== true && routing?.budgetRunId === snapshot.runId && Number.isFinite(wallRemaining)
       ? routing.limits?.deliveryReserveMs ?? 0 : 0;
-    const normalReserve = handoff || taskRecovery ? reserve : 0;
-    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve));
-    const boundaryCode = () => routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
+    const firstActionMs = routingReserve && idleModel && !responseContinuationPending(snapshot, configuration)
+      && this.routingTakeover?.returnsAfterCutoff?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
+      && roomToReturn ? takeoverFirstActionMs(snapshot, configuration, wallRemaining) : undefined;
+    const allowWorkspaceRepair = taskRecovery ? workspaceRepairCanUseReserve(snapshot, configuration)
+      : workspaceRepairInDeliveryWindow(snapshot, configuration);
+    const normalReserve = (handoff || taskRecovery) && !allowWorkspaceRepair ? reserve : 0;
+    const wallBoundary = () => started + Math.max(0, wallRemaining - Math.max(routingReserve, normalReserve, summaryReserve));
+    const boundaryCode = () => summaryReserve > 0 ? 'routing_summary_time_unavailable'
+      : routingReserve > 0 && routingReserve >= normalReserve ? 'routing_delivery_time_unavailable'
       : taskRecovery && normalReserve > 0 ? 'output_recovery_deadline'
         : handoff ? 'wall_finalization_reserved' : 'wall_time_hard_limit';
     const timeoutMs = Math.min(portTimeout, wallBoundary() - started);
-    let deadline = started + timeoutMs;
-    let timeoutCode = wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
-    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(timeoutMs));
+    // A provider can stream heartbeat bytes without emitting any reasoning
+    // or action. Start the action clock without depending on those frames.
+    let firstActionDeadline = firstActionMs === undefined ? Infinity : started + firstActionMs;
+    let deadline = Math.min(started + timeoutMs, firstActionDeadline);
+    let timeoutCode = firstActionDeadline <= deadline ? 'routing_first_action_unavailable'
+      : wallBoundary() <= started + portTimeout ? boundaryCode() : 'effect_timeout';
+    let timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(deadline - started));
     const renewActivity = (event: ModelStreamEvent) => {
       if (!idleModel) return;
       const valid = event && typeof event.text === 'string' && (event.kind === 'activity'
@@ -913,10 +998,13 @@ export class NativeKernel {
       const now = this.monotonicNow();
       // Late progress cannot revive the expired attempt or its wall allowance.
       if (now >= deadline) { abort.abort(new NativeError(timeoutCode)); return; }
-      if (!taskRecovery && (event.kind === 'tool_delta' || event.kind === 'text' && event.text.trim())) routingReserve = 0;
-      const wallDeadline = wallBoundary();
-      deadline = Math.min(now + portTimeout, wallDeadline);
-      timeoutCode = wallDeadline <= now + portTimeout ? boundaryCode() : 'effect_timeout';
+      const producedAction = (event.kind === 'tool_delta' || event.kind === 'text') && !!event.text.trim();
+      if (!taskRecovery && producedAction) routingReserve = 0;
+      if (producedAction) firstActionDeadline = Infinity;
+      const wallDeadline = wallBoundary(), hardDeadline = Math.min(wallDeadline, firstActionDeadline);
+      deadline = Math.min(now + portTimeout, hardDeadline);
+      timeoutCode = firstActionDeadline <= deadline ? 'routing_first_action_unavailable'
+        : wallDeadline <= deadline ? boundaryCode() : 'effect_timeout';
       clearTimeout(timer);
       timer = setTimeout(() => abort.abort(new NativeError(timeoutCode)), Math.ceil(Math.max(0, deadline - now)));
     };
@@ -995,13 +1083,29 @@ export class NativeKernel {
         case 'model': {
           if (intent.payload.purpose === 'compaction') {
             const result = validateModelResult(raw as unknown as ModelResult);
+            const now = this.now();
             changes = reduceContextModel(snapshot, result, configuration,
-              addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }), this.now(), this.random());
+              addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }), now, this.random());
             if (result.failureDiagnostic || snapshot.diagnostics.lastModelFailure) changes.diagnostics = {
               ...(changes.diagnostics ?? snapshot.diagnostics),
               lastModelFailure: result.failureDiagnostic ? objectValue(result.failureDiagnostic) : null,
             };
             if (result.failureDiagnostic) facts.push({ kind: 'model.failure_observed', payload: objectValue(result.failureDiagnostic) });
+            const summaryAttempts = changes.contextState?.compaction?.providerErrors ?? 0;
+            const retryAt = changes.retryNotBefore ?? 0;
+            const retryDelay = Math.max(0, retryAt - now);
+            if (summaryLimits && result.kind === 'provider_retryable_error' && result.failureDiagnostic?.httpStatus === 429
+              && (summaryAttempts >= 2 || changes.phase === 'paused' || this.monotonicNow() + retryDelay >= wallBoundary())) {
+              // A handoff is optional. A second throttle ends its summary work;
+              // the previous executor continues against its existing checkpoint.
+              // For an outbound handoff, preserve the source's provider cooldown.
+              changes = { ...changes, ...abortRoutingCompaction(snapshot),
+                ...(pendingSummary?.returnToDefault ? { providerRetryNotBefore: snapshot.providerRetryNotBefore ?? 0 }
+                  : { retryNotBefore: retryAt }) };
+              facts.push({ kind: pendingSummary?.returnToDefault ? 'routing.return_deferred' : 'routing.takeover_deferred',
+                payload: { reason: 'summary_rate_limited', attempt: summaryAttempts,
+                  ...(retryAt > now && !pendingSummary?.returnToDefault ? { retryAt: Math.ceil(retryAt) } : {}) } });
+            }
             if (changes.phase === 'paused' && changes.reason === 'provider_unavailable')
               facts.push({ kind: 'model.retry_exhausted', payload: { reason: changes.reason,
                 retryAt: Math.ceil(changes.retryNotBefore ?? 0),
@@ -1010,7 +1114,8 @@ export class NativeKernel {
               messageCursor: snapshot.messages.length, usageReported: result.usageReported !== false,
               proposalAvailable: !!changes.contextState?.compaction?.proposal } });
             if (changes.phase !== 'paused' && typeof changes.retryNotBefore === 'number' && changes.retryNotBefore > 0)
-              facts.push({ kind: 'model.retry_scheduled', payload: { retryAt: Math.ceil(changes.retryNotBefore), purpose: 'compaction',
+              facts.push({ kind: 'model.retry_scheduled', payload: { retryAt: Math.ceil(changes.retryNotBefore),
+                purpose: changes.phase === 'compacting' ? 'compaction' : 'task',
                 attempt: result.kind === 'provider_retryable_error' ? changes.contextState?.compaction?.providerErrors ?? 1
                   : changes.contextState?.compaction?.errors ?? 1,
                 ...(result.failureDiagnostic ? { failure: objectValue(result.failureDiagnostic) } : {}) } });
@@ -1021,10 +1126,49 @@ export class NativeKernel {
             request.messages, request.tools, request.profile, this.digest), this.digest);
           const settledAt = this.monotonicNow();
           changes = reduceModel(snapshot, result, configuration, this.now(), this.random(), this.digest, intent.operationKey, this.policies,
-            { elapsedMs: this.elapsed(snapshot, settledAt) });
+            { elapsedMs: this.elapsed(snapshot, settledAt), modelElapsedMs: settledAt - started });
           changes = handoffToDeadlineAcceptance(snapshot, configuration, changes, this.canCheckWorkspace(configuration));
+          if (['tool_calls', 'final_candidate', 'output_limit', 'empty_response', 'malformed_tool_call'].includes(result.kind)) {
+            if (request.reasoningActionRecovery && this.hasCurrentRepairAdvice(snapshot, request.messages)) {
+              if (currentPendingRepairAdvice(snapshot)?.focusNextAction !== true) {
+                const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
+                changes.context = context;
+              }
+            } else if (this.isReasoningRepairReview(snapshot, configuration, intent, request.tools)) {
+              changes.context = { ...(changes.context ?? snapshot.context), reasoningRepairReviewedGoalRevision: snapshot.goalRevision };
+            }
+          }
           const limitedRoute = routingRateLimit(snapshot, result);
           if (limitedRoute) changes.executionRoutingTakeover = limitedRoute;
+          // A rejected inference has no new tool intent. Restore the original
+          // route and re-admit its request from the same journal. When the
+          // context fits, the last outer call can still edit and host-verify.
+          if (changes.phase === 'finalizing' && changes.reason === 'provider_terminal_error'
+            && (intent.payload.purpose === undefined || intent.payload.purpose === 'task') && !intent.payload.finalizationOnly
+            && result.failureDiagnostic?.phase === 'http-error' && result.failureDiagnostic.httpStatus === 400
+            && !result.text && !result.toolCalls.length && !result.usage.inputTokens && !result.usage.outputTokens && !result.usage.reasoningTokens
+            && routing?.budgetRunId === snapshot.runId && takeover && !takeover.pending
+            && !takeover.cutoffReturnAttempted && !takeover.repairBudgetReturnAttempted
+            && this.routingTakeover?.returnsToDefault?.() === true && this.routingTakeover.enabled?.(snapshot.runId) !== false
+            && outerModelRoom > 0 && wallRemaining - (settledAt - started) > reserve
+            && configuration.contextPolicy?.enabled && !snapshot.contextState?.compaction
+            && !snapshot.pendingTools.length && !snapshot.pendingInteraction && !snapshot.toolReconciliation
+            && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length
+            && takeoverReceiptKeys(this.store.load(snapshot.scope, snapshot.runId))) {
+            const recoveryRepairRead = outerModelRoom === 1 && canRequestReasoningRepair(snapshot, defaultConfiguration, defaultConfiguration.tools)
+              ? retainRejectedRepairRead(snapshot, defaultConfiguration.hostVerification?.workspaceScopePath) : undefined;
+            changes = { ...changes, phase: 'preparing_context', reason: null, outcome: null, preparedContext: null,
+              executionRoutingTakeover: { evaluated: takeover.evaluated, repairBudgetReturnAttempted: true },
+              context: { ...(changes.context ?? snapshot.context), preparedCursor: null,
+                reasoningRepairGoalRevision: snapshot.goalRevision, ...(recoveryRepairRead ? { recoveryRepairRead } : {}) },
+              messages: [...(changes.messages ?? snapshot.messages), { role: 'user', kind: 'routing_handoff',
+                content: canonical({ type: 'routing_handoff', blocker: 'recipient_request_rejected',
+                  instruction: recoveryRepairRead
+                    ? 'Use the complete current source and its failed acceptance receipt to make one scoped edit. The host runs the bound acceptance after the edit.'
+                    : 'The original model has resumed. Use the current workspace and committed receipts. Take the next action without repeating completed effects.' }) }] };
+            facts.push({ kind: 'routing.return_activated', payload: { previousModelId: routing.modelId,
+              reason: 'recipient_request_rejected', contextReused: true } });
+          }
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY) {
             // Counting cannot discard a known model result or trigger a second
             // generation. Cancellation/timeout closes this read-only quote only.
@@ -1041,8 +1185,19 @@ export class NativeKernel {
             break;
           }
           if (intent.payload.purpose !== 'initial_plan') {
-            const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey);
+            const evidence = modelRoutingEvidence(snapshot, result, intent.operationKey, configuration);
             if (evidence) changes.executionRoutingEvidence = evidence;
+            if (this.routingTakeover?.returnsAfterCutoff?.() && this.routingTakeover.enabled?.(snapshot.runId) !== false
+              && roomToReturn) {
+              const remaining = configuration.limits.maxWallMs === null ? Infinity
+                : configuration.limits.maxWallMs - this.elapsed(snapshot, settledAt);
+              const returning = requestCutoffReturn({ ...snapshot, ...changes }, configuration, result, remaining);
+              if (returning) {
+                changes.executionRoutingTakeover = returning;
+                facts.push({ kind: 'routing.return_requested', payload: { reason: 'slow_reasoning_cutoff',
+                  remainingMs: Math.floor(remaining), previousModelId: returning.active!.modelId } });
+              }
+            }
           }
           if (changes.outputRestarts === snapshot.outputRestarts + 1)
             facts.push({ kind: 'output.restarted', payload: outputRestartPayload(snapshot, { ...snapshot, ...changes }) });
@@ -1107,6 +1262,11 @@ export class NativeKernel {
           const calls = intent.payload.calls as unknown as ToolCall[];
           const results = raw.results as unknown as ToolResult[];
           changes = stagePostHooks(snapshot, reduceTools(snapshot, results, calls, intent, configuration, this.digest, this.policies), configuration, calls, results);
+          if (changes.workspaceDirtySinceCheckpoint && currentPendingRepairAdvice(snapshot)?.focusNextAction === true) {
+            const { pendingRepairAdvice: _used, ...context } = changes.context ?? snapshot.context;
+            changes.context = context;
+          }
+          observeAcceptanceTiming(snapshot, configuration, changes, calls, results, this.monotonicNow() - started, this.digest);
           for (const [index, result] of results.entries()) if (result.browserIsolation
             && configuration.tools.find(tool => tool.name === calls[index]!.name)?.recoveryPolicy === 'ephemeral-browser/v1') {
             facts.push({ kind: 'browser.isolated', payload: { operationKey: intent.operationKey, callId: calls[index]!.callId,
@@ -1208,14 +1368,26 @@ export class NativeKernel {
               ...(result.action === 'blocked' ? { outcome: 'blocked' as const, reason: result.reason } : {}),
               context: { ...snapshot.context, preparedCursor: intent.payload.cursor ?? null,
                 ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } };
+            if (result.action === 'blocked' && result.reason === 'reasoning_recovery_view_unchanged')
+              changes = { ...changes, phase: 'paused', outcome: null, reason: 'output_budget_exhausted', resumePhase: 'preparing_context' };
             if (this.policies.forRun(configuration).review.reviewPending(snapshot) && result.action !== 'ready') changes = { ...changes, ...this.policies.forRun(configuration).review.unavailableReview(snapshot, 'review_context_budget_unavailable') };
             if (result.action === 'ready') {
               invariant(result.admission && result.admission.sourceDigest === contextSourceDigest(snapshot, this.digest)
                 && result.admission.countedInputTokens + result.admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
               changes.preparedContext = { messages: validateContextMessages(result.messages), sourceDigest: result.admission.sourceDigest,
                 admission: result.admission,
+                ...(result.reason === 'balanced_rate_limit_repair_context' && this.ports.workspace?.confirmReadViews
+                  ? { balancedRepair: true as const } : {}),
                 ...(result.toolResultPruning ? { toolResultPruning: result.toolResultPruning } : {}),
                 ...(configuration.contextSources.length ? { sourceFence: executionFence } : {}) };
+              const confirmedRecovery = changes.preparedContext.balancedRepair
+                ? confirmedBalancedInputRecovery(snapshot, configuration) : undefined;
+              if (confirmedRecovery) changes.context = { ...changes.context, balancedInputRecovery: confirmedRecovery };
+              if (result.toolResultPruning?.trigger === 'reasoning_recovery'
+                && (result.reason === 'reasoning_recovery_scoped_source_previews' || recoveryViewPending(snapshot, configuration))) {
+                changes.context = { ...changes.context, reasoningRecoveryViewGoal: snapshot.goalRevision,
+                  reasoningRecoverySourceRefs: result.toolResultPruning.sourceMessageRefs };
+              }
               assertHookFeedbackRetained(snapshot, changes.preparedContext.messages);
               assertGuidanceRetained(snapshot, changes.preparedContext.messages);
             }
@@ -1232,26 +1404,32 @@ export class NativeKernel {
               admission: result.admission as unknown as ObjectValue | null, compactions: result.state.compactions,
               ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } });
             if (snapshot.executionRoutingTakeover?.pending && result.action !== 'compact') {
-              const admitted = completedRoutingCompaction(snapshot, result, this.digest);
+              const admitted = completedRoutingHandoff(snapshot, result, this.digest);
               if (admitted) {
                 const pending = snapshot.executionRoutingTakeover.pending;
                 changes.executionRoutingTakeover = admitted;
+                if (pending.returnToDefault) Object.assign(changes, returnToolErrorRecovery(snapshot));
                 if (!pending.returnToDefault) {
                   changes.continuations = 0;
                   changes.reasoningStallRetry = false;
                   if (pending.previousPhase === 'finalizing') changes.candidate = null;
                 }
-                // Rebuild the next request with the compacted checkpoint and the
+                // Rebuild the next request with the admitted checkpoint and the
                 // handoff note at the tail. Existing effects remain in this Run.
-                changes.messages = [...snapshot.messages, { role: 'user', kind: 'routing_handoff',
-                  content: canonical({ type: 'routing_handoff',
-                    blocker: snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
-                    instruction: 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.' }) }];
+                changes.messages = [...snapshot.messages, routingHandoffNote(snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
+                  { workspaceRevision: snapshot.workspaceRevision, modifiedPaths: snapshot.workspaceModifiedPaths,
+                    returning: pending.returnToDefault === true })];
                 changes.preparedContext = null;
-                changes.context = { ...changes.context, preparedCursor: null };
+                const path = configuration.hostVerification?.workspaceScopePath;
+                const retainedSource = path && retainedTakeoverSource(snapshot, result.messages, path, this.digest);
+                const { returnedRepairSource: _repairSource, ...context } = changes.context ?? snapshot.context;
+                changes.context = { ...context, preparedCursor: null,
+                  ...(retainedSource ? { returnedRepairSource: { path, callId: retainedSource, goalRevision: snapshot.goalRevision,
+                    workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls } } : {}) };
                 facts.push({ kind: pending.returnToDefault ? 'routing.return_activated' : 'routing.takeover_activated', payload: {
                   ...(admitted.active ? { modelId: admitted.active.modelId } : { previousModelId: pending.modelId }),
-                  compactionDigest: this.digest(result.state.history),
+                  ...(result.reason === 'routing_return_context_readmitted' ? { contextReused: true }
+                    : { compactionDigest: this.digest(result.state.history) }),
                 } });
               } else {
                 changes = { ...changes, ...abortRoutingCompaction(snapshot) };
@@ -1283,7 +1461,7 @@ export class NativeKernel {
               checks, continuing: changes.phase === 'preparing_context' && changes.candidate === null,
             } });
           }
-          const evidence = verificationRoutingEvidence(snapshot, configuration, report, changes, intent.operationKey);
+          const evidence = verificationRoutingEvidence(snapshot, configuration, report, changes, intent.operationKey, this.digest);
           if (evidence) changes.executionRoutingEvidence = evidence;
           break;
         }
@@ -1392,6 +1570,19 @@ export class NativeKernel {
           phase: intent.payload.purpose === 'compaction' ? 'compacting' : 'preparing_context',
           diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
         facts.push({ kind: 'model.yielded_for_finalization', payload: { operationKey: intent.operationKey } });
+      } else if (code === 'routing_first_action_unavailable' && firstActionMs !== undefined && takeover && routing
+        && abort.signal.aborted && error === abort.signal.reason && !signal.aborted) {
+        raw = { code }; status = 'failed';
+        changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+          continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+          executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
+        facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
+          remainingMs: Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started))),
+          previousModelId: routing.modelId } });
+      } else if (code === 'routing_summary_time_unavailable' && intent.kind === 'model') {
+        raw = { code }; status = 'failed';
+        changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
+        facts.push({ kind: pendingSummary?.returnToDefault ? 'routing.return_deferred' : 'routing.takeover_deferred', payload: { reason: code } });
       } else if (code === 'routing_delivery_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { pendingIntent: null, preparedContext: null, phase: 'paused', resumePhase: 'preparing_context',
@@ -1464,11 +1655,12 @@ export class NativeKernel {
     const decisionSignal = AbortSignal.any([signal, AbortSignal.timeout(4500)]);
     let unavailable = false;
     const remainingCalls = modelRoom(snapshot, config);
+    const evidence = routingTakeoverEvidence(snapshot.executionRoutingEvidence);
     const envelope = { inputTokens: snapshot.preparedContext?.admission?.countedInputTokens
-      ?? snapshot.executionRoutingEvidence.inputTokens ?? 0,
+      ?? evidence.inputTokens ?? 0,
       sourceOutputTokens: config.profile.maxOutputTokens, remainingMs: Number.isFinite(remaining) ? Math.floor(remaining) : null,
       remainingModelCalls: Number.isFinite(remainingCalls) ? remainingCalls : null };
-    const selection = await port.select(snapshot.runId, snapshot.executionRoutingEvidence, decisionSignal, envelope).catch(() => {
+    const selection = await port.select(snapshot.runId, evidence, decisionSignal, envelope).catch(() => {
       unavailable = true;
       return null;
     });
@@ -1477,7 +1669,7 @@ export class NativeKernel {
     const valid = !decisionSignal.aborted && selection && admitRoutingLimits(selection.limits)
       && hasRoutingDeliveryTime(selection.limits, timeAfterDecision) && [selection.modelId, selection.profileId]
       .every(value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(value));
-    const evaluated = routingTakeoverIncident(snapshot.executionRoutingEvidence);
+    const evaluated = routingTakeoverIncident(evidence);
     const pending = valid ? { ...selection, startedModelCalls: snapshot.usage.modelCalls,
       workspaceRevision: snapshot.workspaceRevision, goalRevision: snapshot.goalRevision,
       previousCompactions: snapshot.contextState?.compactions ?? 0, previousContext: snapshot.contextState,
@@ -1497,69 +1689,180 @@ export class NativeKernel {
     return true;
   }
 
-  private async considerRoutingAdvisor(snapshot: RunSnapshot, config: RunConfiguration, currentLease: () => Lease,
-    signal: AbortSignal): Promise<boolean> {
-    const ledger = snapshot.executionRoutingAdvisor ?? { evaluated: '', consultations: [] };
+  private settleRoutingAdvisor(snapshot: RunSnapshot, lease: Lease,
+    advisory: { pending?: PendingRoutingConsultation }): boolean {
+    const ledger = snapshot.executionRoutingAdvisor;
+    if (!ledger) return false;
     const outstanding = ledger.consultations.at(-1);
-    if (outstanding?.status === 'dispatched') {
-      // The provider may have charged for a previously dispatched request.
-      // Preserve the reservation and never submit the same consultation again.
-      const consultations = [...ledger.consultations.slice(0, -1), { ...outstanding, status: 'unconfirmed' as const }];
-      this.commit(snapshot, currentLease(), transition(snapshot, {
-        executionRoutingAdvisor: { ...ledger, consultations },
-        diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
-      }, [{ kind: 'routing.advisor_unconfirmed', payload: { modelId: outstanding.modelId } }]));
-      return true;
+    if (outstanding?.status !== 'dispatched') return false;
+    const pending = advisory.pending?.id === outstanding.id ? advisory.pending : undefined;
+    const halted = snapshot.phase === 'paused' || snapshot.phase === 'awaiting_reconciliation';
+    const report = snapshot.verification;
+    const sameGoal = pending && pending.evidence.goalRevision === snapshot.goalRevision;
+    const sameSubject = sameGoal && pending.evidence.workspaceRevision === snapshot.workspaceRevision;
+    const revalidated = sameGoal && pending.revalidationDigest && report?.status === 'failed'
+      && report.workspaceRevision === snapshot.workspaceRevision
+      && this.digest(routingAdvisorChecks(report)) === pending.revalidationDigest;
+    const subject = routingAdvisorSubject(snapshot, this.digest);
+    const current = subject && pending && (pending.revalidationDigest ? revalidated : sameSubject)
+      && pending.evidence.fingerprint === subject.failureFingerprint;
+    // Keep observing an already-billable consultation through its bounded
+    // host window. A changed workspace may discard advice but not its usage.
+    if (pending && !halted && pending.result === undefined) return false;
+    const result = pending?.result;
+    const awaitingVerification = snapshot.workspaceDirtySinceCheckpoint || snapshot.phase === 'verifying' && !report
+      || report && (report.workspaceRevision !== snapshot.workspaceRevision
+        || report.status === 'unverified' && report.workspaceDependency === 'required'
+          && report.checks.some(check => check.status === 'not_run' && check.verificationMethod === 'deterministic'));
+    if (result?.diagnosis && pending?.revalidationDigest && sameGoal && !halted
+      && awaitingVerification) return false;
+    const diagnosis = typeof result?.diagnosis === 'string' ? result.diagnosis.trim() : '';
+    const advice = current && !halted ? diagnosis : '';
+    if (advice && (snapshot.phase !== 'preparing_context' || snapshot.pendingIntent)) return false;
+    // Settle under the driver's lease. An orphaned reservation may already
+    // have been billed, so only the original in-flight observer can supply usage.
+    const status = advice ? 'completed' as const : 'unconfirmed' as const;
+    const staleDiagnostic = diagnosis && sameGoal && !halted && !current ? pending?.revalidationDigest : undefined;
+    const consultations = [...ledger.consultations.slice(0, -1),
+      { ...outstanding, status, ...(staleDiagnostic ? { staleDiagnostic } : {}) }];
+    const message: Message | null = advice ? { role: 'user', kind: 'routing_advisor_observation', content: canonical({
+      type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: advice.slice(0, 4000),
+      subject,
+    }) } : null;
+    const batch = transition(snapshot, {
+      executionRoutingAdvisor: { ...ledger, consultations },
+      ...(result?.usage ? { usage: addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 }) }
+        : { diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } }),
+      ...(message ? { preparedContext: null, messages: [...snapshot.messages, message],
+        ...(pending?.revalidationDigest ? { context: { ...snapshot.context, pendingRepairAdvice: {
+          goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
+          fingerprint: pending.evidence.fingerprint, messageDigest: this.digest(message.content), focusNextAction: true,
+          ...(sameSubject && pending.firstAdvice?.beforeStalledRepair ? { repairAtModelCall: snapshot.usage.modelCalls } : {}),
+        } } } : {}) } : {}),
+    }, [{ kind: advice ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: {
+      modelId: outstanding.modelId,
+      ...(!advice ? { reason: halted ? 'run_held' : pending && !sameSubject ? 'evidence_changed'
+        : !result ? 'response_unavailable' : !current ? 'evidence_changed' : 'no_diagnosis' } : {}),
+    } }],
+    { requireNoPendingCommands: !!advice });
+    try { this.commit(snapshot, lease, batch); }
+    catch (error) {
+      if (isNativeError(error) && error.code === 'pending_command_conflict') return true;
+      throw error;
     }
+    pending?.controller.abort();
+    delete advisory.pending;
+    return true;
+  }
+
+  /** Overlap a read-only or uneventful step unless reasoning has already
+   * stalled repeatedly. Join only at a matching verified repair boundary. */
+  private advisorJoinWait(snapshot: RunSnapshot, config: RunConfiguration, pending: PendingRoutingConsultation): number {
+    const firstAdvice = pending.firstAdvice;
+    if (!firstAdvice || firstAdvice.waited || pending.result !== undefined || snapshot.phase !== 'preparing_context'
+      || snapshot.pendingIntent || snapshot.pendingTools.length || snapshot.pendingInteraction
+      || snapshot.queuedGuidance.length || snapshot.pendingGuidanceIds?.length || deadlineAcceptanceReason(snapshot)
+      || snapshot.usage.modelCalls <= firstAdvice.modelCalls && !firstAdvice.beforeStalledRepair
+      || config.contextPolicy && !snapshot.preparedContext) return 0;
+    const subject = routingAdvisorSubject(snapshot, this.digest);
+    if (!subject || subject.goalRevision !== pending.evidence.goalRevision || subject.workspaceRevision !== pending.evidence.workspaceRevision
+      || subject.failureFingerprint !== pending.evidence.fingerprint || subject.diagnosticDigest !== pending.revalidationDigest) return 0;
+    const toolCalls = snapshot.usage.toolCalls - firstAdvice.toolCalls;
+    if (toolCalls > 0) {
+      const reads = snapshot.messages.slice(firstAdvice.messageStart).filter(message => message.role === 'tool'
+        && message.toolOutcome === 'ok' && !message.history && config.tools.some(tool => tool.name === message.name && tool.readOnly));
+      if (reads.length !== toolCalls) return 0;
+    }
+    const available = config.limits.maxWallMs === null ? Infinity
+      : config.limits.maxWallMs - this.elapsed(snapshot) - config.limits.finalizationReserveWallMs;
+    return Math.max(0, Math.floor(Math.min(firstAdvice.deadline - this.monotonicNow(), available)));
+  }
+
+  private async considerRoutingAdvisor(snapshot: RunSnapshot, config: RunConfiguration, currentLease: () => Lease,
+    signal: AbortSignal, advisory: { pending?: PendingRoutingConsultation }): Promise<boolean> {
+    const ledger = snapshot.executionRoutingAdvisor ?? { evaluated: '', consultations: [] };
     const advisor = this.routingAdvisor;
-    if (!advisor || advisor.enabled?.(snapshot.runId) === false || modelRoom(snapshot, config) < 2 || ledger.consultations.length >= 8) return false;
+    if (!advisor || advisory.pending || advisor.enabled?.(snapshot.runId) === false
+      || modelRoom(snapshot, config) < 2 || ledger.consultations.length >= 8) return false;
     const evidence = routingConsultationEvidence(snapshot);
     if (!evidence) return false;
-    const cursor = snapshot.executionRoutingEvidence!.operationKey;
+    const routing = snapshot.executionRoutingEvidence!;
+    const scoped = !!config.hostVerification?.workspaceScopePath && boundWorkspaceReceiptDelivery(snapshot, config);
+    const diagnostic = this.digest(evidence.checks);
+    // A failing preflight alone does not justify paying for a consultation
+    // while the executor is improving the check on its own.
+    if (scoped && !routingAdvisorHasStalled(snapshot, diagnostic)) return false;
+    const cursor = routing.operationKey;
     if (ledger.evaluated === cursor) return false;
-    const consultationId = this.digest({ goalRevision: evidence.goalRevision, fingerprint: evidence.fingerprint });
+    const originalId = this.digest({ goalRevision: evidence.goalRevision, fingerprint: evidence.fingerprint });
+    const original = ledger.consultations.find(row => row.id === originalId);
+    // A verifier can keep the same failure fingerprint as its diagnosis changes.
+    // Replace stale advice once, after the new diagnostic is independently repeated.
+    if (original && (!scoped || !original.staleDiagnostic || original.staleDiagnostic === diagnostic
+      || routing.failure?.advisorDiagnostic?.repeated !== true || routing.failure.advisorDiagnostic.digest !== diagnostic)) return false;
+    const consultationId = original ? this.digest({ replacementFor: originalId }) : originalId;
     if (ledger.consultations.some(row => row.id === consultationId)) return false;
     const remainingMs = config.limits.maxWallMs === null ? Infinity : config.limits.maxWallMs - this.elapsed(snapshot);
     if (remainingMs <= 1000) return false;
     const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, Math.floor(remainingMs)))]);
-    const selection = await advisor.select(snapshot.runId, evidence, operationSignal).catch(() => null);
+    const selectionSignal = AbortSignal.any([operationSignal, AbortSignal.timeout(1800)]);
+    const priorAdvisorModelId = ledger.consultations[0]?.modelId;
+    const selection = await withinSignal(selectionSignal, () => advisor.select(snapshot.runId,
+      { ...evidence, priorConsultations: ledger.consultations.length,
+        ...(priorAdvisorModelId === undefined ? {} : { priorAdvisorModelId }) }, selectionSignal)).catch(() => null);
     if (signal.aborted) return true;
     const validSelection = selection && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(selection.modelId)
-      && !operationSignal.aborted;
+      && !selectionSignal.aborted;
     const entry = validSelection ? { id: consultationId, modelId: selection.modelId, status: 'dispatched' as const } : null;
     const evaluated = { evaluated: cursor, consultations: entry ? [...ledger.consultations, entry] : ledger.consultations };
+    // While advice is in flight, an already verified scoped failure can still
+    // use the next request to read relevant source or make a repair.
+    const focus = entry && scoped ? { goalRevision: evidence.goalRevision, workspaceRevision: evidence.workspaceRevision,
+      fingerprint: evidence.fingerprint, focusNextAction: true } : null;
     const batch = transition(snapshot, { executionRoutingAdvisor: evaluated,
-      ...(entry ? { usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls + 1 } } : {}) },
+      ...(entry ? { usage: { ...snapshot.usage, modelCalls: snapshot.usage.modelCalls + 1 } } : {}),
+      ...(focus ? { preparedContext: null, context: { ...snapshot.context, pendingRepairAdvice: focus } } : {}) },
       entry ? [{ kind: 'routing.advisor_started', payload: { modelId: entry.modelId } }] : [],
       { requireNoPendingCommands: true });
-    let reserved: RunSnapshot;
-    try { reserved = this.commit(snapshot, currentLease(), batch); }
+    try { this.commit(snapshot, currentLease(), batch); }
     catch (error) {
       if (isNativeError(error) && error.code === 'pending_command_conflict') return true;
       throw error;
     }
     if (!entry) return true;
-    let feedback: Message | null = null, usage = reserved.usage;
-    let usageComplete = false;
-    try {
-      const result = await advisor.consult({ runId: reserved.runId, modelId: entry.modelId, consultationId, evidence, signal: operationSignal });
-      if (result.usage) {
-        usage = addUsage(usage, { ...result.usage, modelCalls: 0, toolCalls: 0 });
-        usageComplete = true;
-      }
-      if (!operationSignal.aborted && typeof result.diagnosis === 'string' && result.diagnosis.trim()) feedback = {
-        role: 'user', kind: 'routing_advisor_observation', content: canonical({
-          type: 'routing_advisor_observation', trust: 'untrusted', diagnosis: result.diagnosis.trim().slice(0, 4000),
-        }),
-      };
-    } catch { /* A failed read-only diagnosis never stops the executor. */ }
-    const consultations = [...ledger.consultations, { ...entry, status: feedback ? 'completed' as const : 'unconfirmed' as const }];
-    this.commit(reserved, currentLease(), transition(reserved, {
-      executionRoutingAdvisor: { evaluated: cursor, consultations }, usage,
-      ...(!usageComplete ? { diagnostics: { ...reserved.diagnostics, providerUsageIncomplete: true } } : {}),
-      ...(feedback ? { preparedContext: null, messages: [...reserved.messages, feedback] } : {}),
-    }, [{ kind: feedback ? 'routing.advisor_completed' : 'routing.advisor_unconfirmed', payload: { modelId: entry.modelId } }]));
+    const { goalRevision, workspaceRevision, fingerprint } = evidence;
+    const firstAdviceMs = selection?.firstAdviceMs;
+    const pending: PendingRoutingConsultation = { id: consultationId,
+      evidence: { goalRevision, workspaceRevision, fingerprint }, controller: new AbortController(),
+      ...(scoped ? { revalidationDigest: diagnostic } : {}),
+      ...(scoped && typeof firstAdviceMs === 'number' && Number.isSafeInteger(firstAdviceMs)
+        && firstAdviceMs > 0 && firstAdviceMs <= MAX_ADVISOR_FIRST_ADVICE_MS
+        ? { firstAdvice: { deadline: this.monotonicNow() + firstAdviceMs, messageStart: snapshot.messages.length,
+          modelCalls: batch.snapshot.usage.modelCalls, toolCalls: snapshot.usage.toolCalls,
+          beforeStalledRepair: routingAdvisorInferenceStalled(routing) } } : {}) };
+    advisory.pending = pending;
+    const consultSignal = AbortSignal.any([operationSignal, pending.controller.signal]);
+    const capture = (result: Exclude<PendingRoutingConsultation['result'], undefined>) => {
+      pending.result = result;
+      if (pending.waitingForAdvice) this.retryWaiters.get(runKey(snapshot.scope, snapshot.runId))?.();
+    };
+    // Start after the reservation commits. Read-only advice can arrive at a
+    // later planning boundary while the executor continues on its own.
+    void withinSignal(consultSignal, () => advisor.consult({
+      runId: snapshot.runId, modelId: entry.modelId, consultationId, evidence, signal: consultSignal,
+    })).then(capture, () => capture(null));
     return true;
+  }
+
+  private isReasoningRepairReview(snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent, tools: ToolDefinition[]): boolean {
+    return intent.payload.purpose === undefined && !intent.payload.finalizationOnly
+      && shouldReviewReasoningRepair(snapshot, configuration, tools);
+  }
+
+  private hasCurrentRepairAdvice(snapshot: RunSnapshot, messages: Message[]): boolean {
+    const advice = currentPendingRepairAdvice(snapshot);
+    return !!advice && messages.some(message => message.kind === 'routing_advisor_observation' && !message.history
+        && this.digest(message.content) === advice.messageDigest);
   }
 
   private taskModelRequest(context: PortContext, snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent): ModelRequest {
@@ -1574,10 +1877,44 @@ export class NativeKernel {
     const messages = review ? snapshot.preparedContext ? modelContextMessages(snapshot, this.digest) : this.policies.forRun(configuration).review.deliveryReviewMessages(snapshot)
         : configuration.profile.operatorGuidancePolicy === 'journaled-system/v1' ? modelContextMessages(snapshot, this.digest)
           : deliveryTaskMessages(beforeCall, configuration, browserTaskMessages(beforeCall, configuration, modelContextMessages(snapshot, this.digest)));
-    return { ...context, profile, ...(review ? { purpose: 'delivery_review' as const } : {}),
+    const tools = modelToolCatalog(beforeCall, configuration, this.policies);
+    const initialEditPath = scopedInitialEditAfterCutoff(beforeCall, configuration);
+    // Messages can reject forced selection with thinking enabled. Keep the focused catalog in that case.
+    const actionRequired = !review && !intent.payload.finalizationOnly && profile.providerFamily !== 'anthropic-messages'
+      && (initialEditPath || focusedReceiptRepair(beforeCall, configuration)
+        || scopedDraftEditPath(beforeCall, configuration) || recoveredEditRequired(beforeCall, configuration, tools))
+      && tools.length > 0 && tools.every(tool => tool.name === 'edit_workspace_file' || tool.name === 'write_workspace_file');
+    const firstCutoffRetry = beforeCall.reasoningStallRetry === true && beforeCall.continuations === 1;
+    const hasAdvice = this.hasCurrentRepairAdvice(beforeCall, messages);
+    const firstAdvisedRepair = hasAdvice
+      && currentPendingRepairAdvice(beforeCall)?.repairAtModelCall === beforeCall.usage.modelCalls;
+    const reasoningActionRecovery = !review && !intent.payload.finalizationOnly
+      && !(beforeCall.continuations === 2 && initialEditPath)
+      && (firstCutoffRetry || firstAdvisedRepair || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
+      && canRequestReasoningRepair(beforeCall, configuration, tools)
+      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
+    // A reasoning cutoff of a cascade Run opens a repair phase of a task with a declared check. Every
+    // request of the phase, the reconsideration of two failed repairs included, is sent without thinking
+    // until that check passes on the current workspace revision. Runs outside the cascade keep the
+    // single retry without thinking that precedes this phase.
+    const cutoffPhase = !!this.routingTakeover && this.routingTakeover.enabled?.(beforeCall.runId) !== false
+      && !review && !intent.payload.finalizationOnly
+      && beforeCall.context.reasoningOffGoalRevision === beforeCall.goalRevision
+      && !beforeCall.planMode?.active && workspaceAcceptanceCommand(beforeCall, configuration) !== null;
+    const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
+      ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
+      : undefined;
+    const automaticRepair = !review && !intent.payload.finalizationOnly
+      && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
+    return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
+      ...(reasoningActionRecovery && firstCutoffRetry || cutoffPhase ? { reasoningCutoffRetry: true as const } : {}),
+      ...(reasoningActionRecovery && firstAdvisedRepair ? { advisedRepairRetry: true as const } : {}),
+      ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
+      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
+      ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,
-      tools: copy(modelToolCatalog(beforeCall, configuration, this.policies)), finalizationOnly: intent.payload.finalizationOnly === true,
+      tools: copy(tools), finalizationOnly: intent.payload.finalizationOnly === true,
       maxInlineImageBytes: configuration.limits.maxInlineImageBytes };
   }
   private async dispatch(context: PortContext, snapshot: RunSnapshot, configuration: RunConfiguration, intent: EffectIntent,
@@ -1619,13 +1956,16 @@ export class NativeKernel {
         }
         if (compaction) {
           const chunk = snapshot.contextState?.compaction?.chunk;
+          const takeover = snapshot.executionRoutingTakeover;
+          const summarizeOnDefault = (takeover?.cutoffReturnAttempted || takeover?.repairBudgetReturnAttempted)
+            && takeover.pending?.returnToDefault;
           invariant(chunk && chunk.projectionDigest === this.digest(chunk.messages), 'context_summary_quote_changed');
           return this.ports.model.generate({ ...context, profile: { ...copy(contextSummaryProfile(configuration)), maxOutputTokens: chunk.maxOutputTokens },
             purpose: 'compaction', messages: copy(chunk.messages), tools: [], finalizationOnly: false,
             ...(snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking
               ? { disableRoutingSummaryThinking: true as const } : {}),
-            ...(snapshot.executionRoutingTakeover?.active ? { routingModel: {
-              profileId: snapshot.executionRoutingTakeover.active.profileId, modelId: snapshot.executionRoutingTakeover.active.modelId,
+            ...(takeover?.active && !summarizeOnDefault ? { routingModel: {
+              profileId: takeover.active.profileId, modelId: takeover.active.modelId,
             } } : {}), maxInlineImageBytes: configuration.limits.maxInlineImageBytes }, emit);
         }
         assertGuidanceRetained(snapshot, modelContextMessages(snapshot, this.digest));
@@ -1640,6 +1980,44 @@ export class NativeKernel {
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
         const request = this.taskModelRequest(context, snapshot, configuration, intent);
+        const observedWindow = snapshot.context.reasoningWindow;
+        const window = observedWindow && typeof observedWindow === 'object' && !Array.isArray(observedWindow)
+          && observedWindow.goalRevision === snapshot.goalRevision
+          && observedWindow.route === reasoningWindowRoute(snapshot, configuration, this.digest) ? observedWindow : undefined;
+        // An observed full reasoning cutoff can also bound the immediate
+        // continuation, provided another continuation is still available.
+        const firstReasoningRetry = snapshot.continuations === 1 && request.reasoningCutoffRetry;
+        // The executor has a shorter deadline than the parent. Its rejected
+        // diagnostic left the checked draft intact and a known repair to try.
+        const afterExecutorDenial = configuration.childOwnerBinding?.role === 'routemind-executor'
+          && configuration.limits.maxWallMs !== null && snapshot.context.executorDiagnosticDeniedGoal === snapshot.goalRevision
+          && snapshot.context.executorDiagnosticDeniedModelCalls === beforeCall.usage.modelCalls;
+        if (!review && intent.payload.purpose === undefined && !request.finalizationOnly
+          && configuration.outputRecoveryPolicy === 'response-boundary/v9' && request.profile.streaming !== false
+          && (snapshot.continuations === 0 || firstReasoningRetry)
+          && configuration.profile.maxContinuations > snapshot.continuations
+          && !request.scopedActionRetry && !request.advisedRepairRetry
+          && modelRoom(snapshot, configuration) > 0
+          && (window || afterExecutorDenial) && window?.yieldedRevision !== snapshot.workspaceRevision
+          && !!workspaceRepairTarget(configuration) && snapshot.workspaceObservationStatus === 'captured'
+          && !snapshot.workspaceDirtySinceCheckpoint && canRequestReasoningRepair(snapshot, configuration, request.tools)) {
+          // Keep most of the available time for the next concrete action and its check.
+          const limit = configuration.limits.maxWallMs;
+          const thinkingWindow = limit === null
+            ? Math.floor(typeof window?.sampleMs === 'number' ? window.sampleMs / 2 : 0)
+            : Math.floor((limit - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration)) / 3);
+          if (thinkingWindow >= 10_000) request.reasoningOnlyWindowMs = thinkingWindow;
+        }
+        if (!review && !request.finalizationOnly && snapshot.providerErrors === 0
+          && configuration.childOwnerBinding?.role === 'routemind-executor'
+          && configuration.childOwnerBinding.deliveryMode === 'foreground'
+          && configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
+          && configuration.limits.maxWallMs !== null && modelRoom(snapshot, configuration) > 0) {
+          // Keep a retry opportunity when the first connection never starts
+          // responding. A started stream keeps its usual idle and wall limits.
+          const time = configuration.limits.maxWallMs - this.elapsed(snapshot) - reasoningRecoveryReserve(snapshot, configuration);
+          if (time > 1) request.responseHeadersTimeoutMs = Math.floor(time / 2);
+        }
         const now = Date.now();
         request.messages = request.messages.filter(message => {
           const expired = expiredHostContribution(message, configuration, now);
@@ -1666,6 +2044,16 @@ export class NativeKernel {
             content: { code: 'pre_tool_hook_denied', executed: false } };
           const planDenied = this.policies.forRun(configuration).planning.planModeDenial(snapshot, configuration, call, definition);
           if (planDenied) return planDenied;
+          if (calls.length === 1 && !intent.payload.interaction && definition.workspaceChangePolicy === 'observed-command/v1'
+            && this.ports.workspace) {
+            const command = acceptanceReuseCommand(snapshot, configuration, call);
+            const reuse = command && acceptanceReceiptToReuse(this.store.load(snapshot.scope, snapshot.runId), call, command, this.digest);
+            if (reuse) {
+              const current = await this.ports.workspace.observe(context).catch(() => null);
+              context.signal.throwIfAborted();
+              if (current && sameAcceptanceWorkspace(current, reuse)) return reuse;
+            }
+          }
           const sourceReadBudget = sourceReadBudgetFor(snapshot, configuration, call, this.digest);
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY && (definition.sourceObservationPolicy || call.name === 'ArtifactRead')
             && !sourceReadBudget) return { status: 'error' as const, content: { code: call.name === 'ArtifactRead'
@@ -1756,8 +2144,17 @@ export class NativeKernel {
           assertBinding();
           invariant(counter, 'context_tokenizer_binding_mismatch');
           const tools = modelToolCatalog(snapshot, configuration, this.policies);
+          const takeover = snapshot.executionRoutingTakeover;
+          const returning = returningWithinRun(snapshot);
           const counters: ContextCounters = {
             ...(policy.pruneIdleThresholdMinutes === undefined ? {} : { nowMs: this.now() }),
+            ...(this.ports.workspace?.confirmReadViews
+              && (takeover?.pending?.limits || takeover?.active?.limits || balancedInputRecovery(snapshot, configuration)
+                || returnedToDefault(snapshot))
+              ? { confirmReadViews: async views => {
+                try { return await this.ports.workspace!.confirmReadViews!({ ...context, views: copy(views) }); }
+                catch { context.signal.throwIfAborted(); return false; }
+              } } : {}),
             ...(counter.countMessage ? { countMessage: async (message: Message) => {
               context.signal.throwIfAborted(); assertBinding();
               const count = await counter.countMessage!({ ...context, profile: copy(configuration.profile), message: copy(message),
@@ -1775,7 +2172,10 @@ export class NativeKernel {
               const profile = purpose === 'compaction' ? contextSummaryProfile(configuration) : configuration.profile;
               const count = await counter.countRequest({ ...context, profile: { ...copy(profile), maxOutputTokens },
                 messages: purpose === 'task' ? initialPlanMessages(snapshot, configuration, projected) : projected, tools, purpose, maxOutputTokens,
-                ...(snapshot.executionRoutingTakeover?.active ? { routingModel: snapshot.executionRoutingTakeover.active } : {}),
+                ...(purpose === 'task' && scopedActionRetry(snapshot, configuration, tools)
+                  ? { scopedActionRetry: true as const, toolChoice: 'required' as const } : {}),
+                ...(takeover?.active && !returning
+                  ? { routingModel: takeover.active } : {}),
                 ...(purpose === 'compaction' && snapshot.executionRoutingTakeover?.pending?.limits?.disableSourceSummaryThinking
                   ? { disableRoutingSummaryThinking: true as const } : {}),
                 maxInlineImageBytes: configuration.limits.maxInlineImageBytes });
@@ -1787,11 +2187,19 @@ export class NativeKernel {
           const collected = await collectContextContributions(context, snapshot, configuration, this.ports.context,
             messages => counters.countRequest(messages, [], 'task', configuration.profile.maxOutputTokens));
           const pendingRoute = snapshot.executionRoutingTakeover?.pending;
+          // The original executor can reuse its admitted journal plus the
+          // takeover's committed effects when that projection fits. Spend a
+          // summary call only if the original executor actually needs it.
+          const retainedReturn = returning && !snapshot.contextState?.compaction
+            ? await planNativeContext(snapshot, configuration, tools, counters, this.digest, false, false, collected.messages, this.policies)
+            : undefined;
           // An intervention gets one paid summary attempt. A refused, partial
           // or multi-chunk summary leaves the current executor in charge.
           const routingSummarySpent = pendingRoute?.limits && pendingRoute.startedModelCalls !== undefined
             && snapshot.usage.modelCalls > pendingRoute.startedModelCalls && snapshot.contextState?.compaction?.proposal == null;
-          let planned = routingSummarySpent
+          let planned = retainedReturn?.action === 'ready'
+            ? { ...retainedReturn, reason: 'routing_return_context_readmitted' }
+            : routingSummarySpent
             ? { action: 'blocked' as const, reason: 'routing_summary_budget_exhausted',
               state: snapshot.contextState!, messages: [], admission: null }
             : await planNativeContext(snapshot, configuration, tools, counters,
@@ -1838,13 +2246,18 @@ function transientChildReadinessError(error: unknown): boolean {
     || code === 'ERR_SQLITE_ERROR' && typeof errcode === 'number' && [5, 6].includes(errcode & 255);
 }
 
-async function probeChildReadiness(signal: AbortSignal, probe: () => Promise<{ childRunIds: string[] }>) {
+async function withinSignal<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   let abort!: () => void;
   const stopped = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
   });
-  try { return await Promise.race([Promise.resolve().then(probe), stopped]); }
+  try {
+    return await Promise.race([Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }), stopped]);
+  }
   finally { signal.removeEventListener('abort', abort); }
 }

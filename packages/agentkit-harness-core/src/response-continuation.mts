@@ -2,10 +2,19 @@ import type { Message, RunConfiguration, RunSnapshot } from './contracts.mjs';
 
 /** The output recovery strategy is versioned separately from the sealed v2
  * text-fragment protocol. A v3 task may still own an explicit suffix chain. */
+export function fullBudgetOutputRecovery(config: Pick<RunConfiguration, 'outputRecoveryPolicy'>): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v8' || config.outputRecoveryPolicy === 'response-boundary/v9';
+}
+
+export function recoveryViewPending(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && snapshot.reasoningStallRetry === true
+    && snapshot.continuations === 3 && snapshot.context.reasoningRecoveryViewGoal === snapshot.goalRevision;
+}
+
 export function responseBoundaryRecovery(config: Pick<RunConfiguration, 'outputRecoveryPolicy'>): boolean {
   return config.outputRecoveryPolicy === 'response-boundary/v2' || config.outputRecoveryPolicy === 'response-boundary/v3'
     || config.outputRecoveryPolicy === 'response-boundary/v4' || config.outputRecoveryPolicy === 'response-boundary/v5' || config.outputRecoveryPolicy === 'response-boundary/v6'
-    || config.outputRecoveryPolicy === 'response-boundary/v7' || config.outputRecoveryPolicy === 'response-boundary/v8';
+    || config.outputRecoveryPolicy === 'response-boundary/v7' || fullBudgetOutputRecovery(config);
 }
 
 export function responseScopedOutputRestarts(config: Pick<RunConfiguration, 'outputRestartPolicy'>): boolean {

@@ -71,6 +71,74 @@ test('v3 cold reopen retains unfinished work, tools and the original single-effe
   assert.equal(result.finalText, 'The implementation was written after recovery.');
 });
 
+const chatCutoffFrames = [
+  { choices: [{ index: 0, delta: { reasoning_content: 'Reviewing the state.' }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
+];
+const redactedThinking = { type: 'redacted_thinking', data: 'opaque-reasoning-bytes' };
+const encryptedReasoning = { type: 'reasoning', id: 'reasoning-1', summary: [], encrypted_content: 'opaque-reasoning-bytes' };
+const responsesCutoff = { id: 'resp-1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+for (const [provider, payload, streamed] of [
+  ['openai-chat', { choices: [{ index: 0, finish_reason: 'length',
+    message: { role: 'assistant', content: null, reasoning_content: 'Reviewing the state.' } }] }],
+  ['openai-chat', chatCutoffFrames, true],
+  ['anthropic-messages', { type: 'message', content: [redactedThinking], stop_reason: 'max_tokens' }],
+  ['anthropic-messages', [
+    { type: 'message_start', message: { id: 'msg-1', role: 'assistant', content: [] } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'opaque-thinking-signature' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }, { type: 'message_stop' },
+  ], true],
+  ['openai-responses', { ...responsesCutoff, output: [encryptedReasoning] }],
+  ['openai-responses', [
+    { type: 'response.created', response: { id: 'resp-1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'reasoning-1', summary: [] } },
+    { type: 'response.output_item.done', output_index: 0, item: encryptedReasoning },
+    { type: 'response.incomplete', response: responsesCutoff },
+  ], true],
+]) test(`sealed unmetered thinking focuses local continuation without a takeover or a tool replay (${provider} ${streamed ? 'streamed' : 'buffered'})`, async t => {
+  const cutoff = streamed ? payload.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n' : null;
+  const port = createNativeModelPort({ resolveProfile: async () => ({ protocol: provider,
+    baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'external-reasoner' }),
+  fetchImpl: async () => streamed
+    ? new Response(cutoff, { headers: { 'content-type': 'text/event-stream' } })
+    : Response.json(payload) });
+  let calls = 0, executed = 0, observed, continuation;
+  const run = setup(t, { sqlite: true, options: {
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'write', readOnly: false, concurrentSafe: false })],
+    profile: { ...fixture().config.profile, providerFamily: provider, providerReplayMode: 'none',
+      providerThinkingDisplay: false, maxOutputTokens: 8192 },
+  }, async model(request) {
+    if (++calls === 1) return response('', 'tool_calls', { toolCalls: [{ callId: 'write-once', name: 'write', arguments: {} }] });
+    if (calls === 2) {
+      observed = await port.generate(request, () => {});
+      return observed;
+    }
+    continuation = request;
+    return response('Done.');
+  }, async tools() {
+    executed++;
+    return { status: 'ok', content: 'Committed' };
+  } });
+  const result = await run.kernel().runUntilIdle(scope, 'run');
+  assert.equal(result.phase, 'completed');
+  assert.equal(calls, 3);
+  assert.equal(executed, 1);
+  assert.equal(continuation.messages.at(-1).kind, 'output_limit_reasoning_observation');
+  assert.equal(continuation.profile.maxOutputTokens, 8192);
+  assert.equal(continuation.messages.filter(message => message.role === 'tool' && message.callId === 'write-once').length, 1);
+  assert.equal(observed.reasoningOutputObserved, 'provider-thinking/v1');
+  assert.equal(observed.usageReported, false);
+  assert.equal(observed.providerReplay, undefined);
+  assert.doesNotMatch(JSON.stringify(observed), /opaque-(?:thinking|reasoning)/);
+  assert.doesNotMatch(JSON.stringify(result.messages), /opaque-(?:thinking|reasoning)/);
+  assert.equal(result.diagnostics.providerUsageIncomplete, true);
+  assert.equal(reasoningOnlyCutoff(observed, true), false, 'No metered evidence of a full reasoning budget');
+  assert.equal(result.executionRoutingEvidence?.pureCutoffsWithoutProgress ?? 0, 0);
+});
+
 for (const sqlite of [false, true]) test(`response recovery v2 ${sqlite ? 'sqlite' : 'memory'}: empty reasoning exhaustion pauses, preserves effects and requires explicit resume`, async t => {
   let calls = 0, writes = 0, recovered = false, recoveredCalls = 0;
   const budgets = [];
@@ -692,12 +760,13 @@ for (const sqlite of [false, true]) test(`${sqlite ? 'sqlite' : 'memory'}: retir
   assert.equal(store.load(scope, 'run').receipts.length, 1); assert.equal(saved.outputRestarts, 1);
 });
 
-test('Responses reasoning truncation keeps the full budget and can recover on the second continuation', async t => {
-  const budgets = [];
+for (const version of ['v8', 'v9']) test(`Responses reasoning truncation maintains the output budget and recovers on the second continuation (${version})`, async t => {
+  const budgets = [], inputs = [];
   const port = createNativeModelPort({ resolveProfile: async () => ({
     protocol: 'openai-responses', baseUrl: 'https://model.example.test/v1', apiKey: 'fixture-key', model: 'fixture',
   }), fetchImpl: async (_url, { body }) => {
-    const { max_output_tokens: budget } = JSON.parse(body);
+    const { max_output_tokens: budget, input } = JSON.parse(body);
+    inputs.push(input);
     const attempt = budgets.push(budget);
     return Response.json({ id: 'resp-' + attempt, object: 'response', model: 'fixture',
       ...(attempt <= 2 ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
@@ -707,7 +776,7 @@ test('Responses reasoning truncation keeps the full budget and can recover on th
           { type: 'output_text', text: 'Finished.' },
         ] }], usage: { input_tokens: 6, output_tokens: 2 } }) });
   } });
-  const run = setup(t, { options: { outputRecoveryPolicy: 'response-boundary/v8', outputRestartPolicy: 'per-response/v2',
+  const run = setup(t, { options: { outputRecoveryPolicy: `response-boundary/${version}`, outputRestartPolicy: 'per-response/v2',
     profile: { ...fixture().config.profile, providerFamily: 'openai-responses', maxOutputTokens: 8192 },
   }, model: request => port.generate(request, () => {}) });
   const result = await run.kernel().runUntilIdle(scope, 'run');
@@ -715,7 +784,8 @@ test('Responses reasoning truncation keeps the full budget and can recover on th
   assert.equal(result.phase, 'completed', result.reason);
   assert.equal(result.finalText, 'Finished.');
   assert.equal(result.messages.filter(message => ['output_limit_reasoning_observation', 'response_continuation_feedback']
-    .includes(message.kind)).length, 1);
+    .includes(message.kind)).length, version === 'v9' ? 2 : 1);
+  if (version === 'v9') assert.notDeepEqual(inputs[1], inputs[2]);
 });
 
 for (const [attemptMs, pause, usageReported] of [
@@ -867,4 +937,154 @@ for (const retryAfterMs of [5_000, 25_000]) test(`a ${retryAfterMs}ms Retry-Afte
   assert.equal(calls, 3);
   assert.equal(resumed.phase, 'completed');
   assert.equal(resumed.finalText, 'Recovered after the provider wait.');
+});
+
+for (const [longRead, partialTool] of [[true, false], [false, false], [true, true], [false, true]])
+test(`a third reasoning recovery requires a measured reduction in reusable source reads (long=${longRead}, fragment=${partialTool})`, async () => {
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    contextPolicy: { tokenizerId: 'counter', tokenizerDigest: 'counter/v1', enabled: true, triggerRatio: .8,
+      targetRatio: .5, summaryMaxTokens: 80, maxCompactions: null, maxCompactionsWithoutProgress: 3,
+      minModelTurnsBetween: 0, maxSummaryRetries: 1 },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000 },
+  });
+  for (const [name, callId, text] of [['read_workspace_file','source', longRead ? 'source line\n'.repeat(1000) : 'short'],
+    ['run_command','check','exit_code=1']]) {
+    snapshot.messages.push({ role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: {} }] },
+      { role: 'tool', name, callId, toolOutcome: 'ok', content: text });
+  }
+  snapshot.reasoningStallRetry = true;
+  snapshot.continuations = partialTool ? 1 : 2;
+  if (partialTool) {
+    const fragment = response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'tool-call/v1',
+      usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8145 } });
+    const afterFragment = reduceModel(snapshot, fragment, config, 95_000, 0, digest, undefined, undefined, { elapsedMs: 95_000 });
+    assert.equal(afterFragment.phase, 'preparing_context');
+    assert.ok(!afterFragment.pendingTools?.length);
+    assert.equal(afterFragment.messages.at(-1).role, 'user');
+    assert.match(afterFragment.messages.at(-1).content, /Incomplete tool calls were not executed/);
+    Object.assign(snapshot, afterFragment);
+    assert.equal(snapshot.continuations, 2);
+    assert.equal(snapshot.reasoningStallRetry, true);
+  }
+  const result = response('', 'output_limit', { textCommitVersion: 'provider-finished-text/v1', outputBoundary: 'no-visible-output/v1',
+    usageReported: true, usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } });
+  const change = reduceModel(snapshot, result, config, 120_000, 0, digest, undefined, undefined, { elapsedMs: 120_000 });
+  assert.equal(change.phase, 'preparing_context');
+  assert.equal(change.continuations, 3);
+  const next = { ...snapshot, ...change };
+  const planned = await planNativeContext(next, config, config.tools, { countRequest: async messages =>
+    Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4), countText: async text => Math.ceil(text.length / 4) }, digest, false, true);
+  if (longRead) {
+    assert.equal(planned.action, 'ready', planned.reason);
+    assert.equal(planned.toolResultPruning.trigger, 'reasoning_recovery');
+    assert.deepEqual(planned.toolResultPruning.toolCallIds, ['source']);
+    assert.ok(planned.toolResultPruning.savedTokens >= 256);
+    assert.equal(planned.messages.find(m => m.callId === 'check').content, 'exit_code=1');
+    assert.equal(snapshot.messages.find(m => m.callId === 'source').content, 'source line\n'.repeat(1000));
+    const fresh = 'new requested range\n'.repeat(200);
+    const following = { ...next, continuations: 0, reasoningStallRetry: false,
+      context: { ...next.context, reasoningRecoverySourceRefs: planned.toolResultPruning.sourceMessageRefs },
+      messages: [...next.messages, { role: 'assistant', content: '', toolCalls: [{ callId: 'fresh', name: 'read_workspace_file', arguments: {} }] },
+        { role: 'tool', name: 'read_workspace_file', callId: 'fresh', toolOutcome: 'ok', content: fresh }] };
+    const counters = { countRequest: async messages => Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4),
+      countText: async text => Math.ceil(text.length / 4) };
+    const followup = await planNativeContext(following, config, config.tools, counters, digest, false, true);
+    assert.equal(followup.action, 'ready');
+    assert.deepEqual(followup.toolResultPruning?.toolCallIds, ['source']);
+    assert.equal(followup.messages.find(m => m.callId === 'fresh').content, fresh);
+    assert.equal(followup.messages.find(m => m.callId === 'check').content, 'exit_code=1');
+    const newGoal = await planNativeContext({ ...following, goalRevision: following.goalRevision + 1 }, config, config.tools, counters, digest, false, true);
+    assert.notEqual(newGoal.toolResultPruning?.trigger, 'reasoning_recovery');
+  } else assert.equal(planned.reason, 'reasoning_recovery_view_unchanged');
+  assert.equal(reduceModel(next, result, config, 150_000, 0, digest).phase, 'paused');
+  assert.equal(reduceModel(snapshot, result, config, 221_000, 0, digest, undefined, undefined, {elapsedMs:221_000}).phase, 'paused');
+  assert.equal(reduceModel(snapshot, result, { ...config, profile: { ...config.profile, maxContinuations: 2 } }, 120_000, 0, digest).phase, 'paused');
+});
+
+test('the first scoped repair retry previews old support reads and preserves the target and check receipt', async () => {
+  const verifierRef = 'engine.workspace-command-receipt';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Repair src/target.js using spec/users.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'src/target.js' },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+    contextPolicy: { tokenizerId: 'counter', tokenizerDigest: 'counter/v1', enabled: true, triggerRatio: .8,
+      targetRatio: .5, summaryMaxTokens: 80, maxCompactions: null, maxCompactionsWithoutProgress: 3,
+      minModelTurnsBetween: 0, maxSummaryRetries: 1 },
+  });
+  snapshot.workspaceRevision = snapshot.checkpointWorkspaceRevision = 'v1';
+  snapshot.verification = { status: 'failed', workspaceDependency: 'required', workspaceRevision: 'v1',
+    contractRevision: config.contract.revision, checks: [{ id: 'test', verifierId: verifierRef, status: 'failed', repairable: true,
+      verificationMethod: 'deterministic', evidenceRefs: ['failed-check'], safeSummary: 'Expected 14; received 4.' }] };
+  const reads = ['support.js', './src/target.js', 'spec/users.js'].map(path => ({ callId: path, name: 'read_workspace_file', arguments: { path } }));
+  const source = path => (path + '\n').repeat(600);
+  const check = { callId: 'failed-check', name: 'run_command', arguments: { command: 'npm test' } };
+  snapshot.messages.push({ role: 'assistant', content: '', toolCalls: reads },
+    ...reads.map(call => ({ role: 'tool', name: call.name, callId: call.callId, toolOutcome: 'ok', content: source(call.callId) })),
+    { role: 'assistant', content: '', toolCalls: [check] },
+    { role: 'tool', name: check.name, callId: check.callId, toolOutcome: 'ok', content: 'Exit 1: expected 14; received 4.' });
+  const before = structuredClone(snapshot);
+  const cutoff = response('', 'output_limit', { usageReported: true, textCommitVersion: 'provider-finished-text/v1',
+    outputBoundary: 'no-visible-output/v1', usage: { ...emptyUsage(), outputTokens: 8192, reasoningTokens: 8192 } });
+  const retry = { ...snapshot, ...reduceModel(snapshot, cutoff, config, 50_000, 0, digest) };
+  assert.equal(retry.continuations, 1);
+  assert.equal(retry.messages.at(-1).kind, 'output_limit_reasoning_observation');
+  assert.match(retry.messages.at(-1).content, /first concrete failure.*actual and expected/);
+  const counters = { countRequest: async messages => Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4),
+    countText: async text => Math.ceil(text.length / 4) };
+  const normal = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(normal.toolResultPruning, undefined);
+  const plan = await planNativeContext(retry, config, config.tools, counters, digest, false, true);
+  assert.equal(plan.action, 'ready');
+  assert.equal(plan.reason, 'reasoning_recovery_scoped_source_previews');
+  assert.deepEqual(plan.toolResultPruning.toolCallIds, ['support.js']);
+  assert.ok(plan.toolResultPruning.savedTokens >= 256);
+  for (const path of ['./src/target.js', 'spec/users.js'])
+    assert.equal(plan.messages.find(message => message.callId === path).content, source(path));
+  assert.equal(plan.messages.find(message => message.callId === check.callId).content, 'Exit 1: expected 14; received 4.');
+  assert.equal(plan.admission.maxOutputTokens, normal.admission.maxOutputTokens);
+  assert.deepEqual(snapshot, before);
+  const scopedEdit = tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false,
+    parameters: { type: 'object', properties: { path: { type: 'string', enum: ['src/target.js'] } } } });
+  // An executor can already have the complete target and a one-file catalog
+  // when its first attempt cuts off, before a required check has run.
+  const firstEdit = await planNativeContext({ ...retry, verification: null },
+    { ...config, hostVerification: { ...config.hostVerification, workspaceScopePath: undefined } }, [scopedEdit], counters, digest, false, true);
+  assert.equal(firstEdit.reason, 'reasoning_recovery_scoped_source_previews');
+  assert.deepEqual(firstEdit.toolResultPruning.toolCallIds, ['support.js']);
+  assert.equal(firstEdit.messages.find(message => message.callId === './src/target.js').content, source('./src/target.js'));
+});
+
+test('spent parallel reads retain the first file and explicit task paths; a new read remains available in full', async () => {
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' })],
+    contextPolicy: { tokenizerId: 'counter', tokenizerDigest: 'counter/v1', enabled: true,
+      triggerRatio: .8, targetRatio: .5, summaryMaxTokens: 80, maxCompactions: null,
+      maxCompactionsWithoutProgress: 3, minModelTurnsBetween: 0, maxSummaryRetries: 1 },
+  });
+  const files = ['first.txt', 'required.txt', 'other.txt'];
+  snapshot.goal = 'Repair required.txt.';
+  const calls = files.map(path => ({ callId: path, name: 'read_workspace_file', arguments: { path } }));
+  const contents = files.map(path => path.repeat(600));
+  snapshot.messages = [{ role: 'user', content: snapshot.goal }, { role: 'assistant', content: '', toolCalls: calls },
+    ...calls.map((call, i) => ({ role: 'tool', callId: call.callId, name: call.name, toolOutcome: 'ok', content: contents[i] })),
+    { role: 'user', kind: 'output_limit_reasoning_observation', content: 'Take one next action.' }];
+  snapshot.context = { ...snapshot.context, reasoningRecoveryViewGoal: snapshot.goalRevision };
+  snapshot.reasoningStallRetry = true;
+  snapshot.continuations = 3;
+  const counters = { countRequest: async messages => Math.ceil(messages.reduce((n,m) => n + m.content.length, 0) / 4),
+    countText: async str => Math.ceil(str.length / 4) };
+  const plan = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.deepEqual(plan.toolResultPruning?.toolCallIds, ['other.txt']);
+  for (const i of [0, 1]) assert.equal(plan.messages.find(m => m.callId === files[i]).content, contents[i]);
+  assert.equal(snapshot.messages.find(m => m.callId === 'other.txt').content, contents[2]);
+  snapshot.messages.at(-2).persistent = true;
+  const protectedPlan = await planNativeContext(snapshot, config, config.tools, counters, digest, false, true);
+  assert.equal(protectedPlan.reason, 'reasoning_recovery_view_unchanged');
 });

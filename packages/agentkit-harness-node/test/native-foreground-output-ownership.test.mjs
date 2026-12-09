@@ -42,6 +42,7 @@ test('persisted foreground output remains owned and cursor-readable after a cold
   const launch = store.load(scope, 'run').receipts.find(row => Array.isArray(row.result?.results))?.result.results[0];
   assert.ok(launch, 'the real foreground launch receipt must be committed');
   assert.equal(launch.content.output_may_be_truncated, true);
+  assert.match(launch.content.instruction, /Use read_command_output/);
   assert.equal(launch.content.stdout.includes('VERIFY_FACT='), false);
   assert.equal(stopped.backgroundCommands.length, 1, 'the advertised task_id must have a committed owner');
   assert.equal(stopped.backgroundCommands[0].notified, true, 'a settled foreground command needs no later completion notice');
@@ -62,10 +63,15 @@ test('persisted foreground output remains owned and cursor-readable after a cold
   } finally { cacheDb.close(); }
 
   store.close(); store = new SqliteRunStore(database); tools = makeTools();
-  let generated = 0, paged;
+  let generated = 0, paged, endOfOutput, short;
   const second = new NativeKernel({ store, digest, owner: 'cold-owner', ports: {
     model: { generate: async request => {
-      if (++generated !== 1) return { kind: 'final_candidate', text: 'retained', usage: emptyUsage(), toolCalls: [] };
+      generated++;
+      if (generated === 2) return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ callId: 'end', name: 'read_command_output',
+        arguments: { task_id: paged.content.task_id, stdout_cursor: paged.content.stdout_cursor, stderr_cursor: paged.content.stderr_cursor } }] };
+      if (generated === 3) return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ callId: 'short', name: 'run_command',
+        arguments: { command: "printf 'short receipt\\n'; exit 7", timeout: 10 } }] };
+      if (generated !== 1) return { kind: 'final_candidate', text: 'retained', usage: emptyUsage(), toolCalls: [] };
       const message = projectMessagesOpenAI(request).find(row => row.role === 'tool' && row.tool_call_id === 'launch');
       const wire = JSON.parse(message.content);
       assert.equal(wire.task_id, launch.content.task_id);
@@ -74,13 +80,27 @@ test('persisted foreground output remains owned and cursor-readable after a cold
       return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ callId: 'page', name: 'read_command_output',
         arguments: { task_id: wire.task_id, stdout_cursor: wire.stdout_cursor, max_bytes: 65536 } }] };
     } },
-    tools: { execute: async request => { paged = await tools.execute(request); return paged; } },
+    tools: { execute: async request => {
+      const result = await tools.execute(request);
+      if (request.call.callId === 'end') endOfOutput = result;
+      else if (request.call.callId === 'short') short = result;
+      else paged = result;
+      return result;
+    } },
   } });
   second.submit(scope, 'run', { commandId: 'resume-cold', kind: 'resume', payload: {} });
   await second.runUntilIdle(scope, 'run');
   assert.equal(paged.status, 'ok', JSON.stringify(paged.content));
   const full = launch.content.stdout + paged.content.stdout;
   assert.equal(full, '0'.repeat(20000) + '\nVERIFY_FACT=retained\n');
+  assert.match(paged.content.instruction, /no more retained output/);
+  assert.equal(endOfOutput.content.stdout, '');
+  assert.equal(endOfOutput.content.stdout_cursor, paged.content.stdout_cursor);
+  assert.match(endOfOutput.content.instruction, /no more retained output/);
+  assert.equal(short.content.stdout, 'short receipt\n');
+  assert.equal(short.content.exit_code, 7);
+  assert.equal(short.content.output_may_be_truncated, false);
+  assert.match(short.content.instruction, /no more retained output/);
   assert.equal(readFileSync(join(workspaceRoot, 'launches'), 'utf8'), 'once\n');
   const reader = createOwnedCommandOutputReader({ scope, store, readers: { local_process: tools.reader } });
   const request = { contract: OWNED_COMMAND_OUTPUT_CONTRACT, scope, runId: 'run', sessionId: 'session',

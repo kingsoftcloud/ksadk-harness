@@ -307,6 +307,18 @@ test('a table of values gives way first, also one the takeover model read itself
   assert.deepEqual(plan.retirement, { held: 0, before: 2800, newly: [{ tool: 'read_workspace_file', path: 'data/public.json' }, { tool: 'read' }] });
 });
 
+test('the notes the host addresses to a bounded takeover model stay in each of its requests', async () => {
+  // Retired with the other history after the first request, the note that states how few requests
+  // the takeover allows was missing from every later request of the takeover model in the recorded
+  // parser rounds. The room a shorter request needs comes from the turn nothing needs any more.
+  const note = { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'verification-failure',
+    workspaceRevision: revision, modifiedPaths: [], modelCalls: 6, instruction: 'Continue.' }) };
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'own-source': 600, other: 300, check: 300 }, 1500);
+  const plan = await planned(bounded([...snapshot.messages, note, ...turn('other'), ...read('own-source', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(plan.admission.countedInputTokens, 1300);
+  assert.ok(plan.messages.some(message => message.kind === 'routing_handoff') && !kept(plan, 'other') && kept(plan, 'own-source') && kept(plan, 'check'));
+});
+
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the
 // model read goes after cut-off reads such as large data files, and the failed check and the source
 // the Host scheduled go after both.

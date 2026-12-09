@@ -421,12 +421,18 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
   const frameOffset = [...messages].reverse().findIndex(message => message.kind === 'host_request_guidance');
   const latestFrame = journal && frameOffset >= 0 ? messages.length - 1 - frameOffset : -1;
   const pendingFeedback = new Set((snapshot.hookState?.goalRevision === snapshot.goalRevision ? snapshot.hookState.feedback : []).map(canonical));
+  // The notes the host addresses to the model of a bounded takeover stay in each of its requests.
+  // Retired with the other history after the first request, the note that states how few requests
+  // the takeover allows was missing from every later request on the parser checkpoint.
+  const active = snapshot.executionRoutingTakeover?.active;
+  const addressed = active?.limits ? active.budgetRunId === snapshot.runId : false;
   for (const group of groups) if (group.some(index => {
     const message = messages[index]!;
     return message.role === 'system' && (!journal || message.kind !== 'host_request_guidance')
       || message === continuityState || index === latestFrame || latestFrame > 0 && group.includes(latestFrame - 1)
       || message.kind === 'session_injection' && !message.history
       || message.kind === 'routing_advisor_observation'
+      || addressed && message.kind === 'routing_handoff'
       || message.persistent || pendingFeedback.has(canonical(message))
       || message.kind === 'guidance' && !message.history && message.inputId !== undefined && pendingGuidance.has(message.inputId)
       || message.role === 'user' && !message.kind;

@@ -47,7 +47,11 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   const listed = Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field stream.value (12.3ms)\n').join('');
   const retained = listed + 'FAILED tests:\ntest at smoke.test.cjs:34:1\n'
     + 'Error: File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n    return [by_id[example["id"]] for example in batch]\n'
-    + 'KeyError: \'public-support-geo\'\n' + Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field other (0.3ms)\n').join('');
+    + 'KeyError: \'public-support-geo\'\n    at TestContext.<anonymous> (/tasks/app/smoke.test.cjs:35:18)\n'
+    // A second failing test reports its own traceback, through a helper script of the tests.
+    + 'test at smoke.test.cjs:46:1\nError: File "/tasks/app/public-prefix-test.py", line 12, in main\n    run()\n'
+    + '  File "/tasks/app/evalbench/scoring.py", line 5, in run\nAssertionError\n'
+    + Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field other (0.3ms)\n').join('');
   const cutPreview = cut ? retained.slice(0, 128) + '\n…\n' + retained.slice(-200) : null;
   assert.ok(!cutPreview || !cutPreview.includes('File "'), 'The fixture keeps the failing frame outside the preview');
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
@@ -201,6 +205,13 @@ test('a failure reported as a Python traceback locates the implementation before
   assert.ok(requests[0].messages.some(message => message.role === 'tool' && message.callId?.startsWith('takeover-failure-source-')));
 });
 
+test('the first traceback that names a frame is the one located, and a helper script of the tests is a test file', async t => {
+  const { effects } = await opening(t, { cut: true });
+  // The retained output holds two tracebacks; the second runs through a test helper before the package.
+  assert.equal(effects[1], 'read_command_output:' + 'a'.repeat(64));
+  assert.equal(effects[2], 'read_workspace_file:evalbench/evaluate.py');
+});
+
 test('a frame of a library outside the task directory does not become the failure source', async t => {
   const { effects } = await opening(t, { output: 'Error: File "/usr/lib/python3.11/json/decoder.py", line 337, in decode\n    obj, end = self.scan_once(s, idx)\n'
     + '  File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n    return [by_id[example["id"]] for example in batch]\n'
@@ -238,4 +249,11 @@ test('a failure that the preview of the check leaves out is located from the ret
 test('a failed check whose preview already locates the file to repair reads no further output', async t => {
   const { effects } = await opening(t, {});
   assert.ok(!effects.some(effect => effect.startsWith('read_command_output:')));
+});
+
+test('a helper script of the tests gives way to the implementation named beside it', async t => {
+  const { effects } = await opening(t, { output: 'FAILED public case 2 field value (0.9ms)\nError: values differ\n'
+    + '    at TestContext.<anonymous> (/tasks/app/public-prefix-test.py:12:5)\n    at run (/tasks/app/evalbench/scoring.py:40:3)\n'
+    + '    at TestContext.<anonymous> (/tasks/app/smoke.test.cjs:35:18)' });
+  assert.equal(effects[1], 'read_workspace_file:evalbench/scoring.py');
 });

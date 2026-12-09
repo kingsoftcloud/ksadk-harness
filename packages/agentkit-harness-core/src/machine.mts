@@ -363,7 +363,10 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
   };
   const add = (text: unknown) => {
     if (typeof text !== 'string') return;
-    const frames = [...text.slice(0, 60_000).matchAll(/File\s+"([^"\n]+)",\s+line\s+(\d{1,7})/g)];
+    // Each failing test reports its own traceback. The first one that names a frame is the one located.
+    const sections = text.slice(0, 60_000).split(/\n(?=test at |Traceback \(most recent call last\):)/);
+    const reported = sections.find(section => /File\s+"[^"\n]+",\s+line\s+\d{1,7}/.test(section)) ?? '';
+    const frames = [...reported.matchAll(/File\s+"([^"\n]+)",\s+line\s+(\d{1,7})/g)];
     // A frame of a library outside the task directory is not a file of this workspace.
     const task = root.replace(/\/$/, '') + '/';
     const inTask = frames.filter(frame => !root || !frame[1]!.startsWith('/') || frame[1]!.startsWith(task));
@@ -390,7 +393,7 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
 
 /** A file that states or checks the expected behaviour of the task, as a test does. */
 function testSourcePath(path: string): boolean {
-  return /(?:^|\/)(?:test_[^/]*|[^/]*\.(?:test|spec)\.[A-Za-z0-9]+|[^/]*_test\.[A-Za-z0-9]+|smoke[^/]*)$/i.test(path);
+  return /(?:^|\/)(?:test_[^/]*|[^/]*\.(?:test|spec)\.[A-Za-z0-9]+|[^/]*[-_.]test\.[A-Za-z0-9]+|smoke[^/]*)$/i.test(path);
 }
 
 /** The source a repair of the current revision needs: a file this Run edited that the failed

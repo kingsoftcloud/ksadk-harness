@@ -106,6 +106,33 @@ export function requestCutoffReturn(snapshot: RunSnapshot, config: RunConfigurat
   return { ...state, returnRequested: true, cutoffReturnAttempted: true };
 }
 
+/** The model reasoned past the window of its first action and nothing of its response was kept. It is
+ * asked once more for the action itself while a request of its allowance remains and the time left
+ * still holds a second window and, after a return, the time the original model needs to act and to
+ * verify. A handoff without a revision seal bounds its first request only, so it is not repeated. */
+export function retryAfterActionWindow(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number): RoutingTakeoverState | undefined {
+  const state = snapshot.executionRoutingTakeover, active = state?.active, limits = active?.limits;
+  if (!state || !active || !limits || active.budgetRunId !== snapshot.runId || state.pending || state.returnRequested
+    || state.cutoffReturnAttempted || state.repairBudgetReturnAttempted || (active.actionWindowRetries ?? 0) >= 1
+    || !active.startingWorkspaceRevision
+    || limits.firstActionMs === undefined || limits.deliveryReserveMs === undefined || !Number.isFinite(remainingMs)) return;
+  // The request that was dropped counts as a call; the repeated one needs one of the allowance.
+  const left = active.startedModelCalls === undefined ? Infinity : active.startedModelCalls + limits.maxModelCalls
+    + (active.rateLimitedAttempts ?? 0) + (active.repairModelCalls ?? 0) - snapshot.usage.modelCalls;
+  if (left < 1) return;
+  const repairWindow = Math.max(limits.deliveryReserveMs, config.limits.finalizationReserveWallMs) + limits.firstActionMs;
+  // The second window may be the shorter one that the time left allows. The time of the original
+  // model after a return is not spent on it.
+  if (remainingMs - repairWindow < Math.min(limits.firstActionMs, 20_000)) return;
+  return { ...state, active: { ...active, actionWindowRetries: 1 } };
+}
+
+/** The note that follows a request of the takeover model that ended without an action. */
+export function routingActionWindowNote(): Message {
+  return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'action_window_exhausted',
+    instruction: 'The previous request ended without an action and nothing of it was kept. Do not reason at length or read further unless a file you need is missing. Change the file the failure points at with one edit now; the host checks the new revision and a later request can repair it.' }) };
+}
+
 export function grantRoutingRepair(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number, resume = false): RoutingTakeoverState | undefined {
   const state = snapshot.executionRoutingTakeover, active = state?.active, limits = active?.limits;
   if (!state || !active || !limits || active.budgetRunId !== snapshot.runId || active.startedModelCalls === undefined
@@ -158,7 +185,7 @@ export interface RoutingTakeoverState {
   };
   active?: RoutingTakeoverSelection & {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
-    startingWorkspaceRevision?: string;
+    startingWorkspaceRevision?: string; actionWindowRetries?: number;
   };
 }
 

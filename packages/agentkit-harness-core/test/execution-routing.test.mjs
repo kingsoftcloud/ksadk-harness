@@ -61,6 +61,7 @@ const takeoverStreams = {
   cutoff: 'a slow completed cascade cutoff returns once and verifies in the same run',
   'cutoff-summary-required': 'the original executor summarizes a cutoff handback whose context exceeds its window',
   reasoning: 'a reasoning-only first stream returns at its action budget without dispatching a late tool',
+  'window-retry': 'a takeover model that reasons past its first window is asked once more and then acts',
   action: 'a tool draft within the first action budget lets the takeover finish and verify',
   'paged-source': 'reading another source page preserves the reasoning deadline until a repair changes the workspace',
   'narrow-read-window': 'a follow-up after reading source returns before consuming the original model repair window',
@@ -91,6 +92,9 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const narrowWindow = stream === 'narrow-read-window';
   const startsWithRead = stream.startsWith('cutoff') || stream === 'paged-source' || narrowWindow || lastSlot || rejected || authFailure;
   const yieldsDuringStream = stream === 'reasoning' || stream === 'paged-source' || narrowWindow || lastSlot;
+  const windowRetry = stream === 'window-retry', stalls = yieldsDuringStream || windowRetry;
+  // A stalled request of a sealed handoff is repeated once while the time and the calls allow it.
+  const retried = yieldsDuringStream && !narrowWindow && stream !== 'reasoning' && !lastSlot;
   const verifierRef = 'engine.workspace-command-receipt';
   const verifier = { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
     evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' };
@@ -114,7 +118,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
     safeSummary: status === 'passed' ? 'Test passed' : 'Expected 14, received 4', evidenceRefs }];
   const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: startsWithRead ? 1 : 2,
     ...(repairBudget ? { repairModelCalls: 2 } : {}),
-    ...(stream === 'paged-source' || narrowWindow || lastSlot ? { startingWorkspaceRevision: 'v1' } : {}),
+    ...(stream === 'paged-source' || narrowWindow || lastSlot || windowRetry ? { startingWorkspaceRevision: 'v1' } : {}),
     limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 6,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'earlier-handoff', receiptKeys: [] };
@@ -156,7 +160,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.equal(takeoverFirstActionMs({ ...firstClaim, verification: null }, config, 100_000), undefined);
   assert.equal(takeoverFirstActionMs({ ...firstClaim, workspaceRevision: 'edited', checkpointWorkspaceRevision: 'edited',
     verification: { ...firstClaim.verification, workspaceRevision: 'edited' } }, config, 100_000),
-  stream === 'paged-source' || narrowWindow || lastSlot ? undefined : 25_000);
+  stream === 'paged-source' || narrowWindow || lastSlot || windowRetry ? undefined : 25_000);
   if (narrowWindow) {
     const followup = { ...firstClaim, usage: { ...firstClaim.usage, modelCalls: firstClaim.usage.modelCalls + 1 } };
     assert.equal(takeoverFirstActionMs(followup, config, 79_000), 12_000);
@@ -199,12 +203,17 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
             failureDiagnostic: { contract: 'model-failure-diagnostic/v1', phase: 'http-error', protocol: 'openai-chat',
               httpStatus: authFailure ? 401 : 400, code: authFailure ? 'http_authentication' : 'http_client' } };
           if (!stream.startsWith('cutoff')) {
+            // The repeated request carries the note that asks for the action.
+            if (windowRetry && cutoffs > 1) assert.ok(request.messages.some(message => message.kind === 'routing_handoff'
+              && message.content.includes('action_window_exhausted')));
+            if (windowRetry && cutoffs > 1) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+              toolCalls: [{ name: 'edit_workspace_file', callId: 'takeover-edit', arguments: { path: 'module.js' } }] };
             if (!lastSlot) emit({ kind: 'thinking', text: 'Considering the failed check' });
             clock += 10_000;
             emit(stream === 'action' ? { kind: 'tool_delta', text: '{"path":' } : { kind: 'activity', text: '' });
             clock += stream === 'action' ? 53_000 : narrowWindow ? 1_000 : 16_000;
             emit({ kind: 'activity', text: '' });
-            if (yieldsDuringStream) assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
+            if (stalls) assert.equal(request.signal.reason.code, 'routing_first_action_unavailable');
             return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
               callId: stream === 'action' ? 'takeover-edit' : 'must-not-execute', arguments: { path: 'module.js' } }] };
           }
@@ -233,7 +242,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
         if (call.name === 'read_workspace_file') return { status: 'ok', content:
           { ok: true, path: 'module.js', content: 'return 4;', partial: partialSource, truncated: false } };
         if (call.name === 'edit_workspace_file') {
-          assert.equal(call.callId, stream === 'action' ? 'takeover-edit' : 'default-edit');
+          assert.equal(call.callId, stream === 'action' || windowRetry ? 'takeover-edit' : 'default-edit');
           revision = 'v2';
           return { status: 'ok', content: 'Changed', workspaceChangedPaths: ['module.js'] };
         }
@@ -280,24 +289,27 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   assert.deepEqual(effects, [...(repairBudget ? [] : ['read_workspace_file']), 'edit_workspace_file', 'run_command']);
   assert.deepEqual(checked, ['v1', 'v2']);
   assert.equal(summaries, summaryRequired ? 1 : 0);
-  assert.equal(cutoffs, repairBudget ? 0 : startsWithRead ? 2 : 1);
-  assert.equal(defaultCalls, stream === 'action' ? 0 : 1);
+  assert.equal(cutoffs, (repairBudget ? 0 : startsWithRead ? 2 : 1) + (retried ? 1 : 0) + (windowRetry ? 1 : 0));
+  assert.equal(defaultCalls, stream === 'action' || windowRetry ? 0 : 1);
   assert.equal(routes, 0);
-  assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' ? 'slow-model' : undefined);
-  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || repairBudget || rejected ? undefined : true);
+  assert.equal(result.executionRoutingTakeover.active?.modelId, stream === 'action' || windowRetry ? 'slow-model' : undefined);
+  assert.equal(result.executionRoutingTakeover.cutoffReturnAttempted, stream === 'action' || windowRetry || repairBudget || rejected ? undefined : true);
   assert.equal(result.executionRoutingTakeover.repairBudgetReturnAttempted, repairBudget || rejected ? true : undefined);
   if (repairBudget) assert.equal(result.usage.modelCalls, summaryRequired ? 12 : 11);
   if (lastCallAfterRejection) assert.equal(result.usage.modelCalls, outerCallBudget);
   const events = store.events(scope, 'run');
-  assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' ? 0 : 1);
-  if (!summaryRequired && stream !== 'action' && !rejected)
+  assert.equal(events.filter(event => event.kind === 'routing.return_activated').length, stream === 'action' || windowRetry ? 0 : 1);
+  // The request that reasoned past its window is repeated once, with a note that asks for the action.
+  assert.equal(events.filter(event => event.kind === 'routing.action_window_retry').length, retried || windowRetry ? 1 : 0);
+  if (windowRetry) assert.equal(events.some(event => event.kind === 'routing.return_requested'), false);
+  if (!summaryRequired && stream !== 'action' && !windowRetry && !rejected)
     assert.ok(events.some(event => event.kind === 'routing.return_activated' && event.payload.contextReused === true));
   if (rejected) assert.ok(events.some(event => event.kind === 'routing.return_activated'
     && event.payload.reason === 'recipient_request_rejected' && event.payload.contextReused === true));
   if (yieldsDuringStream) {
     const returned = events.find(event => event.kind === 'routing.return_requested');
     assert.equal(returned.payload.reason, 'first_action_window_exhausted');
-    assert.equal(returned.payload.remainingMs, narrowWindow ? 64_000 : 139_000);
+    assert.equal(returned.payload.remainingMs, narrowWindow ? 64_000 : retried ? 113_000 : 139_000);
     assert.equal(result.diagnostics.providerUsageIncomplete, true);
   }
 });

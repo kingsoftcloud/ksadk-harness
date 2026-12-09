@@ -28,7 +28,8 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn,
+  retryAfterActionWindow, routingActionWindowNote, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1576,12 +1577,23 @@ export class NativeKernel {
       } else if (code === 'routing_first_action_unavailable' && firstActionMs !== undefined && takeover && routing
         && abort.signal.aborted && error === abort.signal.reason && !signal.aborted) {
         raw = { code }; status = 'failed';
-        changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
-          continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
-          executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
-        facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
-          remainingMs: Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started))),
-          previousModelId: routing.modelId } });
+        // Nothing of the response was kept. While a request of the takeover remains and the time
+        // left holds a second window beside the time the original model needs after a return, the
+        // takeover model is asked once more for the action itself.
+        const remainingMs = Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started)));
+        const again = retryAfterActionWindow(snapshot, configuration, remainingMs);
+        if (again) {
+          changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+            diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+            executionRoutingTakeover: again, messages: [...snapshot.messages, routingActionWindowNote()] };
+          facts.push({ kind: 'routing.action_window_retry', payload: { remainingMs, previousModelId: routing.modelId } });
+        } else {
+          changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+            continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+            executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
+          facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
+            remainingMs, previousModelId: routing.modelId } });
+        }
       } else if (code === 'routing_summary_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };

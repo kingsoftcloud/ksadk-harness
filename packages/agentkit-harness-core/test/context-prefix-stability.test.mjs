@@ -244,6 +244,56 @@ test('a bounded request shows the receipt of the model’s own edit without the 
   validateContextMessages(plan.messages);
 });
 
+// The output of a check that the Host read from what the command retained. Nothing in it is a file.
+const outputRead = callId => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'read_command_output', arguments: { task_id: 'a'.repeat(64) } }] },
+  { role: 'tool', callId, name: 'read_command_output', toolOutcome: 'ok', content: '{"stdout":"failing tests"}' }];
+// An edit the takeover model made itself.
+const ownEdit = callId => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'edit_workspace_file', arguments: { path: 'evalbench/old.py', old_text: 'a', new_text: 'b' } }] },
+  { role: 'tool', callId, name: 'edit_workspace_file', toolOutcome: 'ok', content: '{"ok":true,"path":"evalbench/old.py"}' }];
+
+test('of the outputs of several failed checks a bounded request keeps only the newest, before it gives up what the model read', async () => {
+  // Each output describes the revision its check ran on. In a recorded parity round three older
+  // ones took a third of the request and pushed out the files the model had read for its repair.
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'takeover-failure-output-older': 900, 'takeover-failure-output-newer': 300,
+    'own-read': 500, check: 300 }, 2000, {}, 3200);
+  const plan = await planned(bounded([...snapshot.messages, ...outputRead('takeover-failure-output-older'),
+    ...outputRead('takeover-failure-output-newer'), ...failedCheck('check'), ...read('own-read', 'evalbench/model.py')]));
+  assert.equal(plan.admission.countedInputTokens, 1500);
+  assert.ok(!kept(plan, 'takeover-failure-output-older') && kept(plan, 'takeover-failure-output-newer')
+    && kept(plan, 'own-read') && kept(plan, 'check'));
+});
+
+test('a page of a file edited after the Host read it gives way before what the model read; the page of the failing file stays', async () => {
+  // The page shows a revision the workspace has left. The page of the file the failure points at
+  // now is what the next repair is made from, although the model edited that file after an earlier page.
+  const weights = { 'takeover-failure-source-old': 900, 'own-edit': 100, 'takeover-failure-source-new': 300, 'own-read': 500, check: 300 };
+  // The workspace no longer confirms the page of the file that was edited since.
+  const { snapshot, bounded, planned } = await retainedTakeover(weights, 2000, {}, 3200, ['evalbench/old.py']);
+  const plan = await planned(bounded([...snapshot.messages, ...read('takeover-failure-source-old', 'evalbench/old.py'),
+    ...ownEdit('own-edit'), ...read('takeover-failure-source-new', 'evalbench/new.py'), ...failedCheck('check'),
+    ...read('own-read', 'evalbench/model.py')]));
+  assert.equal(plan.admission.countedInputTokens, 1600);
+  assert.ok(!kept(plan, 'takeover-failure-source-old') && kept(plan, 'takeover-failure-source-new')
+    && kept(plan, 'own-read') && kept(plan, 'check'));
+
+  const failing = await retainedTakeover({ ...weights, 'takeover-failure-source-new': 900 }, 2000, {}, 3200, ['evalbench/old.py']);
+  const stays = await failing.planned(failing.bounded([...failing.snapshot.messages, ...read('takeover-failure-source-new', 'evalbench/old.py'),
+    ...ownEdit('own-edit'), ...failedCheck('check'), ...read('own-read', 'evalbench/model.py')]));
+  assert.equal(stays.admission.countedInputTokens, 1600);
+  assert.ok(kept(stays, 'takeover-failure-source-new') && !kept(stays, 'own-read') && kept(stays, 'check'));
+});
+
+test('a table of values gives way before a source file the model read before it', async () => {
+  // A table takes as much room as several source files and tells less about a repair.
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'own-source': 600, table: 900, other: 200, check: 600 }, 2000, {}, 3200);
+  const plan = await planned(bounded([...snapshot.messages, ...read('own-source', 'evalbench/model.py'), ...read('table', 'data/public.json'),
+    ...turn('other'), ...failedCheck('check')]));
+  assert.equal(plan.admission.countedInputTokens, 1600);
+  assert.ok(kept(plan, 'own-source') && kept(plan, 'check') && !kept(plan, 'table') && !kept(plan, 'other'));
+});
+
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the
 // model read goes after cut-off reads such as large data files, and the failed check and the source
 // the Host scheduled go after both.
@@ -266,9 +316,10 @@ const failedCheck = callId => [
     workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
 const kept = (plan, callId) => plan.messages.some(message => message.callId === callId);
 
-async function retainedTakeover(weights, maxInputTokens, overrides = {}, contextWindow = 2400) {
+async function retainedTakeover(weights, maxInputTokens, overrides = {}, contextWindow = 2400, unconfirmed = []) {
   const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' };
   const { config, snapshot } = fixture({ tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+    tool({ name: 'edit_workspace_file', readOnly: false, concurrentSafe: false }),
     tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'list_workspace_files', contextRole: 'workspace_list' }), tool()],
     contract: { objective: 'Repair the evaluator.', acceptance: [acceptance(verifier)] },
     hostVerification: { ...verifier, bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: ['run_command'], contextSourceId: null,
@@ -276,7 +327,7 @@ async function retainedTakeover(weights, maxInputTokens, overrides = {}, context
     contextPolicy: policy(overrides) });
   // The workspace confirms every earlier read except the one of the file that changed since.
   const counted = { countRequest: async messages => 400 + messages.reduce((total, message) => total + (weights[message.callId] ?? 0), 0),
-    countText: async text => Math.ceil(text.length / 4), confirmReadViews: async views => views.every(view => view.path !== 'evalbench/stale.py') };
+    countText: async text => Math.ceil(text.length / 4), confirmReadViews: async views => views.every(view => view.path !== 'evalbench/stale.py' && !unconfirmed.includes(view.path)) };
   const history = { prefixCount: snapshot.messages.length, prefixDigest: digest(snapshot.messages), contractDigest: digest(config.contract),
     tokenizerDigest: config.contextPolicy.tokenizerDigest,
     retainedRefs: snapshot.messages.map((message, index) => contextMessageRef(message, index, digest)), summary: 'Previous repair summary' };

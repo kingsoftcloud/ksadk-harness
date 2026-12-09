@@ -293,18 +293,18 @@ test('a table of values gives way before a source file the model read before it'
   assert.ok(kept(plan, 'own-source') && kept(plan, 'check') && !kept(plan, 'table') && !kept(plan, 'other'));
 });
 
-test('a table of values the takeover model read itself stays when the request must shrink; a file the Host supplied goes', async () => {
-  // On the parser checkpoint the model read the table its repair was made from, the next fit retired
-  // that read as a table of values, and the model read it again in each of its following requests.
+test('a table of values gives way first, also one the takeover model read itself; what the fit gave up is reported by name', async () => {
+  // Kept like a source file, the tables a model reads crowd out the source it read for its repair:
+  // in two recorded parity rounds the model read 39 and 45 times and changed nothing.
   const note = { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'reasoning_cutoff',
     workspaceRevision: revision, modifiedPaths: [], instruction: 'Continue.' }) };
-  const { snapshot, bounded, planned } = await retainedTakeover({ 'own-table': 900, other: 300, 'takeover-support-fixture': 900, check: 300 }, 2000, {}, 3200);
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'own-table': 900, other: 300, 'own-source': 900, check: 300 }, 2000, {}, 3200);
   const plan = await planned(bounded([...snapshot.messages, note, ...read('own-table', 'data/public.json'),
-    ...turn('other'), ...read('takeover-support-fixture', 'evalbench/scoring.py'), ...failedCheck('check')]));
+    ...turn('other'), ...read('own-source', 'evalbench/scoring.py'), ...failedCheck('check')]));
   assert.equal(plan.admission.countedInputTokens, 1600);
-  assert.ok(kept(plan, 'own-table') && kept(plan, 'check') && !kept(plan, 'other') && !kept(plan, 'takeover-support-fixture'));
+  assert.ok(!kept(plan, 'own-table') && kept(plan, 'own-source') && kept(plan, 'check') && !kept(plan, 'other'));
   // What the request gave up is reported by name, with what it counted before.
-  assert.deepEqual(plan.retirement, { held: 0, before: 2800, newly: [{ tool: 'read' }, { tool: 'read_workspace_file', path: 'evalbench/scoring.py', host: 'takeover-support' }] });
+  assert.deepEqual(plan.retirement, { held: 0, before: 2800, newly: [{ tool: 'read_workspace_file', path: 'data/public.json' }, { tool: 'read' }] });
 });
 
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the

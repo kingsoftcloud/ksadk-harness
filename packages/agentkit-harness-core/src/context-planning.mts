@@ -586,23 +586,19 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const showsCurrent = (group: number[]) => pathsOf(group).some(path => newest.get(path) === group[0]);
   // A table of values takes as much room as several source files and tells less about a repair.
-  // It gives way after the other history and before any source file, unless the takeover model read
-  // it itself: that is the table its next change is made from. On the parser checkpoint a table the
-  // model had just read was retired by the next fit, and the model spent three requests on reading it.
+  // It gives way after the other history and before any source file, a table the takeover model read
+  // for itself included. Kept like a source file, the tables a model reads on the parity checkpoint
+  // crowded out the source it had read: in two recorded rounds the model read 39 and 45 times and
+  // changed nothing.
   const table = /\.(?:jsonl?|csv|tsv)$/i;
   const isTable = (group: number[]) => { const paths = pathsOf(group); return paths.length > 0 && paths.every(path => table.test(path)); };
-  // The turns of the takeover model begin after the note that hands the task to it.
-  let handoff = -1;
-  for (const [index, message] of messages.entries()) if (message.kind === 'routing_handoff') handoff = index;
-  const own = (group: number[]) => handoff >= 0 && group[0]! > handoff
-    && !(messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-'));
   const current = source.filter(showsCurrent), related = support.filter(showsCurrent);
-  const data = [...related, ...current.filter(group => !own(group))].filter(isTable);
+  const data = [...related, ...current].filter(isTable);
   for (const start of latestEdited.values()) {
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current.filter(group => !isTable(group) || own(group)), support: related.filter(group => !isTable(group)), evidence, data };
+  return { source: current.filter(group => !isTable(group)), support: related.filter(group => !isTable(group)), evidence, data };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.

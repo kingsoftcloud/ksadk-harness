@@ -488,6 +488,21 @@ function completeSourceReads(group: number[], messages: Message[], definitions: 
   }
   return reads.length && reads.length === taken ? reads : null;
 }
+/** The receipt of an edit without the lines of its diff. A bounded request shows the model's own
+ * call right before the receipt, and that call carries the old and the new text: repeating them
+ * as a diff costs as much room as a file the model still needs for its next repair. */
+function editReceiptWithoutDiff(message: Message, call: Message | undefined): Message {
+  if (message.role !== 'tool' || message.name !== 'edit_workspace_file' || message.toolOutcome && message.toolOutcome !== 'ok'
+    || !call?.toolCalls?.some(item => item.callId === message.callId && typeof item.arguments?.new_text === 'string')) return message;
+  try {
+    const receipt: unknown = JSON.parse(message.content);
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return message;
+    const record = { ...(receipt as Record<string, unknown>) };
+    if (typeof record.diff !== 'string') return message;
+    delete record.diff;
+    return { ...message, content: canonical(record) };
+  } catch { return message; }
+}
 /** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
  * source files go after other observations, and only while the file still shows what was read:
  * a read older than a later edit or carried from another workspace revision counts only when the
@@ -1088,8 +1103,14 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const refs = refsOf(snapshot.messages, digest), continuity = contextContinuity(snapshot, config, policies);
   let planningMessages = snapshot.messages;
   const prunedGroups = new Set<number>();
-  const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) =>
-    withSummary(selected.map(index => copy(planningMessages[index]!)), summary, continuity, additions);
+  // The request of a bounded takeover does not repeat the diff of an edit whose call it shows.
+  const boundedView = Boolean(routing?.active?.limits) && !returningWithinRun(snapshot);
+  const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) => {
+    const chosen = new Set(selected);
+    return withSummary(selected.map(index => { const message = copy(planningMessages[index]!);
+      return boundedView ? editReceiptWithoutDiff(message, index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined) : message; }),
+    summary, continuity, additions);
+  };
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));
   let fits = canSend(counted);
   const admission: ContextAdmission = { sourceDigest: contextSourceDigest(snapshot, digest), toolsDigest: digest(tools),

@@ -208,12 +208,40 @@ test('files the Host supplied for the first request give way after other history
   assert.equal(fifth.admission.countedInputTokens, 1450);
   assert.ok(!kept(fifth, 'earlier') && !kept(fifth, 'other') && kept(fifth, 'takeover-support-fixture') && kept(fifth, 'check'));
 
+  // A file the Host supplied that the takeover model read again afterwards is an older copy too: it
+  // goes before another supplied file the model did not read again.
+  const reread = await retainedTakeover({ other: 600, 'takeover-support-a': 300, 'takeover-support-b': 300, 'own-later': 300,
+    'takeover-source-fixture': 200, check: 200 }, 2000, {}, 3200);
+  const rereadPlan = await reread.planned(reread.bounded([...reread.snapshot.messages, ...read('takeover-support-a', 'evalbench/model.py'),
+    ...read('takeover-support-b', 'evalbench/scoring.py'), ...turn('other'), ...source, ...failedCheck('check'),
+    ...read('own-later', 'evalbench/scoring.py')]));
+  // 2300 tokens do not fit; the older copy is what the exact fit gives up, and that is enough.
+  assert.equal(rereadPlan.admission.countedInputTokens, 2000);
+  assert.ok(kept(rereadPlan, 'takeover-support-a') && !kept(rereadPlan, 'takeover-support-b') && kept(rereadPlan, 'own-later')
+    && kept(rereadPlan, 'takeover-source-fixture') && kept(rereadPlan, 'check') && kept(rereadPlan, 'other'));
+
   // A supplied file the workspace no longer confirms is ordinary history: it goes before anything else.
   const stale = await retainedTakeover({ 'takeover-support-stale': 650, other: 600, check: 200, more: 300 }, 2000, {}, 3200);
   const sixth = await stale.planned(stale.bounded([...stale.snapshot.messages, ...read('takeover-support-stale', 'evalbench/stale.py'),
     ...turn('other'), ...failedCheck('check'), ...turn('more')]));
   assert.equal(sixth.admission.countedInputTokens, 1500);
   assert.ok(!kept(sixth, 'takeover-support-stale') && kept(sixth, 'other') && kept(sixth, 'check') && kept(sixth, 'more'));
+});
+
+test('a bounded request shows the receipt of the model’s own edit without the diff its own call already carries', async () => {
+  const own = await retainedTakeover({ 'own-edit': 200, 'own-write': 200 }, 2000);
+  const receiptOf = (callId, name, arguments_) => [
+    { role: 'assistant', content: '', toolCalls: [{ callId, name, arguments: arguments_ }] },
+    { role: 'tool', callId, name, toolOutcome: 'ok', content: canonical({ ok: true, path: 'evalbench/model.py',
+      diff: '@@ -1 +1 @@\n-return 4\n+return 5', diff_additions: 1, diff_deletions: 1, replacements: 1 }) }];
+  const plan = await own.planned(own.bounded([...own.snapshot.messages,
+    ...receiptOf('own-edit', 'edit_workspace_file', { path: 'evalbench/model.py', old_text: 'return 4', new_text: 'return 5' }),
+    ...receiptOf('own-write', 'write_workspace_file', { path: 'evalbench/model.py', content: 'def score():\n    return 5\n' })]));
+  const receipt = callId => JSON.parse(plan.messages.find(message => message.callId === callId).content);
+  assert.deepEqual(receipt('own-edit'), { ok: true, path: 'evalbench/model.py', diff_additions: 1, diff_deletions: 1, replacements: 1 });
+  // The lines of a file written whole are not in the call as a diff is: that receipt stays whole.
+  assert.equal(receipt('own-write').diff, '@@ -1 +1 @@\n-return 4\n+return 5');
+  validateContextMessages(plan.messages);
 });
 
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the

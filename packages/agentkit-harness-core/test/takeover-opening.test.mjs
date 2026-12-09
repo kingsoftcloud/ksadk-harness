@@ -320,11 +320,15 @@ test('the modules the file to repair imports are supplied before other files the
 test('the files the failure reports are supplied before the other files the Run read', async t => {
   // On the parity checkpoint the takeover model spent its first request on the traceback's own files
   // in every recorded round. The second traceback names a helper script of the tests and the module
-  // it calls; they follow the source, before a file the Run read more recently.
-  const { result, events } = await opening(t, { cut: true, support: [['later.txt', 'y'.repeat(3000)],
-    ['evalbench/scoring.py', 'def run():\n    assert False\n'], ['public-prefix-test.py', 'from evalbench.scoring import run\n']] });
-  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
-    ['smoke.test.cjs', 'later.txt', 'evalbench/scoring.py', 'public-prefix-test.py']);
+  // it calls; they follow the source, before a file the Run read more recently. Neither of them
+  // imports the other and the Run read that other file last: without the rule it would be the more
+  // related one.
+  const { result, effects } = await opening(t, { cut: true, support: [['public-prefix-test.py', 'import run\n'],
+    ['evalbench/scoring.py', 'def run():\n    assert False\n'], ['later.txt', 'y'.repeat(3000)]] });
+  // The reads run least related first.
+  assert.deepEqual(effects.filter(effect => effect.startsWith('read_workspace_file:')).slice(1, 5),
+    ['read_workspace_file:smoke.test.cjs', 'read_workspace_file:later.txt', 'read_workspace_file:public-prefix-test.py',
+      'read_workspace_file:evalbench/scoring.py']);
   assert.equal(result.outcome, 'verified');
 });
 

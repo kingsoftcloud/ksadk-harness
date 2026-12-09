@@ -165,6 +165,12 @@ const read = (callId, path, cut = false) => [
   { role: 'tool', name: 'read_workspace_file', callId, toolOutcome: 'ok', content: canonical({ ok: true, path,
     content: cut ? 'Part of ' + path : 'Source of ' + path, partial: cut, truncated: cut,
     read_range: cut ? { start: 1, end: 1 } : { start: 1, end: 2 }, total_lines: cut ? 9 : 2 }) }];
+// Whole files read in one batch with a listing of the directory.
+const listedWithRead = (callId, path) => [
+  { role: 'assistant', content: '', toolCalls: [{ callId: callId + '-read', name: 'read_workspace_file', arguments: { path } },
+    { callId: callId + '-list', name: 'list_workspace_files', arguments: {} }] },
+  ...read(callId + '-read', path).slice(1),
+  { role: 'tool', name: 'list_workspace_files', callId: callId + '-list', toolOutcome: 'ok', content: canonical({ entries: [] }) }];
 const failedCheck = callId => [
   { role: 'assistant', content: '', toolCalls: [{ callId, name: 'run_command', arguments: { command } }] },
   { role: 'tool', name: 'run_command', callId, toolOutcome: 'ok', content: canonical({ backend: 'sandbox/local_process', command,
@@ -175,7 +181,7 @@ const kept = (plan, callId) => plan.messages.some(message => message.callId === 
 async function retainedTakeover(weights, maxInputTokens) {
   const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' };
   const { config, snapshot } = fixture({ tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
-    tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool()],
+    tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'list_workspace_files', contextRole: 'workspace_list' }), tool()],
     contract: { objective: 'Repair the evaluator.', acceptance: [acceptance(verifier)] },
     hostVerification: { ...verifier, bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: ['run_command'], contextSourceId: null,
       workspaceReceiptDelivery: true, acceptanceCommand: command },
@@ -215,6 +221,13 @@ test('a bounded takeover retires cut-off reads before the source and the failed 
   const third = await scheduled.planned(scheduled.bounded([...scheduled.snapshot.messages,
     ...read('takeover-source-fixture', 'evalbench/model.py'), ...read('source-1', 'evalbench/scoring.py')]));
   assert.ok(kept(third, 'takeover-source-fixture') && !kept(third, 'source-1'));
+
+  // Whole files read together with a listing of their directory count as source, whatever comes after them.
+  const mixed = await retainedTakeover({ 'mixed-read': 150, 'mixed-list': 50, bulk: 300 }, 800);
+  const beside = await mixed.planned(mixed.bounded([...mixed.snapshot.messages, ...listedWithRead('mixed', 'evalbench/model.py'),
+    ...read('bulk', 'data/public_runtime.jsonl', true)]));
+  assert.equal(beside.admission.countedInputTokens, 600);
+  assert.ok(kept(beside, 'mixed-read') && kept(beside, 'mixed-list') && !kept(beside, 'bulk'));
 
   // A read whose file changed since is not kept as source, whatever was read beside it.
   const changed = await retainedTakeover({ stale: 150, 'source-1': 150, check: 100 }, 700);

@@ -2,7 +2,7 @@ import { balancedInputRecovery } from './balanced-input-recovery.mjs';
 import { isApprovalDenialReason } from './approval-outcome.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
-  ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage } from './contracts.mjs';
+  ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage, WorkspaceReadView } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
 import { directoryProgressQuote } from './directory-progress.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -462,6 +462,32 @@ function failedCheckReceipt(message: Message, call: NonNullable<Message['toolCal
       && observation.revision === revision;
   } catch { return false; }
 }
+/** The whole files a group read, as the engine journaled them: from the first line to the last and
+ * nothing cut off. A listing or a search beside the reads is allowed; a cut-off read is not. */
+function completeSourceReads(group: number[], messages: Message[], definitions: Map<string, ToolDefinition>):
+  WorkspaceReadView[] | null {
+  const calls = messages[group[0]!]!.toolCalls;
+  if (!calls?.length) return null;
+  const reads: WorkspaceReadView[] = [];
+  let taken = 0;
+  for (const index of group.slice(1)) {
+    const message = messages[index]!, call = calls.find(item => item.callId === message.callId);
+    if (message.role !== 'tool' || (message.toolOutcome ?? 'ok') !== 'ok') return null;
+    if (call?.name !== 'read_workspace_file') {
+      if (!definitions.get(call?.name ?? '')?.readOnly) return null;
+      continue;
+    }
+    taken++;
+    try {
+      const receipt = JSON.parse(message.content), content = receipt?.status === 'ok' ? receipt.content : receipt;
+      const range = content?.read_range;
+      if (content?.ok !== true || content.path !== call.arguments.path || typeof content.content !== 'string' || !content.content
+        || content.partial !== false || content.truncated !== false || !range || range.start !== 1 || range.end !== content.total_lines) return null;
+      reads.push({ path: content.path, content: content.content, lineNumbers: call.arguments.include_line_numbers !== false });
+    } catch { return null; }
+  }
+  return reads.length && reads.length === taken ? reads : null;
+}
 /** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
  * source files go after other observations, and only while the file still shows what was read:
  * a read older than a later edit or carried from another workspace revision counts only when the
@@ -494,16 +520,16 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   const carried = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
     || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
   for (const group of groups) {
-    const reads = sourceWorkingSetGroup(group.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
-    if (!reads?.length || reads.length !== group.length - 1) continue;
+    const reads = completeSourceReads(group, messages, definitions);
+    if (!reads) continue;
     const fresh = group[0]! > lastMutation && !group.some(index => carried.has(refs[index]!));
     if (fresh || confirmReadViews && await confirmReadViews(reads)) source.push(group);
   }
   // A read is kept for the file it shows: an older copy gives way to the newest one.
   const newest = new Map<string, number>();
-  for (const group of [...source].reverse()) for (const index of group.slice(1)) {
-    const call = messages[group[0]!]!.toolCalls!.find(item => item.callId === messages[index]!.callId);
-    if (call && !newest.has(pathOf(call))) newest.set(pathOf(call), group[0]!);
+  for (const group of [...source].reverse()) {
+    const paths = completeSourceReads(group, messages, definitions)!.map(read => read.path.replace(/^\.\//, ''));
+    for (const path of paths) if (!newest.has(path)) newest.set(path, group[0]!);
   }
   const current = source.filter(group => [...newest.values()].includes(group[0]!));
   for (const start of latestEdited.values()) {

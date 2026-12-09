@@ -40,13 +40,16 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   // The receipt preview of a long path may cut its start.
   const stdout = output ?? (edited ? '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)'
     : preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)');
-  // A preview that stops inside the path of the failing frame, and the output the command retained.
+  // The preview of a long output: its first characters, an ellipsis, its last ones. The first failure of
+  // the check lies in the part it leaves out, which is what the command retained.
   const taskId = 'a'.repeat(64);
   // The cursors of a retained output count bytes; the fixture keeps to ASCII so they equal characters.
-  const retained = 'FAILED the public shard runs (234.9ms)\nFAILED tests:\ntest at smoke.test.cjs:34:1\n'
+  const listed = Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field stream.value (12.3ms)\n').join('');
+  const retained = listed + 'FAILED tests:\ntest at smoke.test.cjs:34:1\n'
     + 'Error: File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n    return [by_id[example["id"]] for example in batch]\n'
-    + 'KeyError: \'public-support-geo\'\n';
-  const cutPreview = cut ? retained.slice(0, retained.indexOf('evaluate.py", line')) : null;
+    + 'KeyError: \'public-support-geo\'\n' + Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field other (0.3ms)\n').join('');
+  const cutPreview = cut ? retained.slice(0, 128) + '\n…\n' + retained.slice(-200) : null;
+  assert.ok(!cutPreview || !cutPreview.includes('File "'), 'The fixture keeps the failing frame outside the preview');
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
     status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
     evidenceRefs: ['check-' + revision] }];
@@ -100,9 +103,9 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       tools: { async execute({ call }) {
         effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
         if (call.name === 'read_command_output') {
-          assert.ok(cut && call.arguments.task_id === taskId && call.arguments.max_bytes === 4096);
-          // The read resumes where the frame of the preview begins, so nothing is missed and little is repeated.
-          assert.equal(call.arguments.stdout_cursor, cutPreview.lastIndexOf('File "'));
+          assert.ok(cut && call.arguments.task_id === taskId && call.arguments.max_bytes === 6000);
+          // The read starts at the first character the preview leaves out.
+          assert.equal(call.arguments.stdout_cursor, 128);
           return { status: 'ok', content: { ok: true, task_id: taskId, status: 'completed', exit_code: 1,
             stdout: retained.slice(call.arguments.stdout_cursor, call.arguments.stdout_cursor + call.arguments.max_bytes), stderr: '',
             stdout_cursor: call.arguments.stdout_cursor, stderr_cursor: 0, evidence_incomplete: false, output_may_be_truncated: true } };
@@ -223,9 +226,9 @@ test('a file the takeover model changed since the opening read is read again for
   assert.equal(result.outcome, 'verified');
 });
 
-test('a traceback that the preview of the failed check cuts inside its first frame is located from the retained output', async t => {
-  // The preview stops inside the path of the failing frame, so it names no line to repair. The rest
-  // of the output is read once from what the command retained, and the implementation is opened.
+test('a failure that the preview of the check leaves out is located from the retained output', async t => {
+  // The preview keeps the first characters of the output and its last ones. The traceback that
+  // names the failing line lies between them; that part is read once from what the command retained.
   const { result, effects } = await opening(t, { cut: true });
   assert.deepEqual(effects.slice(0, 4), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
     'read_workspace_file:evalbench/evaluate.py', 'edit_workspace_file:module.js']);

@@ -458,16 +458,19 @@ function outputBytes(text: string): number {
   return bytes;
 }
 
-/** The preview of a failed check can stop inside the frame of a traceback that names the failing
- * line. When the preview locates no file to repair, the rest of that output is read once from what
- * the command retained, so the failure is located from what the command wrote. */
+/** The preview of a long output keeps its first characters and its last ones. The first failure of
+ * a check, with the traceback that names the failing line, lies between them. When the preview
+ * locates nothing but the test that reports the failure, that part of the output is read once from
+ * what the command retained, so the failure is located from what the command wrote. */
 function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
   digest: (value: unknown) => string): CommitBatch | null {
   const active = snapshot.executionRoutingTakeover?.active;
   if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
     || policies.forRun(config).review.reviewPending(snapshot) || toolRoom(snapshot, config) <= 0
-    || !workspaceReceiptRepairPending(snapshot, config)
-    || failureLocatedPaths(snapshot, config).some(path => !testSourcePath(path))) return null;
+    || !workspaceReceiptRepairPending(snapshot, config)) return null;
+  // A file this Run edited, or an implementation the preview already names, needs no further output.
+  const chosen = failedRepairSourcePath(snapshot, config);
+  if (chosen && !testSourcePath(chosen)) return null;
   const command = workspaceAcceptanceCommand(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_command_output' && tool.readOnly);
@@ -475,18 +478,19 @@ function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfigurati
   for (let index = snapshot.messages.length - 1; index >= 0; index--) {
     const message = snapshot.messages[index]!;
     if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
-    let receipt: { command?: unknown; stdout?: unknown; task_id?: unknown; output_preview?: unknown } | null = null;
+    let receipt: { command?: unknown; stdout?: unknown; task_id?: unknown } | null = null;
     try { const raw = JSON.parse(message.content); receipt = raw?.status === 'ok' ? raw.content : raw; } catch { return null; }
-    if (receipt?.command !== command || !receipt.output_preview || typeof receipt.task_id !== 'string'
-      || typeof receipt.stdout !== 'string') return null;
+    // A preview that leaves text out marks the place: its first characters, a line with an ellipsis, its last ones.
+    const preview = typeof receipt?.stdout === 'string' ? receipt.stdout : '';
+    const cut = preview.indexOf('\n…\n');
+    if (receipt?.command !== command || cut < 0 || typeof receipt.task_id !== 'string') return null;
     const callId = 'takeover-failure-output-' + digest([snapshot.runId, snapshot.workspaceRevision, command]).slice(0, 24);
     if (snapshot.messages.some(item => item.toolCalls?.some(call => call.callId === callId))) return null;
     const properties = reader.parameters.properties;
     if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Object.hasOwn(properties, 'max_bytes')) return null;
-    // The read resumes where the last frame of the preview begins, or a little before its end.
-    const frame = receipt.stdout.lastIndexOf('File "');
-    const from = frame < 0 ? Math.max(0, outputBytes(receipt.stdout) - 256) : outputBytes(receipt.stdout.slice(0, frame));
-    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 4096,
+    // The read starts at the first character the preview leaves out, where the first failure begins.
+    const from = outputBytes(preview.slice(0, cut));
+    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 6000,
       ...(Object.hasOwn(properties, 'stderr_cursor') ? { stderr_cursor: 0 } : {}) } };
     if (toolInputRejection(reader, call)) return null;
     return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,

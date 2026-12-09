@@ -338,15 +338,17 @@ function takeoverOpening(snapshot: RunSnapshot, config: RunConfiguration): boole
     && workspaceAcceptanceCommand(snapshot, config) !== null;
 }
 
-/** Workspace files that the output of the failed check locates as `path:line`. A path below the
- * command directory of the task is reduced to its workspace-relative part. */
+/** Workspace files that the output of the failed check locates. A JavaScript stack names them as
+ * `path:line`, a Python traceback as `File "<path>", line <n>`. The frames of a traceback come
+ * first, the failing line before its callers. A path below the task directory is reduced to its
+ * workspace-relative part. Frames of libraries elsewhere are left out when the traceback also
+ * names a file of the task. */
 function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
   const command = workspaceAcceptanceCommand(snapshot, config);
   const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
   const paths: string[] = [];
-  const add = (text: unknown) => {
-    if (typeof text !== 'string') return;
-    for (const match of text.slice(0, 30_000).matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
+  const locate = (text: string) => {
+    for (const match of text.matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
       const parts = match[1]!.split('/');
       let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
       // The longest run of segments that ends the task directory leaves the exact workspace path. A
@@ -358,6 +360,15 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
       }
       if (path && !paths.includes(path)) paths.push(path);
     }
+  };
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    const frames = [...text.slice(0, 60_000).matchAll(/File\s+"([^"\n]+)",\s+line\s+(\d{1,7})/g)];
+    // A frame of a library outside the task directory is not a file of this workspace.
+    const task = root.replace(/\/$/, '') + '/';
+    const inTask = frames.filter(frame => !root || !frame[1]!.startsWith('/') || frame[1]!.startsWith(task));
+    for (const frame of (inTask.length ? inTask : frames).reverse()) locate(frame[1] + ':' + frame[2]);
+    locate(text.slice(0, 30_000));
   };
   for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
   for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
@@ -371,9 +382,15 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
   return paths;
 }
 
+/** A file that states or checks the expected behaviour of the task, as a test does. */
+function testSourcePath(path: string): boolean {
+  return /(?:^|\/)(?:test_[^/]*|[^/]*\.(?:test|spec)\.[A-Za-z0-9]+|[^/]*_test\.[A-Za-z0-9]+|smoke[^/]*)$/i.test(path);
+}
+
 /** The source a repair of the current revision needs: a file this Run edited that the failed
  * check locates, else the file of its latest committed edit. A Run that has not edited yet is
- * pointed at the file its failed check locates. Evidence alone never widens the choice. */
+ * pointed at the implementation the failed check names, before the test that reports it.
+ * Evidence alone never widens the choice. */
 function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   for (const check of snapshot.verification?.checks ?? []) {
     if (check.status !== 'failed' || typeof check.safeSummary !== 'string') continue;
@@ -387,7 +404,20 @@ function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration)
     const call = snapshot.messages[index - 1]!.toolCalls?.find(item => item.callId === receipt.callId);
     if (call && workspaceFileMutation(call.name) && namedRepairTarget(snapshot, call.arguments?.path)) return call.arguments.path;
   }
-  return failureLocatedPaths(snapshot, config)[0];
+  const located = failureLocatedPaths(snapshot, config);
+  return located.find(path => !testSourcePath(path)) ?? located[0];
+}
+
+/** The opening read of the active takeover shows this file, and nothing has changed the file
+ * since. Reading it a second time would only take room from the bounded request. */
+function openingSourceShows(snapshot: RunSnapshot, path: string, digest: (value: unknown) => string): boolean {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (!active?.compactionDigest || snapshot.context.takeoverSourceRead !== active.compactionDigest) return false;
+  const callId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+  const index = snapshot.messages.findIndex(message => message.role === 'tool' && !message.history && message.callId === callId);
+  if (index < 0 || snapshot.messages[index]!.toolOutcome && snapshot.messages[index]!.toolOutcome !== 'ok') return false;
+  return !snapshot.messages.slice(index + 1).some(message => message.role === 'assistant' && !message.history
+    && message.toolCalls?.some(call => workspaceFileMutation(call.name) && call.arguments?.path === path));
 }
 
 /** Once per failed revision, read the related source for the takeover model before it repairs. */
@@ -403,6 +433,7 @@ function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfigurati
   // A streak of failed commands keeps the model's calls refused. It does not stop the host from
   // reading, once, the source of the failure those commands reported.
   if (!path || !reader || toolErrorStreakExhausted(snapshot) && snapshot.toolErrorStreak?.action?.name === reader.name) return null;
+  if (openingSourceShows(snapshot, path, digest)) return null;
   const callId = 'takeover-failure-source-' + digest([snapshot.runId, snapshot.goalRevision, snapshot.workspaceRevision, path]).slice(0, 24);
   if (snapshot.context.takeoverFailureSource === callId
     || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;

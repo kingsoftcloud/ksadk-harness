@@ -172,7 +172,7 @@ export function routingHandoffNote(blocker: string, handoff: { workspaceRevision
     ...(returning ? {} : { workspaceRevision, modifiedPaths }),
     instruction: returning
       ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
-      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: change the related source with the edit tools, then the host checks the new revision. Read another file only when the fix cannot be written without it. Do not repeat a completed read or effect unless the workspace changed.' }) };
+      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools; the host checks the new revision. Read only what the cause requires. Do not repeat a completed read or effect unless the workspace changed.' }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

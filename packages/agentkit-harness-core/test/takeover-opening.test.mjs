@@ -12,10 +12,11 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
-async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
+async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1 }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
-      evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command },
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
+      ...(edited ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
       streaming: true, streamTimeoutPolicy: 'idle/v1' },
@@ -34,7 +35,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
   });
   // The receipt preview of a long path may cut its start.
-  const stdout = preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)';
+  const stdout = output ?? (edited ? '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)'
+    : preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)');
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
     status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
     evidenceRefs: ['check-' + revision] }];
@@ -45,6 +47,7 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
     compactionDigest: 'handoff', receiptKeys: [] };
   const start = { ...snapshot, activeElapsedMs: 200_000, phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: checkedBefore ? 'v1' : null, workspaceObservationStatus: 'captured',
+    ...(edited ? { workspaceModifiedPaths: ['module.js'] } : {}),
     usage: { ...snapshot.usage, modelCalls: 11 },
     executionRoutingTakeover: { evaluated: 'earlier-failure', active },
     ...(checkedBefore ? {
@@ -93,12 +96,12 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview }) {
         assert.equal(call.arguments.command, command);
         const revision = 'v' + (1 + edits);
         checked.push(revision);
-        return { status: 'ok', content: { command, exit_code: revision === 'v2' ? 0 : 1, backend: 'sandbox/local_process',
+        return { status: 'ok', content: { command, exit_code: revision === 'v' + (1 + passAfter) ? 0 : 1, backend: 'sandbox/local_process',
           evidence_incomplete: false, stdout } };
       } },
       verification: { async verify(request) {
         const revision = 'v' + (1 + edits);
-        const status = !checked.includes(revision) ? 'not_run' : revision === 'v2' ? 'passed' : 'failed';
+        const status = !checked.includes(revision) ? 'not_run' : revision === 'v' + (1 + passAfter) ? 'passed' : 'failed';
         return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
           checks: checks(status, revision) });
       } },
@@ -146,8 +149,8 @@ test('the note of a takeover states the revision it continues on and the opening
   assert.deepEqual(Object.keys(JSON.parse(takeover.content)), ['blocker', 'instruction', 'modifiedPaths', 'type', 'workspaceRevision']);
   assert.match(takeover.content, /"modifiedPaths":\["evalbench\/evaluate.py"\]/);
   assert.match(takeover.content, /"workspaceRevision":"v1"/);
-  assert.match(takeover.content, /Start from that failure: change the related source with the edit tools/);
-  assert.match(takeover.content, /Read another file only when the fix cannot be written without it/);
+  assert.match(takeover.content, /Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools/);
+  assert.match(takeover.content, /Read only what the cause requires/);
   // A return to the original model keeps the instruction that model already follows.
   const returned = routingHandoffNote('repair_budget_exhausted', { workspaceRevision: 'v1', modifiedPaths: [], returning: true });
   assert.equal(JSON.parse(returned.content).workspaceRevision, undefined);
@@ -166,4 +169,37 @@ test('a failure that names its file by a path whose start the receipt preview cu
   // The preview kept "…ea-dec06/bench/task/app/smoke.test.cjs:167" of a path below the task directory.
   const { effects } = await opening(t, { preview: '✖ test_eval_parity failed\n    at ea-dec06/bench/task/app/smoke.test.cjs:167:18)' });
   assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);
+});
+
+test('a failure reported as a Python traceback locates the implementation before the test that reports it', async t => {
+  // The stack of the test names the test file only; the traceback names the line that raised.
+  const { effects, requests } = await opening(t, { output: '✖ the public shard runs (234.9ms)\nError: File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n'
+    + '    return [by_id[example["id"]] for example in batch]\nKeyError: \'public-support-geo\'\n    at /tasks/app/smoke.test.cjs:35:18)' });
+  assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_workspace_file:evalbench/evaluate.py', 'edit_workspace_file:module.js']);
+  assert.ok(requests[0].messages.some(message => message.role === 'tool' && message.callId?.startsWith('takeover-failure-source-')));
+});
+
+test('a frame of a library outside the task directory does not become the failure source', async t => {
+  const { effects } = await opening(t, { output: 'Error: File "/usr/lib/python3.11/json/decoder.py", line 337, in decode\n    obj, end = self.scan_once(s, idx)\n'
+    + '  File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n    return [by_id[example["id"]] for example in batch]\n'
+    + 'KeyError: \'public-support-geo\'\n    at /tasks/app/smoke.test.cjs:35:18)' });
+  assert.equal(effects[1], 'read_workspace_file:evalbench/evaluate.py');
+});
+
+test('the opening does not read a second time the file its opening read already shows', async t => {
+  // The Run edited module.js and the failed check names it. The source read of the handover shows
+  // that revision of the file; reading it once more would only take room from the bounded request.
+  const { result, effects, requests } = await opening(t, { edited: true });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(requests[0].messages.filter(message => message.role === 'tool' && String(message.content).includes('def score')).length, 1);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a file the takeover model changed since the opening read is read again for the new failure', async t => {
+  // The first patch of the takeover model leaves the check failing on a new revision. That revision
+  // of the file is shown once; the page of the revision before it is not repeated beside it.
+  const { result, effects } = await opening(t, { edited: true, passAfter: 2 });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js',
+    'run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(result.outcome, 'verified');
 });

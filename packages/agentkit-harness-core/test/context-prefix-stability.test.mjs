@@ -243,5 +243,13 @@ test('a bounded takeover retires cut-off reads before the source and the failed 
   assert.equal(fourth.admission.countedInputTokens, 700);
   assert.ok(!kept(fourth, 'older') && kept(fourth, 'newer') && kept(fourth, 'other'));
   validateContextMessages(fourth.messages);
+
+  // A file the Host showed twice is evidence once: the older copy gives way before what the model read itself.
+  const twice = await retainedTakeover({ 'takeover-source-fixture': 150, 'takeover-failure-source-fixture': 150, own: 150 }, 800);
+  const sixth = await twice.planned(twice.bounded([...twice.snapshot.messages, ...read('takeover-source-fixture', 'evalbench/model.py'),
+    ...read('takeover-failure-source-fixture', 'evalbench/model.py'), ...read('own', 'evalbench/scoring.py')]));
+  assert.equal(sixth.admission.countedInputTokens, 700);
+  assert.ok(!kept(sixth, 'takeover-source-fixture') && kept(sixth, 'takeover-failure-source-fixture') && kept(sixth, 'own'));
+  validateContextMessages(sixth.messages);
   assert.equal(start > 0, true);
 });

@@ -503,16 +503,28 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
   const command = workspaceAcceptanceCommand(snapshot, config);
   const source: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
+  // The source the Host supplied for the repair. A file it shows twice, read whole both times, is
+  // evidence once: the older copy gives way before anything the model read itself.
+  const supplied: number[][] = [], shown = new Map<string, number>();
+  const key = (reads: WorkspaceReadView[]) => reads.map(read => JSON.stringify([read.path, read.lineNumbers, read.content])).join();
   for (const group of groups) {
     const calls = messages[group[0]!]!.toolCalls;
     if (!calls?.length) continue;
-    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId))) evidence.push(group);
+    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId))) supplied.push(group);
     for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
     if (command && group.slice(1).some(index => failedCheckReceipt(messages[index]!,
       calls.find(call => call.callId === messages[index]!.callId), command, snapshot.workspaceRevision))) evidence.push(group);
   }
+  for (const group of [...supplied].reverse()) {
+    const reads = completeSourceReads(group, messages, definitions);
+    if (reads && !shown.has(key(reads))) shown.set(key(reads), group[0]!);
+  }
+  for (const group of supplied) {
+    const reads = completeSourceReads(group, messages, definitions);
+    if (!reads || shown.get(key(reads)) === group[0]) evidence.push(group);
+  }
   let lastMutation = -1;
-  const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
   for (const index of indexes) for (const call of messages[index]!.toolCalls ?? []) {
     const definition = definitions.get(call.name);
     if (!definition || !definition.readOnly && definition.contextRole !== 'task_planning') lastMutation = index;

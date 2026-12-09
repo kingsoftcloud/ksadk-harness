@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonical, contextMessageRef, planNativeContext, validateContextMessages } from '../dist/index.mjs';
-import { digest, fixture, tool } from './fixtures.mjs';
+import { acceptance, digest, fixture, tool } from './fixtures.mjs';
 
 // A provider serves a request from its prompt cache up to the first message that
 // differs from the request before it. Two switches keep that leading part unchanged
@@ -154,4 +154,81 @@ test('without the switch each overflowing request retires only what it needs, wh
   assert.ok(!second.messages.some(message => message.callId === 'older'));
   assert.equal(JSON.stringify(second.messages.slice(0, first.messages.length)) === JSON.stringify(first.messages), false);
   assert.equal(second.state.history.retiredGroups, undefined);
+});
+
+// A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the
+// model read goes after cut-off reads such as large data files, and the failed check and the source
+// the Host scheduled go after both.
+const command = 'node --test smoke.test.cjs', revision = 'sha256:' + 'b'.repeat(64);
+const read = (callId, path, cut = false) => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'read_workspace_file', arguments: { path } }] },
+  { role: 'tool', name: 'read_workspace_file', callId, toolOutcome: 'ok', content: canonical({ ok: true, path,
+    content: cut ? 'Part of ' + path : 'Source of ' + path, partial: cut, truncated: cut,
+    read_range: cut ? { start: 1, end: 1 } : { start: 1, end: 2 }, total_lines: cut ? 9 : 2 }) }];
+const failedCheck = callId => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'run_command', arguments: { command } }] },
+  { role: 'tool', name: 'run_command', callId, toolOutcome: 'ok', content: canonical({ backend: 'sandbox/local_process', command,
+    status: 'failed', exit_code: 1, evidence_incomplete: false, stdout: '1 failing',
+    workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
+const kept = (plan, callId) => plan.messages.some(message => message.callId === callId);
+
+async function retainedTakeover(weights, maxInputTokens) {
+  const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' };
+  const { config, snapshot } = fixture({ tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
+    tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool()],
+    contract: { objective: 'Repair the evaluator.', acceptance: [acceptance(verifier)] },
+    hostVerification: { ...verifier, bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: ['run_command'], contextSourceId: null,
+      workspaceReceiptDelivery: true, acceptanceCommand: command },
+    contextPolicy: policy() });
+  // The workspace confirms every earlier read except the one of the file that changed since.
+  const counted = { countRequest: async messages => 400 + messages.reduce((total, message) => total + (weights[message.callId] ?? 0), 0),
+    countText: async text => Math.ceil(text.length / 4), confirmReadViews: async views => views.every(view => view.path !== 'evalbench/stale.py') };
+  const history = { prefixCount: snapshot.messages.length, prefixDigest: digest(snapshot.messages), contractDigest: digest(config.contract),
+    tokenizerDigest: config.contextPolicy.tokenizerDigest,
+    retainedRefs: snapshot.messages.map((message, index) => contextMessageRef(message, index, digest)), summary: 'Previous repair summary' };
+  const bounded = messages => ({ ...snapshot, phase: 'preparing_context', messages, workspaceRevision: revision,
+    contextState: { history, compaction: null, compactions: 1, compactionsWithoutProgress: 1, progressDigest: null, lastModelCall: 3 },
+    executionRoutingTakeover: { evaluated: 'trial', active: { modelId: 'candidate', profileId: 'trial', budgetRunId: snapshot.runId,
+      limits: { contextWindow: 2400, maxInputTokens, maxOutputTokens: 128, maxModelCalls: 6 }, compactionDigest: 'handoff', receiptKeys: [] } } });
+  return { snapshot, bounded, planned: state => planNativeContext(state, config, config.tools, counted, digest, false, true) };
+}
+
+test('a bounded takeover retires cut-off reads before the source and the failed check the model still needs', async () => {
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'bulk-1': 300, 'source-1': 150, 'bulk-2': 300, check: 100, latest: 100 }, 1000);
+  const start = snapshot.messages.length;
+  const first = await planned(bounded([...snapshot.messages, ...read('bulk-1', 'data/public_runtime.jsonl', true),
+    ...read('source-1', 'evalbench/model.py'), ...read('bulk-2', 'model/weights.json', true), ...failedCheck('check'),
+    ...read('latest', 'evalbench/spans.py')]));
+  assert.equal(first.reason, 'context_retained_history_fitted');
+  // The oldest-first order would retire the cut-off read and the source beside it; 900 tokens would remain.
+  assert.equal(first.admission.countedInputTokens, 750);
+  for (const callId of ['source-1', 'check', 'latest']) assert.ok(kept(first, callId), callId);
+  assert.ok(!kept(first, 'bulk-1') && !kept(first, 'bulk-2'));
+  validateContextMessages(first.messages);
+
+  // Whole source reads give way before the failed check and the source the Host scheduled for the repair.
+  const older = await retainedTakeover({ check: 100, 'source-1': 150 }, 600);
+  const second = await older.planned(older.bounded([...older.snapshot.messages, ...failedCheck('check'), ...read('source-1', 'evalbench/model.py')]));
+  assert.equal(second.admission.countedInputTokens, 500);
+  assert.ok(kept(second, 'check') && !kept(second, 'source-1'));
+  const scheduled = await retainedTakeover({ 'takeover-source-fixture': 100, 'source-1': 150 }, 600);
+  const third = await scheduled.planned(scheduled.bounded([...scheduled.snapshot.messages,
+    ...read('takeover-source-fixture', 'evalbench/model.py'), ...read('source-1', 'evalbench/scoring.py')]));
+  assert.ok(kept(third, 'takeover-source-fixture') && !kept(third, 'source-1'));
+
+  // A read whose file changed since is not kept as source, whatever was read beside it.
+  const changed = await retainedTakeover({ stale: 150, 'source-1': 150, check: 100 }, 700);
+  const fifth = await changed.planned(changed.bounded([...changed.snapshot.messages, ...read('stale', 'evalbench/stale.py'),
+    ...read('source-1', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(fifth.admission.countedInputTokens, 650);
+  assert.ok(!kept(fifth, 'stale') && kept(fifth, 'source-1') && kept(fifth, 'check'));
+
+  // A file read again makes the earlier copy of it unnecessary, not the other files read with it.
+  const again = await retainedTakeover({ older: 150, newer: 150, other: 150 }, 800);
+  const fourth = await again.planned(again.bounded([...again.snapshot.messages, ...read('older', 'evalbench/model.py'),
+    ...read('newer', 'evalbench/model.py'), ...read('other', 'evalbench/scoring.py')]));
+  assert.equal(fourth.admission.countedInputTokens, 700);
+  assert.ok(!kept(fourth, 'older') && kept(fourth, 'newer') && kept(fourth, 'other'));
+  validateContextMessages(fourth.messages);
+  assert.equal(start > 0, true);
 });

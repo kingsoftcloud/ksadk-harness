@@ -450,20 +450,86 @@ function mandatoryIndexes(snapshot: RunSnapshot, groups: number[][], config: Run
 function boundedHistoryHeadroom(inputCeiling: number): number {
   return Math.floor(inputCeiling / 4);
 }
+/** A run of the declared check that failed on the revision in front of the model. */
+function failedCheckReceipt(message: Message, call: NonNullable<Message['toolCalls']>[number] | undefined, command: string,
+  revision: string | null): boolean {
+  if (message.role !== 'tool' || message.name !== 'run_command' || (message.toolOutcome ?? 'ok') !== 'ok' || !revision) return false;
+  if (call?.name !== 'run_command' || call.arguments.command !== command || call.arguments.background || call.arguments.env) return false;
+  try {
+    const output = JSON.parse(message.content), observation = output?.workspace_observation;
+    return output?.command === command && output.exit_code > 0 && output.status === 'failed' && output.evidence_incomplete === false
+      && observation?.contract === 'agentkit.workspace-change-observation/v1' && observation.status === 'captured'
+      && observation.revision === revision;
+  } catch { return false; }
+}
+/** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
+ * source files go after other observations, and only while the file still shows what was read:
+ * a read older than a later edit or carried from another workspace revision counts only when the
+ * workspace confirms it. The source the Host scheduled for the repair, the latest read of each
+ * file this Run edited and the receipt of the failed check go after both. */
+async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
+  refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
+  Promise<{ source: number[][]; evidence: number[][] }> {
+  const route = snapshot.executionRoutingTakeover;
+  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], evidence: [] };
+  const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
+    typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
+  const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const source: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  for (const group of groups) {
+    const calls = messages[group[0]!]!.toolCalls;
+    if (!calls?.length) continue;
+    if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId))) evidence.push(group);
+    for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
+    if (command && group.slice(1).some(index => failedCheckReceipt(messages[index]!,
+      calls.find(call => call.callId === messages[index]!.callId), command, snapshot.workspaceRevision))) evidence.push(group);
+  }
+  let lastMutation = -1;
+  const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
+  for (const index of indexes) for (const call of messages[index]!.toolCalls ?? []) {
+    const definition = definitions.get(call.name);
+    if (!definition || !definition.readOnly && definition.contextRole !== 'task_planning') lastMutation = index;
+  }
+  const carried = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
+    || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
+  for (const group of groups) {
+    const reads = sourceWorkingSetGroup(group.map(index => messages[index]!), config.tools, snapshot.artifactRefs)?.completeReads;
+    if (!reads?.length || reads.length !== group.length - 1) continue;
+    const fresh = group[0]! > lastMutation && !group.some(index => carried.has(refs[index]!));
+    if (fresh || confirmReadViews && await confirmReadViews(reads)) source.push(group);
+  }
+  // A read is kept for the file it shows: an older copy gives way to the newest one.
+  const newest = new Map<string, number>();
+  for (const group of [...source].reverse()) for (const index of group.slice(1)) {
+    const call = messages[group[0]!]!.toolCalls!.find(item => item.callId === messages[index]!.callId);
+    if (call && !newest.has(pathOf(call))) newest.set(pathOf(call), group[0]!);
+  }
+  const current = source.filter(group => [...newest.values()].includes(group[0]!));
+  for (const start of latestEdited.values()) {
+    const group = groups.find(item => item[0] === start);
+    if (group && !evidence.includes(group)) evidence.push(group);
+  }
+  return { source: current, evidence };
+}
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = []): Promise<number[] | null> {
+  workingSet: number[][] = [], tiers?: { source: number[][]; evidence: number[][] }): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
     return kind === 'verification_feedback' || kind === 'verification_observation';
   });
   const useful = new Set(workingSet.map(group => group[0]));
+  // The working set and complete source reads are retired after other observations; the evidence of
+  // a takeover's repair is retired after both. A stable sort keeps each class in journal order.
+  const kept = new Set([...(tiers?.source ?? []), ...workingSet].map(group => group[0]));
+  const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
-  const ordered = [...optional.filter(group => !useful.has(group[0])), ...optional.filter(group => useful.has(group[0]))];
+  const ordered = [...optional].sort((a, b) => (last.has(a[0]!) ? 2 : kept.has(a[0]!) ? 1 : 0) - (last.has(b[0]!) ? 2 : kept.has(b[0]!) ? 1 : 0));
   let best: number[] | null = null, low = 1, high = ordered.length;
   while (low <= high) {
     const count = Math.floor((low + high) / 2);
@@ -797,6 +863,15 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   inputBudget: { request?: number; compaction?: number } = {}): Promise<ContextPlanningResult> {
   const policy = config.contextPolicy;
   invariant(policy, 'context_policy_missing');
+  // The workspace confirms each read view once per planning pass, whoever asks for it.
+  const confirmations = new Map<string, Promise<boolean>>();
+  const confirmReadViews = counters.confirmReadViews
+    ? (views: Parameters<NonNullable<ContextCounters['confirmReadViews']>>[0]) => {
+      const key = canonical(views);
+      let confirmed = confirmations.get(key);
+      if (!confirmed) confirmations.set(key, confirmed = counters.confirmReadViews!(views));
+      return confirmed;
+    } : undefined;
   const adaptiveOutput = policy.taskOutputBudget === 'remaining-context/v1';
   const { maxOutputTokens, contextWindow } = config.profile;
   // The planner's reserve remains bounded even when a model advertises a
@@ -1026,7 +1101,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   }
   const workingSet = forceCompaction && !preserveHandoffReads ? []
     : await workingSetGroups(snapshot, state, config, groups, indexes, refs,
-      retainScopedSupport ? counters.confirmReadViews : undefined);
+      retainScopedSupport ? confirmReadViews : undefined);
   const firstRecoveryView = recoveryViewPending(snapshot, config);
   const repairPath = config.hostVerification?.workspaceScopePath;
   const fields = config.outputRecoveryPolicy === 'response-boundary/v9' && tools.length === 1 && tools[0]?.name === 'edit_workspace_file'
@@ -1067,7 +1142,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     : (contextWindow - outputReserve) * policy.triggerRatio);
   const idleElapsedMs = toolPruningIdleElapsed(snapshot.messages, policy.pruneIdleThresholdMinutes, counters.nowMs);
   if (policy.enabled && policy.pruneToolResults && !forceCompaction && (idleElapsedMs !== undefined || counted >= pruningThreshold)) {
-    const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat()]);
+    const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat(),
+      ...(await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, state.history, confirmReadViews)).evidence.flat()]);
     const projected = projectOldToolResults(snapshot.messages, refs, groups, config.tools, protectedIndexes,
       policy.pruneKeepRecentBatches ?? 5, digest);
     if (projected.clearedIndexes.length) {
@@ -1100,6 +1176,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     : result('blocked', 'context_compaction_disabled');
   if (!forceCompaction && !fits && state.history && Number.isFinite(inputCeiling)) {
     const history = state.history;
+    const tiers = await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, history, confirmReadViews);
     const countView = async (selected: number[]) => checkedCount(await counters.countRequest(view(selected),
       copy(tools), 'task', config.profile.maxOutputTokens));
     // The exact fit retires only what the current request needs. On the next model
@@ -1107,7 +1184,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     // cannot serve it from its prompt cache.
     const exact = async () => {
       const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
-        async selected => canSend(await countView(selected)), snapshot.messages.length, workingSet);
+        async selected => canSend(await countView(selected)), snapshot.messages.length, workingSet, tiers);
       return selected && { selected, counted: await countView(selected), newlyRetired: [] as number[] };
     };
     // A retirement holds for the rest of the bounded phase. A new one is made only
@@ -1124,10 +1201,10 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       // The latest group is never retired for room alone: its result is what the model acts on next.
       const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
         async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
-        snapshot.messages.length, useful);
+        snapshot.messages.length, useful, tiers);
       // The exact fit remains the fallback when the working size cannot be reached.
       return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
-        async selected => canSend(await countView(selected)), snapshot.messages.length, useful));
+        async selected => canSend(await countView(selected)), snapshot.messages.length, useful, tiers));
     };
     const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' ? await held() ?? await exact() : await exact();
     if (fitted) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
+import { canonical, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { routingHandoffNote } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -12,7 +12,8 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
-async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut }) {
+async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, modelReads = 0, calls = 18, refusedTool,
+  support = [] }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -38,6 +39,14 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         stdout_cursor: { type: 'integer' }, stderr_cursor: { type: 'integer' }, max_bytes: { type: 'integer' } }, required: ['task_id'] } })],
   });
   // The receipt preview of a long path may cut its start.
+  // Files the source model read whole before the handover; the workspace holds their current text.
+  const pages = { 'smoke.test.cjs': source.smoke, 'module.js': source.module };
+  for (const [path, content] of support) pages[path] = content;
+  const earlier = support.length ? [{ role: 'assistant', content: '', toolCalls: support.map(([path], index) =>
+    ({ callId: 'earlier-read-' + index, name: 'read_workspace_file', arguments: { path } })) },
+  ...support.map(([path, , state], index) => ({ role: 'tool', callId: 'earlier-read-' + index, name: 'read_workspace_file', toolOutcome: 'ok',
+    content: canonical({ ok: true, path, content: 'Earlier ' + pages[path], partial: state === 'cut', truncated: state === 'cut',
+      read_range: { start: 1, end: 1 }, total_lines: state === 'cut' ? 9 : 1 }) }))] : [];
   const stdout = output ?? (edited ? '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)'
     : preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)');
   // The preview of a long output: its first characters, an ellipsis, its last ones. The first failure of
@@ -59,13 +68,14 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
     evidenceRefs: ['check-' + revision] }];
   const active = { modelId: 'glm-5.4', profileId: 'route', budgetRunId: snapshot.runId, startedModelCalls: 11,
     startingWorkspaceRevision: 'v1',
-    limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 18, maxRepairModelCalls: 2,
+    limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: calls, maxRepairModelCalls: 2,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'handoff', receiptKeys: [] };
   const start = { ...snapshot, activeElapsedMs: 200_000, phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: checkedBefore ? 'v1' : null, workspaceObservationStatus: 'captured',
     ...(edited ? { workspaceModifiedPaths: ['module.js'] } : {}),
     usage: { ...snapshot.usage, modelCalls: 11 },
+    ...(earlier.length ? { messages: [...snapshot.messages, ...earlier] } : {}),
     executionRoutingTakeover: { evaluated: 'earlier-failure', active },
     ...(checkedBefore ? {
       messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-check', name: 'run_command', arguments: { command } }] },
@@ -99,10 +109,16 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         clock += 5_000;
         if (!request.routingModel) return { kind: 'final_candidate', text: 'Done', toolCalls: [], usage: emptyUsage() };
         // The takeover model repairs from the opening material without a read of its own.
-        requests.push({ tools: request.tools.map(item => item.name), messages: request.messages });
+        requests.push({ tools: request.tools.map(item => item.name), messages: request.messages, toolChoice: request.toolChoice });
         routingCalls++;
+        // A call of a tool the bounded request does not offer is refused and changes nothing.
+        if (refusedTool && routingCalls === 2) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+          toolCalls: [{ name: 'format_files', callId: 'takeover-format', arguments: {} }] };
+        // The model may spend its first requests on reading before it changes anything.
+        if (routingCalls <= modelReads) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
+          toolCalls: [{ name: 'read_workspace_file', callId: 'takeover-read-' + routingCalls, arguments: { path: 'smoke.test.cjs' } }] };
         return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
-          callId: 'takeover-edit', arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] };
+          callId: 'takeover-edit-' + routingCalls, arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] };
       } },
       tools: { async execute({ call }) {
         effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
@@ -114,8 +130,9 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
             stdout: retained.slice(call.arguments.stdout_cursor, call.arguments.stdout_cursor + call.arguments.max_bytes), stderr: '',
             stdout_cursor: call.arguments.stdout_cursor, stderr_cursor: 0, evidence_incomplete: false, output_may_be_truncated: true } };
         }
-        if (call.name === 'read_workspace_file') return { status: 'ok', content: { ok: true, path: call.arguments.path,
-          content: call.arguments.path === 'smoke.test.cjs' ? source.smoke : source.module, partial: false, truncated: false } };
+        if (call.name === 'read_workspace_file') { const content = pages[call.arguments.path] ?? source.module, lines = content.split('\n').length;
+          return { status: 'ok', content: { ok: true, path: call.arguments.path, content, partial: false, truncated: false,
+            read_range: { start: 1, end: lines }, total_lines: lines } }; }
         if (call.name === 'edit_workspace_file') { edits++;
           return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
         assert.equal(call.arguments.command, command);
@@ -228,12 +245,69 @@ test('the opening does not read a second time the file its opening read already 
   assert.equal(result.outcome, 'verified');
 });
 
-test('a file the takeover model changed since the opening read is read again for the new failure', async t => {
-  // The first patch of the takeover model leaves the check failing on a new revision. That revision
-  // of the file is shown once; the page of the revision before it is not repeated beside it.
+test('the first request of a takeover model carries the files the Run read whole before the handover', async t => {
+  // The source model had read the test and a fixture. The takeover model needed them in every recorded
+  // round before its first change and spent its few requests on reading them one at a time. They are
+  // read again at the current revision, the one the acceptance command names last.
+  const { result, effects, requests, routingCalls, events } = await opening(t, { edited: true,
+    support: [['smoke.test.cjs', source.smoke], ['fixture.json', '{"case": 2}']] });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:fixture.json',
+    'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(routingCalls, 1);
+  assert.equal(result.outcome, 'verified');
+  const page = path => requests[0].messages.find(message => message.role === 'tool' && message.name === 'read_workspace_file'
+    && String(message.callId).startsWith('takeover-support-') && JSON.parse(message.content).path === path)?.content;
+  // The page shows the workspace as it is, not what the source model saw.
+  assert.equal(JSON.parse(page('fixture.json')).content, '{"case": 2}');
+  assert.equal(JSON.parse(page('smoke.test.cjs')).content, source.smoke);
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['fixture.json', 'smoke.test.cjs']);
+});
+
+test('a file the Run last saw cut off and a file above half the share of the input limit are left to the model', async t => {
+  const { result, effects, events } = await opening(t, { edited: true,
+    support: [['cut.txt', 'part', 'cut'], ['big.txt', 'x'.repeat(7000)], ['fixture.json', '{"case": 2}']] });
+  // The share is a third of the 12000 input tokens at under four characters per token.
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:fixture.json',
+    'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(events.filter(event => event.kind === 'routing.takeover_support_scheduled').length, 1);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('the share of the input limit goes to the most related files when not all of them fit', async t => {
+  // The test the acceptance command names and the file read most recently get the share. The oldest
+  // read, as large as the test, does not; the two that do are read least related first.
+  const { effects, events } = await opening(t, { edited: true, support: [['least.txt', 'x'.repeat(5000)], ['later.txt', 'y'.repeat(4000)],
+    ['smoke.test.cjs', 'z'.repeat(5000)]] });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:later.txt',
+    'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['later.txt', 'smoke.test.cjs']);
+});
+
+test('nothing is read for the takeover model when the Run read no other file whole', async t => {
+  const { effects, events } = await opening(t, { edited: true });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js',
+    'run_command:' + command]);
+  assert.equal(events.some(event => event.kind === 'routing.takeover_support_scheduled'), false);
+});
+
+test('a file the takeover model changed itself is not read whole again for the next repair', async t => {
+  // The first patch of the takeover model leaves the check failing. Its edit and the page it edited
+  // from are already in the log: reading the file whole again would only push what the model read
+  // itself out of the bounded request.
   const { result, effects } = await opening(t, { edited: true, passAfter: 2 });
   assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js',
-    'run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js', 'run_command:' + command]);
+    'run_command:' + command, 'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a call of the takeover model that was refused does not make the file the host showed stale', async t => {
+  // The model tries a tool the bounded request does not offer. The call is refused and runs nothing,
+  // so the page of the file still shows it and it is not read again before the next repair.
+  const { result, effects } = await opening(t, { edited: true, passAfter: 2, refusedTool: true });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'edit_workspace_file:module.js',
+    'run_command:' + command, 'edit_workspace_file:module.js', 'run_command:' + command]);
   assert.equal(result.outcome, 'verified');
 });
 
@@ -256,4 +330,29 @@ test('a helper script of the tests gives way to the implementation named beside 
     + '    at TestContext.<anonymous> (/tasks/app/public-prefix-test.py:12:5)\n    at run (/tasks/app/evalbench/scoring.py:40:3)\n'
     + '    at TestContext.<anonymous> (/tasks/app/smoke.test.cjs:35:18)' });
   assert.equal(effects[1], 'read_workspace_file:evalbench/scoring.py');
+});
+
+test('the note of a bounded takeover states how many model requests it allows', () => {
+  const bounded = routingHandoffNote('reasoning_cutoff', { workspaceRevision: 'v1', modifiedPaths: [], returning: false, modelCalls: 6 });
+  assert.equal(JSON.parse(bounded.content).modelCalls, 6);
+  assert.match(bounded.content, /This takeover allows at most 6 model requests in all/);
+  // A return to the original model states no allowance of the takeover model.
+  const returned = routingHandoffNote('repair_budget_exhausted', { workspaceRevision: 'v1', modifiedPaths: [], returning: true, modelCalls: 6 });
+  assert.equal(JSON.parse(returned.content).modelCalls, undefined);
+});
+
+test('the last repair request keeps what the model read instead of reading the unchanged file once more', async t => {
+  // The model spends its allowance and the repair reserve on reading. At its last request the host
+  // asks for one edit. The page of the opening still shows the file, so it is not read again, and
+  // what the model read itself stays in that request.
+  const { result, effects, requests } = await opening(t, { edited: true, modelReads: 2, calls: 1 });
+  assert.equal(effects.filter(effect => effect === 'read_workspace_file:module.js').length, 1);
+  assert.ok(!effects.some(effect => effect.startsWith('read_command_output:')));
+  const last = requests.at(-1);
+  // That request offers the edit of the file alone and requires a tool call.
+  assert.deepEqual(last.tools, ['edit_workspace_file']);
+  assert.equal(last.toolChoice, 'required');
+  assert.ok(last.messages.some(message => message.role === 'tool' && String(message.callId).startsWith('takeover-read-')
+    && String(JSON.parse(message.content).content).includes('test("eval parity"')), 'the forced request carries what the model read');
+  assert.equal(result.outcome, 'verified');
 });

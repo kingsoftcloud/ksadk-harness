@@ -1418,7 +1418,10 @@ export class NativeKernel {
                 // handoff note at the tail. Existing effects remain in this Run.
                 changes.messages = [...snapshot.messages, routingHandoffNote(snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
                   { workspaceRevision: snapshot.workspaceRevision, modifiedPaths: snapshot.workspaceModifiedPaths,
-                    returning: pending.returnToDefault === true })];
+                    returning: pending.returnToDefault === true,
+                    // The allowance of the takeover model, so that it keeps requests to repair after a failed check.
+                    ...(pending.returnToDefault === true || !admitted.active?.limits ? {} : {
+                      modelCalls: admitted.active.limits.maxModelCalls + (admitted.active.limits.maxRepairModelCalls ?? 0) }) })];
                 changes.preparedContext = null;
                 const path = configuration.hostVerification?.workspaceScopePath;
                 const retainedSource = path && retainedTakeoverSource(snapshot, result.messages, path, this.digest);

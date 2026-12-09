@@ -156,6 +156,42 @@ test('without the switch each overflowing request retires only what it needs, wh
   assert.equal(second.state.history.retiredGroups, undefined);
 });
 
+test('files the Host supplied for the first request give way after other history and before the evidence, and are the room later turns use', async () => {
+  const source = read('takeover-source-fixture', 'evalbench/evaluate.py'), supplied = read('takeover-support-fixture', 'evalbench/scoring.py');
+  const { snapshot, bounded, planned } = await retainedTakeover({ other: 300, 'takeover-support-fixture': 300, 'takeover-source-fixture': 100, check: 100, more: 150 }, 1000,
+    { boundedRetirement: 'keep-until-overflow/v1' });
+  const journal = [...snapshot.messages, ...turn('other'), ...source, ...supplied, ...failedCheck('check')];
+  // 1200 tokens do not fit. The other history goes. The supplied file stays, although the request
+  // now keeps less room than a quarter of the limit: the next growth gives up that file first.
+  const first = await planned(bounded(journal));
+  assert.equal(first.reason, 'context_retained_history_fitted');
+  assert.equal(first.admission.countedInputTokens, 900);
+  assert.ok(!kept(first, 'other') && kept(first, 'takeover-support-fixture') && kept(first, 'takeover-source-fixture') && kept(first, 'check'));
+  assert.deepEqual(first.state.history.retiredGroups, [snapshot.messages.length]);
+  validateContextMessages(first.messages);
+
+  // The next turn outgrows the limit. The supplied file goes; the source and the failed check stay.
+  const second = await planned(bounded([...journal, ...turn('more')], first.state));
+  assert.equal(second.admission.countedInputTokens, 750);
+  assert.ok(!kept(second, 'takeover-support-fixture') && kept(second, 'takeover-source-fixture') && kept(second, 'check') && kept(second, 'more'));
+  assert.deepEqual(second.state.history.retiredGroups, [snapshot.messages.length, snapshot.messages.length + 4]);
+
+  // A file the takeover model read itself is kept longer than a file supplied because the Run had read it.
+  const own = await retainedTakeover({ other: 100, 'takeover-support-fixture': 300, own: 300, 'takeover-source-fixture': 100, check: 100 }, 1000);
+  const third = await own.planned(own.bounded([...own.snapshot.messages, ...turn('other'), ...source, ...supplied, ...failedCheck('check'),
+    ...read('own', 'evalbench/model.py')]));
+  assert.equal(third.admission.countedInputTokens, 900);
+  assert.ok(!kept(third, 'other') && !kept(third, 'takeover-support-fixture') && kept(third, 'own') && kept(third, 'check'));
+
+  // A supplied file the workspace no longer confirms is ordinary history: it goes before anything else.
+  const stale = await retainedTakeover({ 'takeover-support-stale': 300, other: 300, check: 100 }, 1000);
+  const fourth = await stale.planned(stale.bounded([...stale.snapshot.messages, ...read('takeover-support-stale', 'evalbench/stale.py'),
+    ...turn('other'), ...failedCheck('check')]));
+  // 1100 tokens do not fit; the unconfirmed read goes first and that is enough.
+  assert.equal(fourth.admission.countedInputTokens, 800);
+  assert.ok(!kept(fourth, 'takeover-support-stale') && kept(fourth, 'other') && kept(fourth, 'check'));
+});
+
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the
 // model read goes after cut-off reads such as large data files, and the failed check and the source
 // the Host scheduled go after both.
@@ -178,14 +214,14 @@ const failedCheck = callId => [
     workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
 const kept = (plan, callId) => plan.messages.some(message => message.callId === callId);
 
-async function retainedTakeover(weights, maxInputTokens) {
+async function retainedTakeover(weights, maxInputTokens, overrides = {}) {
   const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' };
   const { config, snapshot } = fixture({ tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }),
     tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }), tool({ name: 'list_workspace_files', contextRole: 'workspace_list' }), tool()],
     contract: { objective: 'Repair the evaluator.', acceptance: [acceptance(verifier)] },
     hostVerification: { ...verifier, bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: ['run_command'], contextSourceId: null,
       workspaceReceiptDelivery: true, acceptanceCommand: command },
-    contextPolicy: policy() });
+    contextPolicy: policy(overrides) });
   // The workspace confirms every earlier read except the one of the file that changed since.
   const counted = { countRequest: async messages => 400 + messages.reduce((total, message) => total + (weights[message.callId] ?? 0), 0),
     countText: async text => Math.ceil(text.length / 4), confirmReadViews: async views => views.every(view => view.path !== 'evalbench/stale.py') };

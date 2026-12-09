@@ -166,13 +166,16 @@ export interface RoutingTakeoverState {
  * continues on, the files changed so far and how the host opens its first request. A return to the
  * original model keeps the instruction that model already follows. */
 export function routingHandoffNote(blocker: string, handoff: { workspaceRevision: string | null;
-  modifiedPaths: string[]; returning: boolean }): Message {
-  const { workspaceRevision, modifiedPaths, returning } = handoff;
+  modifiedPaths: string[]; returning: boolean; modelCalls?: number }): Message {
+  const { workspaceRevision, modifiedPaths, returning, modelCalls } = handoff;
   return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker,
     ...(returning ? {} : { workspaceRevision, modifiedPaths }),
+    // The allowance of the takeover model, so that it can keep requests for the repair after a failed check.
+    ...(returning || modelCalls === undefined ? {} : { modelCalls }),
     instruction: returning
       ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
-      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools; the host checks the new revision. Read only what the cause requires. Do not repeat a completed read or effect unless the workspace changed.' }) };
+      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools; the host checks the new revision. Read only what the cause requires. Do not repeat a completed read or effect unless the workspace changed.'
+        + (modelCalls === undefined ? '' : ' This takeover allows at most ' + modelCalls + ' model requests in all. A request spent on reading leaves fewer for changing the source and for repairing it after a failed check.') }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

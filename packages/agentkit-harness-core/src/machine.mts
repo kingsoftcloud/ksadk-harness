@@ -118,6 +118,14 @@ function recoveryEditPaths(snapshot: RunSnapshot, requiresRejectedRecipient = fa
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
     || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length
     || requiresRejectedRecipient && read.afterRejectedRecipient !== true) return [];
+  // A page the host showed at the opening and that still shows the file binds the last request
+  // without being read once more.
+  if (typeof read.shownSource === 'string') {
+    const receipt = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === read.shownSource);
+    const target = toolCallOf(snapshot, read.shownSource)?.arguments?.path;
+    return receipt && (receipt.toolOutcome ?? 'ok') === 'ok' && typeof target === 'string' && namedRepairTarget(snapshot, target)
+      && completeWorkspaceSource(receipt, target) ? [target] : [];
+  }
   const ids = read.callIds;
   // Host reminders, continuity and route handoff frames leave the read bound.
   let end = snapshot.messages.length;
@@ -277,7 +285,24 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
   const subject = firstRequest ? [snapshot.runId, active.compactionDigest, path]
     : [snapshot.runId, active.compactionDigest, snapshot.goalRevision, snapshot.workspaceRevision, path];
   const callId = (firstRequest ? 'takeover-source-' : 'takeover-repair-source-') + digest(subject).slice(0, 24);
-  if (!firstRequest && (snapshot.context.takeoverRepairSource === callId || recoveryEditPaths(snapshot).includes(path))) return null;
+  if (!firstRequest) {
+    if (snapshot.context.takeoverRepairSource === callId || recoveryEditPaths(snapshot).includes(path)) return null;
+    // The page of the opening still shows an unchanged file. Reading it once more at the last call
+    // would only push what the model read itself out of the bounded request. The page binds the
+    // last request the way that read would.
+    if (openingSourceShows(snapshot, path, digest, config)) {
+      const shown = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+      const page = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === shown);
+      const read = snapshot.context.recoveryRepairRead;
+      // One attempt at each request: a page that does not bind gives way to the read below.
+      const attempted = !!read && typeof read === 'object' && !Array.isArray(read) && typeof read.shownSource === 'string'
+        && read.modelCalls === snapshot.usage.modelCalls;
+      if (page && completeWorkspaceSource(page, path) && !attempted) return transition(snapshot, { preparedContext: null,
+        context: { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
+          workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
+          callIds: [shown], completeSource: true, shownSource: shown } } }, []);
+    }
+  }
   const call = focusedSourceCall(reader, callId, path, firstRequest ? active.limits?.maxInputTokens : 24_000);
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     context: { ...snapshot.context, ...(firstRequest ? { takeoverSourceRead: active.compactionDigest,
@@ -329,6 +354,77 @@ function planTakeoverSourceTail(snapshot: RunSnapshot, config: RunConfiguration,
     context: { ...snapshot.context, takeoverSourceTail: callId },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
   [{ kind: 'routing.takeover_source_tail_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
+/** Files this Run read whole before the handover: the ones the failure points at first, then the ones
+ * the acceptance command names, then the most recently read. The file the takeover repairs is left
+ * out; its page comes from the opening read. */
+function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, exclude: string): { path: string; chars: number }[] {
+  const calls = new Map<string, ToolCall>();
+  for (const message of snapshot.messages) if (message.role === 'assistant')
+    for (const call of message.toolCalls ?? []) calls.set(call.callId, call);
+  const latest = new Map<string, { chars: number; order: number }>();
+  const bare = (path: string) => path.replace(/^\.\//, '');
+  for (const [index, message] of snapshot.messages.entries()) {
+    const call = message.callId ? calls.get(message.callId) : undefined;
+    const path = call?.arguments?.path;
+    if (message.role !== 'tool' || call?.name !== 'read_workspace_file' || typeof path !== 'string'
+      || bare(path) === bare(exclude)) continue;
+    let page: Record<string, unknown> | null = null;
+    try { const raw: unknown = JSON.parse(message.content); page = raw && typeof raw === 'object' && (raw as Record<string, unknown>).status === 'ok'
+      ? (raw as Record<string, unknown>).content as Record<string, unknown> : raw as Record<string, unknown>; } catch { page = null; }
+    const range = page?.read_range as { start?: unknown; end?: unknown } | undefined;
+    // A file last seen cut off, unread or not found is not material the Run verified.
+    if (!page || typeof page !== 'object' || page.ok !== true || typeof page.content !== 'string' || page.partial !== false
+      || page.truncated !== false || range?.start !== 1 || range.end !== page.total_lines || (message.toolOutcome ?? 'ok') !== 'ok') {
+      latest.delete(path);
+      continue;
+    }
+    latest.set(path, { chars: message.content.length, order: index });
+  }
+  const located = failureLocatedPaths(snapshot, config).map(bare);
+  // The words of the acceptance command that are file names, such as the test it runs.
+  const named = (workspaceAcceptanceCommand(snapshot, config) ?? '').split(/[\s'"`;&|<>()$]+/).map(bare).filter(token => token.includes('.'));
+  const rank = (path: string) => located.includes(bare(path)) ? 0 : named.includes(bare(path)) ? 1 : 2;
+  return [...latest].sort((left, right) => rank(left[0]) - rank(right[0]) || right[1].order - left[1].order)
+    .map(([path, read]) => ({ path, chars: read.chars }));
+}
+
+/** Before the first request of a takeover model, the files the Run read whole before the handover are
+ * read once more at the current revision, the least related first, so that a request short of room
+ * gives up the earliest of them first. In the recorded rounds the model spent its few requests on
+ * reading the test and its fixtures one at a time before its first change. */
+function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const route = snapshot.executionRoutingTakeover, active = route?.active;
+  if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
+    || route.pending || !active.compactionDigest || snapshot.context.takeoverSourceRead !== active.compactionDigest
+    || active.startedModelCalls !== snapshot.usage.modelCalls || toolErrorStreakExhausted(snapshot)
+    || toolRoom(snapshot, config) <= 0 || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const path = currentScopedRepairPath(snapshot, config);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  const ceiling = active.limits?.maxInputTokens;
+  if (!path || !reader || typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || !(ceiling > 0)) return null;
+  // A third of the input limit, counted at under four characters per token; no single file above half of it.
+  const budget = Math.floor(ceiling * 1.08), prefix = 'takeover-support-';
+  const scheduled = new Set(snapshot.messages.flatMap(message => message.role === 'assistant' ? (message.toolCalls ?? [])
+    .filter(call => call.callId.startsWith(prefix)).map(call => String(call.arguments?.path)) : []));
+  // The share goes to the most related files first; they are read last, so that a request short of
+  // room retires the least related of them first.
+  const selected: { path: string; chars: number }[] = [];
+  let used = 0;
+  for (const read of earlierSupportReads(snapshot, config, path)) {
+    if (scheduled.has(read.path)) used += read.chars;
+    else if (read.chars <= budget / 2 && used + read.chars <= budget) { used += read.chars; selected.push(read); }
+  }
+  const read = selected.at(-1);
+  if (!read) return null;
+  const call = focusedSourceCall(reader, prefix + digest([snapshot.runId, active.compactionDigest, read.path]).slice(0, 24), read.path);
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.takeover_support_scheduled', payload: { callId: call.callId, path: read.path, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
 /** The first request of a bounded takeover model has not been made yet. */
@@ -419,14 +515,74 @@ function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration)
 
 /** The opening read of the active takeover shows this file, and nothing has changed the file
  * since. Reading it a second time would only take room from the bounded request. */
-function openingSourceShows(snapshot: RunSnapshot, path: string, digest: (value: unknown) => string): boolean {
+function toolCallOf(snapshot: RunSnapshot, callId: string | undefined): ToolCall | undefined {
+  if (!callId) return undefined;
+  for (const message of snapshot.messages) if (message.role === 'assistant' && !message.history)
+    for (const call of message.toolCalls ?? []) if (call.callId === callId) return call;
+  return undefined;
+}
+
+/** Whether a tool call of the log ran. One refused before it ran has an error for its result, or none. */
+function toolCallRan(snapshot: RunSnapshot, callId: string): boolean {
+  const result = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === callId);
+  if (!result || result.toolOutcome === 'error') return false;
+  try { const content: unknown = JSON.parse(result.content);
+    return !(content && typeof content === 'object' && ((content as Record<string, unknown>).status === 'error'
+      || (content as Record<string, unknown>).executed === false)); } catch { return true; }
+}
+
+/** What a tool call that ran may have changed. A read and the declared check change nothing; an edit
+ * or a write names its file; any other tool that is not a read may change any file. */
+function callEffect(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall, path: string): 'none' | 'file' | 'other' | 'any' {
+  if (!toolCallRan(snapshot, call.callId)) return 'none';
+  if (workspaceFileMutation(call.name)) return call.arguments?.path === path ? 'file' : 'other';
+  if (call.name === 'run_command' && call.arguments?.command === workspaceAcceptanceCommand(snapshot, config)) return 'none';
+  const definition = config.tools.find(tool => tool.name === call.name);
+  return definition?.readOnly || definition?.contextRole === 'task_planning' ? 'none' : 'any';
+}
+
+/** Whether the workspace may have changed a file since the message at `from` showed it: an edit or a
+ * write of that file, a command other than the declared check, or any other tool that can change the
+ * workspace. Reads and the declared check itself do not. */
+function sourcePageStaleSince(snapshot: RunSnapshot, config: RunConfiguration, path: string, from: number): boolean {
+  for (const message of snapshot.messages.slice(from + 1)) {
+    if (message.role !== 'assistant' || message.history) continue;
+    for (const call of message.toolCalls ?? []) {
+      const effect = callEffect(snapshot, config, call, path);
+      if (effect === 'file' || effect === 'any') return true;
+    }
+  }
+  return false;
+}
+
+/** The takeover model changed this file itself after the host showed it, and nothing else may have
+ * changed it since. Its own edit and the page it edited from are in the log, so the file need not be
+ * read whole again for the next repair. */
+function modelEditedShownSource(snapshot: RunSnapshot, config: RunConfiguration, path: string): boolean {
+  let page = -1, edited = false;
+  for (const [index, message] of snapshot.messages.entries()) {
+    if (message.history) continue;
+    if (message.role === 'tool' && /^takeover-(?:source|failure-source)-/.test(message.callId ?? '')
+      && !(message.toolOutcome && message.toolOutcome !== 'ok')
+      && toolCallOf(snapshot, message.callId)?.arguments?.path === path) { page = index; edited = false; continue; }
+    if (index < page || message.role !== 'assistant') continue;
+    for (const call of message.toolCalls ?? []) {
+      const effect = callEffect(snapshot, config, call, path);
+      if (effect === 'file') edited = true;
+      else if (effect === 'any') return false;
+    }
+  }
+  return page >= 0 && edited;
+}
+
+function openingSourceShows(snapshot: RunSnapshot, path: string, digest: (value: unknown) => string,
+  config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
   if (!active?.compactionDigest || snapshot.context.takeoverSourceRead !== active.compactionDigest) return false;
   const callId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
   const index = snapshot.messages.findIndex(message => message.role === 'tool' && !message.history && message.callId === callId);
   if (index < 0 || snapshot.messages[index]!.toolOutcome && snapshot.messages[index]!.toolOutcome !== 'ok') return false;
-  return !snapshot.messages.slice(index + 1).some(message => message.role === 'assistant' && !message.history
-    && message.toolCalls?.some(call => workspaceFileMutation(call.name) && call.arguments?.path === path));
+  return !sourcePageStaleSince(snapshot, config, path, index);
 }
 
 /** Once per failed revision, read the related source for the takeover model before it repairs. */
@@ -442,7 +598,7 @@ function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfigurati
   // A streak of failed commands keeps the model's calls refused. It does not stop the host from
   // reading, once, the source of the failure those commands reported.
   if (!path || !reader || toolErrorStreakExhausted(snapshot) && snapshot.toolErrorStreak?.action?.name === reader.name) return null;
-  if (openingSourceShows(snapshot, path, digest)) return null;
+  if (openingSourceShows(snapshot, path, digest, config) || modelEditedShownSource(snapshot, config, path)) return null;
   const callId = 'takeover-failure-source-' + digest([snapshot.runId, snapshot.goalRevision, snapshot.workspaceRevision, path]).slice(0, 24);
   if (snapshot.context.takeoverFailureSource === callId
     || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
@@ -929,6 +1085,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     }
     const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
       ?? planTakeoverSourceTail(snapshot, config, policies, digest)
+      ?? planTakeoverSupport(snapshot, config, policies, digest)
       ?? planTakeoverFailureOutput(snapshot, config, policies, digest)
       ?? planTakeoverFailureSource(snapshot, config, policies, digest)
       ?? planBalancedRecoverySource(snapshot, config, policies);

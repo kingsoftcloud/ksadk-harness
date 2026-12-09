@@ -491,18 +491,20 @@ function completeSourceReads(group: number[], messages: Message[], definitions: 
 /** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
  * source files go after other observations, and only while the file still shows what was read:
  * a read older than a later edit or carried from another workspace revision counts only when the
- * workspace confirms it. The source the Host scheduled for the repair, the latest read of each
- * file this Run edited and the receipt of the failed check go after both. */
+ * workspace confirms it. The files the Host read for the first request because the Run had read
+ * them go after those and before the rest: they are the room the following turns use. The source
+ * the Host scheduled for the repair, the latest read of each file this Run edited and the receipt
+ * of the failed check go after both. */
 async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
   refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
-  Promise<{ source: number[][]; evidence: number[][] }> {
+  Promise<{ source: number[][]; support: number[][]; evidence: number[][] }> {
   const route = snapshot.executionRoutingTakeover;
-  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], evidence: [] };
+  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], support: [], evidence: [] };
   const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
     typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
   const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
   const command = workspaceAcceptanceCommand(snapshot, config);
-  const source: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  const source: number[][] = [], support: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
   // The source the Host supplied for the repair. A file it shows twice, read whole both times, is
   // evidence once: the older copy gives way before anything the model read itself.
@@ -535,7 +537,8 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     const reads = completeSourceReads(group, messages, definitions);
     if (!reads) continue;
     const fresh = group[0]! > lastMutation && !group.some(index => carried.has(refs[index]!));
-    if (fresh || confirmReadViews && await confirmReadViews(reads)) source.push(group);
+    if (fresh || confirmReadViews && await confirmReadViews(reads))
+      (messages[group[0]!]!.toolCalls?.every(call => call.callId.startsWith('takeover-support-')) ? support : source).push(group);
   }
   // A read is kept for the file it shows: an older copy gives way to the newest one.
   const newest = new Map<string, number>();
@@ -548,26 +551,30 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current, evidence };
+  return { source: current, support, evidence };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = [], tiers?: { source: number[][]; evidence: number[][] }): Promise<number[] | null> {
+  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][] }): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
     return kind === 'verification_feedback' || kind === 'verification_observation';
   });
   const useful = new Set(workingSet.map(group => group[0]));
-  // The working set and complete source reads are retired after other observations; the evidence of
-  // a takeover's repair is retired after both. A stable sort keeps each class in journal order.
+  // The files the Host supplied because the Run had read them go after other observations: a request
+  // that has outgrown the limit gives up the least related of them first. The working set and the
+  // complete source reads go after them, the evidence of a takeover's repair after all. A stable
+  // sort keeps each class in journal order.
   const kept = new Set([...(tiers?.source ?? []), ...workingSet].map(group => group[0]));
+  const supplied = new Set((tiers?.support ?? []).map(group => group[0]));
   const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
+  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : supplied.has(start!) ? 1 : 0;
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
-  const ordered = [...optional].sort((a, b) => (last.has(a[0]!) ? 2 : kept.has(a[0]!) ? 1 : 0) - (last.has(b[0]!) ? 2 : kept.has(b[0]!) ? 1 : 0));
+  const ordered = [...optional].sort((a, b) => rank(a[0]) - rank(b[0]));
   let best: number[] | null = null, low = 1, high = ordered.length;
   while (low <= high) {
     const count = Math.floor((low + high) / 2);
@@ -1180,8 +1187,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     : (contextWindow - outputReserve) * policy.triggerRatio);
   const idleElapsedMs = toolPruningIdleElapsed(snapshot.messages, policy.pruneIdleThresholdMinutes, counters.nowMs);
   if (policy.enabled && policy.pruneToolResults && !forceCompaction && (idleElapsedMs !== undefined || counted >= pruningThreshold)) {
+    // The evidence of the repair and the files supplied for the first request give way by the order
+    // of the bounded fit, not to the pruning of old tool results.
+    const protectedTiers = await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, state.history, confirmReadViews);
     const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat(),
-      ...(await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, state.history, confirmReadViews)).evidence.flat()]);
+      ...protectedTiers.evidence.flat(), ...protectedTiers.support.flat()]);
     const projected = projectOldToolResults(snapshot.messages, refs, groups, config.tools, protectedIndexes,
       policy.pruneKeepRecentBatches ?? 5, digest);
     if (projected.clearedIndexes.length) {
@@ -1237,8 +1247,13 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
         newlyRetired: keptGroups.filter(group => !group.every(index => selected.includes(index))).map(group => group[0]!) };
       if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
       // The latest group is never retired for room alone: its result is what the model acts on next.
+      // The room for the turns that follow is kept by retiring more than this request needs, unless
+      // the files the Host supplied are still there to give up: then the limit itself is the mark,
+      // and the next growth retires the least related of them.
+      const flexible = (tiers?.support ?? []).some(group => !retired.has(group[0]!));
       const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
-        async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
+        async selected => { const count = await countView(selected); return canSend(count)
+          && (flexible || count <= inputCeiling - boundedHistoryHeadroom(inputCeiling)); },
         snapshot.messages.length, useful, tiers);
       // The exact fit remains the fallback when the working size cannot be reached.
       return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,

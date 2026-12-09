@@ -213,7 +213,10 @@ export function routingHandoffNote(blocker: string, handoff: { workspaceRevision
     instruction: returning
       ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
       : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools; the host checks the new revision. Read only what the cause requires. Do not repeat a completed read or effect unless the workspace changed.'
-        + (modelCalls === undefined ? '' : ' This takeover allows at most ' + modelCalls + ' model requests in all. A request spent on reading leaves fewer for changing the source and for repairing it after a failed check.') }) };
+        + (modelCalls === undefined ? '' : ' This takeover allows at most ' + modelCalls + ' model requests in all. A request spent on reading leaves fewer for changing the source and for repairing it after a failed check.'
+          // On the parser checkpoint the takeover model read again, in its second request, a file the
+          // host had read for its first request.
+          + ' The read_workspace_file results at the end of your first request are files the host read for you at this revision: the source the failure points to, the files the check names or imports, and the data the check reads. Use them as they are; read one again only when it is no longer in front of you.') }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

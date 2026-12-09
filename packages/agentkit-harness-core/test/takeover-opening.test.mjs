@@ -284,6 +284,19 @@ test('the first request of a takeover model carries the files the Run read whole
     ['fixture.json', 'smoke.test.cjs']);
 });
 
+test('the note of a bounded takeover says that the files at the end of its first request are the ones the host read', () => {
+  // On the parser checkpoint the takeover model read again, in its second request, a file the host
+  // had read for its first. The note is written before those reads are made, so it describes them.
+  const bounded = routingHandoffNote('verification-failure', { workspaceRevision: 'v1', modifiedPaths: [], returning: false, modelCalls: 6 });
+  assert.match(bounded.content, /The read_workspace_file results at the end of your first request are files the host read for you at this revision/);
+  assert.match(bounded.content, /Use them as they are; read one again only when it is no longer in front of you\./);
+  // A takeover without an allowance and a return to the original model say nothing of the kind.
+  const plain = routingHandoffNote('verification-failure', { workspaceRevision: 'v1', modifiedPaths: [], returning: false });
+  assert.doesNotMatch(plain.content, /files the host read for you/);
+  const returned = routingHandoffNote('repair_budget_exhausted', { workspaceRevision: 'v1', modifiedPaths: [], returning: true, modelCalls: 6 });
+  assert.doesNotMatch(returned.content, /files the host read for you/);
+});
+
 test('a file the Run last saw cut off and a file above half the share of the input limit are left to the model', async t => {
   const { result, effects, events } = await opening(t, { edited: true,
     support: [['cut.txt', 'part', 'cut'], ['big.txt', 'x'.repeat(7000)], ['fixture.json', '{"case": 2}']] });
@@ -314,6 +327,19 @@ test('the modules the file to repair imports are supplied before other files the
   // The least related is read first, so that a short request gives it up first.
   assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
     ['rows.json', 'later.txt', 'helper.js']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a table of values that the test the acceptance command names is supplied with it, before other files the Run read', async t => {
+  // On the parser checkpoint the public test reads its cases from a table. Ranked with the other
+  // tables it came last and did not fit the share, and the takeover model spent its first request on
+  // reading it in every recorded round. It follows the files the check names. Of two other files that
+  // are as large as the share allows beside it, the one read earlier gives way.
+  const { result, events } = await opening(t, { edited: true, support: [['cases.json', '{"case": 2}'.padEnd(2000, ' ')],
+    ['earlier.txt', 'x'.repeat(3000)], ['later.txt', 'y'.repeat(3000)], ['smoke.test.cjs', 'const cases = require("./cases.json");\n' + 'z'.repeat(1480)]] });
+  // The least related is read first, so that a short request gives it up first.
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['later.txt', 'cases.json', 'smoke.test.cjs']);
   assert.equal(result.outcome, 'verified');
 });
 

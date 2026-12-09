@@ -402,9 +402,18 @@ function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, ex
     if (content) importedStems(content).forEach(stem => stems.add(stem));
   }
   const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  const table = /\.(?:jsonl?|csv|tsv)$/i;
   const rank = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2
-    : stems.has(stem(path)) ? 3 : /\.(?:jsonl?|csv|tsv)$/i.test(path) ? 5 : 4;
-  return [...latest].sort((left, right) => rank(left[0]) - rank(right[0]) || right[1].order - left[1].order)
+    : stems.has(stem(path)) ? 3 : table.test(path) ? 5 : 4;
+  // The data of the check: a table of values that the source of the failure, the test the acceptance
+  // command names or a module they import refers to by name. On the parser checkpoint the public test
+  // reads its cases from such a file. Left for last as the least related file it did not fit the
+  // share, and the takeover model spent its first request on reading it in every recorded round.
+  const data = new Set<string>();
+  for (const content of [...opened.values(), ...[...latest].filter(([path]) => rank(path) < 4).map(([, read]) => read.content ?? '')])
+    for (const match of content.matchAll(/[A-Za-z0-9_./-]+\.(?:jsonl?|csv|tsv)\b/gi)) data.add(match[0].split('/').pop()!.toLowerCase());
+  const order = (path: string) => rank(path) === 5 && data.has(bare(path).split('/').pop()!.toLowerCase()) ? 3.5 : rank(path);
+  return [...latest].sort((left, right) => order(left[0]) - order(right[0]) || right[1].order - left[1].order)
     .map(([path, read]) => ({ path, chars: read.chars }));
 }
 

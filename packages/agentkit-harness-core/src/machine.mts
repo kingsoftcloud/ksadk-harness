@@ -11,7 +11,7 @@ import { projectToolResultContext, deferredToolContexts } from './tool-context.m
 import { validateWorkspaceChange, workspaceChangeUnobserved } from './workspace-change.mjs';
 import { isolatedBrowserFailure, reduceBrowserReceipt } from './browser-runtime.mjs';
 import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, invalidatesBrowserObservation, webObservationDue, webVerificationOnly } from './task-policy.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, finishCheckpoint, pendingAcceptanceTool, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending, workspaceRepairTarget } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, endReasoningPhase, finishCheckpoint, pendingAcceptanceTool, reasoningPhasePassed, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending, workspaceRepairTarget } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
@@ -613,6 +613,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       const text = commandText ?? (canDeliver ? verifiedWorkspaceFinalText(snapshot, config) : null);
       if (text) return transition(snapshot, {
         candidate: { ...snapshot.candidate, text }, outcome: 'verified', reason: 'required_acceptance_verified',
+        ...(reasoningPhasePassed(snapshot) ? { context: endReasoningPhase(snapshot.context) } : {}),
         messages: [...snapshot.messages, { role: 'assistant', content: text, kind: 'final_candidate' }],
       }, [{ kind: commandText ? 'verification.command_only_delivery' : 'verification.workspace_delivery',
         payload: { workspaceRevision: snapshot.workspaceRevision } }]);
@@ -1342,7 +1343,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls }
           : undefined;
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
-          // The repair that follows a reasoning cutoff stays without thinking until a patch is written.
+          // The repair that follows a reasoning cutoff stays without thinking until the required check
+          // passes on the workspace revision in front of the model.
           context: { ...(base.context ?? snapshot.context), reasoningOffGoalRevision: snapshot.goalRevision,
             ...(reasoningWindow ? { reasoningWindow } : {}),
             ...(yieldedReasoning && repairTarget && canRequestReasoningRepair(snapshot, config, config.tools)
@@ -1489,12 +1491,6 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     }
     updated.usage.toolCalls += 1;
     Object.assign(updated, policies.reduceTool(updated, config, call, result));
-    // A committed patch ends the reasoning-free repair phase. A refused or failed write does not.
-    if (result.status === 'ok' && ['edit_workspace_file', 'write_workspace_file', 'multi_edit_workspace_file'].includes(call.name)
-      && updated.context.reasoningOffGoalRevision !== undefined) {
-      const { reasoningOffGoalRevision: _ended, ...context } = updated.context;
-      updated.context = context;
-    }
     if (result.workspaceChangedPaths?.length || workspaceChangeUnobserved(result)) {
       updated.workspaceDirtySinceCheckpoint = true;
       updated.lastWorkspaceMutationToolCall = updated.usage.toolCalls;

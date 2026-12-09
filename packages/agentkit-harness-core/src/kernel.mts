@@ -22,7 +22,7 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
@@ -1892,11 +1892,14 @@ export class NativeKernel {
       && (firstCutoffRetry || firstAdvisedRepair || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
       && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
-    // A reasoning cutoff opens a repair phase that stays without thinking until a patch is written.
-    const cutoffPhase = !review && !intent.payload.finalizationOnly
+    // A reasoning cutoff of a cascade Run opens a repair phase of a task with a declared check. Every
+    // request of the phase, the reconsideration of two failed repairs included, is sent without thinking
+    // until that check passes on the current workspace revision. Runs outside the cascade keep the
+    // single retry without thinking that precedes this phase.
+    const cutoffPhase = !!this.routingTakeover && this.routingTakeover.enabled?.(beforeCall.runId) !== false
+      && !review && !intent.payload.finalizationOnly
       && beforeCall.context.reasoningOffGoalRevision === beforeCall.goalRevision
-      && canRequestReasoningRepair(beforeCall, configuration, tools)
-      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
+      && !beforeCall.planMode?.active && workspaceAcceptanceCommand(beforeCall, configuration) !== null;
     const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
       ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
       : undefined;

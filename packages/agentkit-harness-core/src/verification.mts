@@ -335,7 +335,8 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
   const context = { ...snapshot.context };
-  if (verified) { delete context.reasoningRepairGoalRevision; delete context.reasoningOffGoalRevision; }
+  if (verified) delete context.reasoningRepairGoalRevision;
+  if (verified && reasoningPhasePassed(snapshot)) delete context.reasoningOffGoalRevision;
   const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
   const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
     ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
@@ -382,6 +383,18 @@ export function sealCandidate(candidate: CompletionCandidate, snapshot: RunSnaps
   } };
 }
 
+/** Only a pass on the workspace revision in front of the model ends the repair phase without thinking. */
+export function reasoningPhasePassed(snapshot: Pick<RunSnapshot, 'context' | 'workspaceRevision' | 'verification'>): boolean {
+  return snapshot.context.reasoningOffGoalRevision !== undefined && snapshot.verification?.status === 'passed'
+    && snapshot.verification.workspaceRevision === snapshot.workspaceRevision;
+}
+
+/** The repair phase without thinking has ended; every other context field is kept. */
+export function endReasoningPhase(context: RunSnapshot['context']): RunSnapshot['context'] {
+  const { reasoningOffGoalRevision: _ended, ...rest } = context;
+  return rest;
+}
+
 /** Only a pinned required check with host-owned evidence can qualify completion. */
 export function reduceVerification(snapshot: RunSnapshot, report: VerificationReport, config: RunConfiguration,
   digest: (value: unknown) => string = canonical, policies = new NativePolicyRegistry()): Partial<RunSnapshot> {
@@ -393,6 +406,9 @@ export function reduceVerification(snapshot: RunSnapshot, report: VerificationRe
     pendingIntent: null, phase: 'finalizing', verification: report, outcome,
     verificationToolCalls: reportBound ? snapshot.usage.toolCalls : null,
     reason: snapshot.candidate?.purpose === 'checkpoint' ? `checkpoint_${reason}` : reason,
+    // A pass on the workspace in front of the model ends the repair phase without thinking.
+    ...(outcome === 'verified' && reasoningPhasePassed({ ...snapshot, verification: report })
+      ? { context: endReasoningPhase(snapshot.context) } : {}),
     ...policies.forRun(config).review.scheduleDeliveryReview({ ...snapshot, verification: report,
       verificationToolCalls: reportBound ? snapshot.usage.toolCalls : null }, config, reason, digest),
   });

@@ -12,8 +12,8 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
-async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, modelReads = 0, calls = 18, refusedTool,
-  support = [] }) {
+async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
+  refusedTool, support = [] }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -62,6 +62,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
     + '  File "/tasks/app/evalbench/scoring.py", line 5, in run\nAssertionError\n'
     + Array.from({ length: 14 }, (_, index) => 'FAILED public case ' + index + ' field other (0.3ms)\n').join('');
   const cutPreview = cut ? retained.slice(0, 128) + '\n…\n' + retained.slice(-200) : null;
+  // A preview that names the file of the failure in its first line and leaves the rest of the output out.
+  const locatedPreview = '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)\n…\n' + retained.slice(-200);
   assert.ok(!cutPreview || !cutPreview.includes('File "'), 'The fixture keeps the failing frame outside the preview');
   const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
     status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
@@ -123,9 +125,10 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       tools: { async execute({ call }) {
         effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
         if (call.name === 'read_command_output') {
-          assert.ok(cut && call.arguments.task_id === taskId && call.arguments.max_bytes === 6000);
+          assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes === 24_000);
           // The read starts at the first character the preview leaves out.
-          assert.equal(call.arguments.stdout_cursor, 128);
+          // The first character of that preview takes three bytes.
+          assert.equal(call.arguments.stdout_cursor, omitted ? locatedPreview.indexOf('\n…\n') + 2 : 128);
           return { status: 'ok', content: { ok: true, task_id: taskId, status: 'completed', exit_code: 1,
             stdout: retained.slice(call.arguments.stdout_cursor, call.arguments.stdout_cursor + call.arguments.max_bytes), stderr: '',
             stdout_cursor: call.arguments.stdout_cursor, stderr_cursor: 0, evidence_incomplete: false, output_may_be_truncated: true } };
@@ -140,7 +143,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         checked.push(revision);
         return { status: 'ok', content: { command, exit_code: revision === 'v' + (1 + passAfter) ? 0 : 1, backend: 'sandbox/local_process',
           evidence_incomplete: false, stdout,
-          ...(cut && revision === 'v1' ? { task_id: taskId, output_preview: { stdout_receipt_bytes: retained.length }, stdout: cutPreview } : {}) } };
+          ...(cut && revision === 'v1' ? { task_id: taskId, output_preview: { stdout_receipt_bytes: retained.length }, stdout: cutPreview } : {}),
+          ...(omitted && revision === 'v1' ? { task_id: taskId, output_preview: { stdout_receipt_bytes: retained.length }, stdout: locatedPreview } : {}) } };
       } },
       verification: { async verify(request) {
         const revision = 'v' + (1 + edits);
@@ -329,9 +333,23 @@ test('a failure that the preview of the check leaves out is located from the ret
   assert.equal(result.outcome, 'verified');
 });
 
-test('a failed check whose preview already locates the file to repair reads no further output', async t => {
+test('a failed check whose preview leaves nothing out reads no further output', async t => {
   const { effects } = await opening(t, {});
   assert.ok(!effects.some(effect => effect.startsWith('read_command_output:')));
+});
+
+test('a failed check whose preview leaves its failures out has that part read although the preview locates the file to repair', async t => {
+  // What the failing check expected lies in the part the preview leaves out. Shown only the place
+  // of the failure, a takeover model spends its requests on reading the saved receipt a page at a time.
+  const omittedRound = await opening(t, { omitted: true });
+  const { effects } = omittedRound;
+  // The omitted part names the implementation the failure runs through, which is read next.
+  assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64), 'read_workspace_file:evalbench/evaluate.py']);
+});
+
+test('a streak of refused commands before the handover does not stop the files the Run read from being supplied', async t => {
+  const { effects } = await opening(t, { exhausted: true, edited: true, support: [['fixture.json', '{"case": 2}']] });
+  assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:fixture.json']);
 });
 
 test('a helper script of the tests gives way to the implementation named beside it', async t => {

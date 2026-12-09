@@ -404,8 +404,9 @@ function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, po
   // the failure when the output of the check located it only afterwards.
   const opened = snapshot.context.takeoverSourceRead === active.compactionDigest
     || typeof snapshot.context.takeoverFailureSource === 'string';
-  if (!opened || toolErrorStreakExhausted(snapshot) || toolRoom(snapshot, config) <= 0
-    || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  // The files were read by this Run already: a streak of refused commands before the handover does
+  // not make reading them again fail.
+  if (!opened || toolRoom(snapshot, config) <= 0 || policies.forRun(config).review.reviewPending(snapshot)) return null;
   const path = failedRepairSourcePath(snapshot, config) ?? currentScopedRepairPath(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
@@ -622,19 +623,18 @@ function outputBytes(text: string): number {
   return bytes;
 }
 
-/** The preview of a long output keeps its first characters and its last ones. The first failure of
- * a check, with the traceback that names the failing line, lies between them. When the preview
- * locates nothing but the test that reports the failure, that part of the output is read once from
- * what the command retained, so the failure is located from what the command wrote. */
+/** The preview of a long output keeps its first characters and its last ones. The failures of a
+ * check, with the traceback that names the failing line and what the assertion expected, lie between
+ * them. That part of the output is read once from what the command retained, so that the failure is
+ * repaired from what the command wrote and not from a page of its saved receipt. */
 function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
   digest: (value: unknown) => string): CommitBatch | null {
   const active = snapshot.executionRoutingTakeover?.active;
   if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
     || policies.forRun(config).review.reviewPending(snapshot) || toolRoom(snapshot, config) <= 0
     || !workspaceReceiptRepairPending(snapshot, config)) return null;
-  // A file this Run edited, or an implementation the preview already names, needs no further output.
-  const chosen = failedRepairSourcePath(snapshot, config);
-  if (chosen && !testSourcePath(chosen)) return null;
+  // The omitted part holds what the failing checks expected and what they got. A takeover model
+  // that is not shown it spends its requests on reading the saved receipt a page at a time.
   const command = workspaceAcceptanceCommand(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_command_output' && tool.readOnly);
@@ -654,7 +654,7 @@ function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfigurati
     if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Object.hasOwn(properties, 'max_bytes')) return null;
     // The read starts at the first character the preview leaves out, where the first failure begins.
     const from = outputBytes(preview.slice(0, cut));
-    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 6000,
+    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 24_000,
       ...(Object.hasOwn(properties, 'stderr_cursor') ? { stderr_cursor: 0 } : {}) } };
     if (toolInputRejection(reader, call)) return null;
     return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,

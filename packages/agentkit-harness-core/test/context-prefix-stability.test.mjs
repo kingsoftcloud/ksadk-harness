@@ -307,6 +307,25 @@ test('a table of values gives way first, also one the takeover model read itself
   assert.deepEqual(plan.retirement, { held: 0, before: 2800, newly: [{ tool: 'read_workspace_file', path: 'data/public.json' }, { tool: 'read' }] });
 });
 
+test('a table of values the takeover model read itself gives way after the files the Host supplied and before the source the model read', async () => {
+  // On the parser checkpoint such a table was retired by the next fit as soon as the model had read
+  // it, and the model read the same table three times in a round. On the parity checkpoint, kept like
+  // the source the model read, the tables it read crowded that source out.
+  const note = { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'reasoning_cutoff',
+    workspaceRevision: revision, modifiedPaths: [], instruction: 'Continue.' }) };
+  const supplied = await retainedTakeover({ 'own-table': 600, other: 200, 'takeover-support-fixture': 600, 'own-source': 600, check: 400 }, 2000, {}, 3200);
+  const first = await supplied.planned(supplied.bounded([...supplied.snapshot.messages, ...read('takeover-support-fixture', 'evalbench/scoring.py'),
+    note, ...read('own-table', 'data/public.json'), ...turn('other'), ...read('own-source', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(first.admission.countedInputTokens, 2000);
+  assert.ok(kept(first, 'own-table') && kept(first, 'own-source') && kept(first, 'check') && !kept(first, 'takeover-support-fixture') && !kept(first, 'other'));
+
+  const crowded = await retainedTakeover({ 'own-table': 900, 'own-source': 600, check: 300 }, 2000, {}, 3200);
+  const second = await crowded.planned(crowded.bounded([...crowded.snapshot.messages, note, ...read('own-table', 'data/public_runtime.jsonl'),
+    ...read('own-source', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(second.admission.countedInputTokens, 1300);
+  assert.ok(!kept(second, 'own-table') && kept(second, 'own-source') && kept(second, 'check'));
+});
+
 test('the notes the host addresses to a bounded takeover model stay in each of its requests', async () => {
   // Retired with the other history after the first request, the note that states how few requests
   // the takeover allows was missing from every later request of the takeover model in the recorded

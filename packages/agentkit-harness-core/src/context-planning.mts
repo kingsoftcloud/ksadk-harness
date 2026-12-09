@@ -519,9 +519,9 @@ function editReceiptWithoutDiff(message: Message, call: Message | undefined): Me
  * the output of the check, and the page of a file that was edited after an earlier page of it. */
 async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
   refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
-  Promise<{ source: number[][]; support: number[][]; evidence: number[][]; data: number[][] }> {
+  Promise<{ source: number[][]; support: number[][]; evidence: number[][]; data: number[][]; ownData: number[][] }> {
   const route = snapshot.executionRoutingTakeover;
-  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], support: [], evidence: [], data: [] };
+  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], support: [], evidence: [], data: [], ownData: [] };
   const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
     typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
   const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
@@ -592,25 +592,32 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const showsCurrent = (group: number[]) => pathsOf(group).some(path => newest.get(path) === group[0]);
   // A table of values takes as much room as several source files and tells less about a repair.
-  // It gives way after the other history and before any source file, a table the takeover model read
-  // for itself included. Kept like a source file, the tables a model reads on the parity checkpoint
-  // crowded out the source it had read: in two recorded rounds the model read 39 and 45 times and
-  // changed nothing.
+  // It gives way after the other history and before any source file. A table the takeover model read
+  // for itself goes after the files the host supplied and before the source the model read: kept like
+  // a source file, the tables a model reads on the parity checkpoint crowded out that source (in two
+  // recorded rounds the model read 39 and 45 times and changed nothing); given up with the other
+  // tables, it was retired by the next fit on the parser checkpoint as soon as the model had read it,
+  // and the model read the same table three times in a round.
   const table = /\.(?:jsonl?|csv|tsv)$/i;
   const isTable = (group: number[]) => { const paths = pathsOf(group); return paths.length > 0 && paths.every(path => table.test(path)); };
+  // The turns of the takeover model begin after the note that hands the task to it.
+  let handoff = -1;
+  for (const [index, message] of messages.entries()) if (message.kind === 'routing_handoff') handoff = index;
+  const own = (group: number[]) => handoff >= 0 && group[0]! > handoff
+    && !(messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-'));
   const current = source.filter(showsCurrent), related = support.filter(showsCurrent);
-  const data = [...related, ...current].filter(isTable);
+  const data = [...related, ...current].filter(isTable), ownData = current.filter(group => isTable(group) && own(group));
   for (const start of latestEdited.values()) {
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current.filter(group => !isTable(group)), support: related.filter(group => !isTable(group)), evidence, data };
+  return { source: current.filter(group => !isTable(group)), support: related.filter(group => !isTable(group)), evidence, data, ownData };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][]; data?: number[][] },
+  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][]; data?: number[][]; ownData?: number[][] },
   historyOnly = false): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
@@ -622,11 +629,12 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   // related of them first; tables of values before those. The working set and the complete source
   // reads go after both, the evidence of a takeover's repair after all. A stable sort keeps each
   // class in journal order.
-  const tables = new Set((tiers?.data ?? []).map(group => group[0]));
+  const tables = new Set((tiers?.data ?? []).map(group => group[0])), ownTables = new Set((tiers?.ownData ?? []).map(group => group[0]));
   const kept = new Set([...(tiers?.source ?? []), ...workingSet.filter(group => !tables.has(group[0]))].map(group => group[0]));
   const supplied = new Set((tiers?.support ?? []).map(group => group[0]));
   const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
-  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : supplied.has(start!) ? 1 : tables.has(start!) ? .5 : 0;
+  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : ownTables.has(start!) ? 1.5
+    : supplied.has(start!) ? 1 : tables.has(start!) ? .5 : 0;
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
   // Room is taken from the history nothing needs any more. A file the model may still use is given

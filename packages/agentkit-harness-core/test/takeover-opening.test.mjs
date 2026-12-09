@@ -13,7 +13,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
-  refusedTool, support = [] }) {
+  refusedTool, support = [], module }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -40,7 +40,7 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   });
   // The receipt preview of a long path may cut its start.
   // Files the source model read whole before the handover; the workspace holds their current text.
-  const pages = { 'smoke.test.cjs': source.smoke, 'module.js': source.module };
+  const pages = { 'smoke.test.cjs': source.smoke, 'module.js': module ?? source.module };
   for (const [path, content] of support) pages[path] = content;
   const earlier = support.length ? [{ role: 'assistant', content: '', toolCalls: support.map(([path], index) =>
     ({ callId: 'earlier-read-' + index, name: 'read_workspace_file', arguments: { path } })) },
@@ -125,7 +125,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       tools: { async execute({ call }) {
         effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
         if (call.name === 'read_command_output') {
-          assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes === 24_000);
+          // A quarter of the 12000 input tokens in bytes.
+          assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes === 3_000);
           // The read starts at the first character the preview leaves out.
           // The first character of that preview takes three bytes.
           assert.equal(call.arguments.stdout_cursor, omitted ? locatedPreview.indexOf('\n…\n') + 2 : 128);
@@ -133,6 +134,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
             stdout: retained.slice(call.arguments.stdout_cursor, call.arguments.stdout_cursor + call.arguments.max_bytes), stderr: '',
             stdout_cursor: call.arguments.stdout_cursor, stderr_cursor: 0, evidence_incomplete: false, output_may_be_truncated: true } };
         }
+        if (call.name === 'read_workspace_file' && !Object.hasOwn(pages, call.arguments.path))
+          return { status: 'ok', content: { ok: false, path: call.arguments.path, error: 'file_not_found' } };
         if (call.name === 'read_workspace_file') { const content = pages[call.arguments.path] ?? source.module, lines = content.split('\n').length;
           return { status: 'ok', content: { ok: true, path: call.arguments.path, content, partial: false, truncated: false,
             read_range: { start: 1, end: lines }, total_lines: lines } }; }
@@ -186,8 +189,10 @@ test('the files the Run read whole follow the file that the retained output of t
   // On the parity checkpoint the preview of the check locates nothing to repair. The host reads the
   // retained output, then the file the traceback names; the other files the Run read come after it.
   const { result, effects } = await opening(t, { cut: true, support: [['fixture.json', '{"case": 2}']] });
-  assert.deepEqual(effects.slice(0, 4), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
-    'read_workspace_file:evalbench/evaluate.py', 'read_workspace_file:fixture.json']);
+  // The other files the output reports follow it, most related last; the file the Run read comes after.
+  assert.deepEqual(effects.slice(0, 7), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
+    'read_workspace_file:evalbench/evaluate.py', 'read_workspace_file:smoke.test.cjs', 'read_workspace_file:evalbench/scoring.py',
+    'read_workspace_file:public-prefix-test.py', 'read_workspace_file:fixture.json']);
   assert.equal(result.outcome, 'verified');
 });
 
@@ -231,7 +236,9 @@ test('a failure reported as a Python traceback locates the implementation before
   // The stack of the test names the test file only; the traceback names the line that raised.
   const { effects, requests } = await opening(t, { output: '✖ the public shard runs (234.9ms)\nError: File "/tasks/app/evalbench/evaluate.py", line 97, in evaluate_batch\n'
     + '    return [by_id[example["id"]] for example in batch]\nKeyError: \'public-support-geo\'\n    at /tasks/app/smoke.test.cjs:35:18)' });
-  assert.deepEqual(effects.slice(0, 3), ['run_command:' + command, 'read_workspace_file:evalbench/evaluate.py', 'edit_workspace_file:module.js']);
+  // The test that reports it follows as a file the failure names; it is not the source.
+  assert.deepEqual(effects.slice(0, 2), ['run_command:' + command, 'read_workspace_file:evalbench/evaluate.py']);
+  assert.equal(effects[2], 'read_workspace_file:smoke.test.cjs');
   assert.ok(requests[0].messages.some(message => message.role === 'tool' && message.callId?.startsWith('takeover-failure-source-')));
 });
 
@@ -288,14 +295,47 @@ test('a file the Run last saw cut off and a file above half the share of the inp
 });
 
 test('the share of the input limit goes to the most related files when not all of them fit', async t => {
-  // The test the acceptance command names and the file read most recently get the share. The oldest
-  // read, as large as the test, does not; the two that do are read least related first.
-  const { effects, events } = await opening(t, { edited: true, support: [['least.txt', 'x'.repeat(5000)], ['later.txt', 'y'.repeat(4000)],
-    ['smoke.test.cjs', 'z'.repeat(5000)]] });
+  // The share is a sixth of the 12000 input tokens at under four characters per token. The test the
+  // acceptance command names and the file read most recently get it; the oldest read, as large as the
+  // test, does not. The two that do are read least related first.
+  const { effects, events } = await opening(t, { edited: true, support: [['least.txt', 'x'.repeat(3000)], ['later.txt', 'y'.repeat(2500)],
+    ['smoke.test.cjs', 'z'.repeat(3000)]] });
   assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:later.txt',
     'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js', 'run_command:' + command]);
   assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
     ['later.txt', 'smoke.test.cjs']);
+});
+
+test('the modules the file to repair imports are supplied before other files the Run read, a table of values last', async t => {
+  // The repair of a file runs through the modules it imports. Of the other files the Run read whole
+  // they follow it, before a file read more recently; a table of values comes last of all.
+  const { result, events } = await opening(t, { edited: true, module: 'import { score } from "./helper.js";\nmodule.exports = { score };\n',
+    support: [['helper.js', 'export const score = () => 4;\n'], ['later.txt', 'y'.repeat(3000)], ['rows.json', '{"case": 2}']] });
+  // The least related is read first, so that a short request gives it up first.
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['rows.json', 'later.txt', 'helper.js']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('the files the failure reports are supplied before the other files the Run read', async t => {
+  // On the parity checkpoint the takeover model spent its first request on the traceback's own files
+  // in every recorded round. The second traceback names a helper script of the tests and the module
+  // it calls; they follow the source, before a file the Run read more recently.
+  const { result, events } = await opening(t, { cut: true, support: [['later.txt', 'y'.repeat(3000)],
+    ['evalbench/scoring.py', 'def run():\n    assert False\n'], ['public-prefix-test.py', 'from evalbench.scoring import run\n']] });
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['smoke.test.cjs', 'later.txt', 'evalbench/scoring.py', 'public-prefix-test.py']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a file the failure reports that the workspace does not hold is read once and left out', async t => {
+  // The read of a reported file may fail. It is not repeated at the next planning of the opening.
+  const traced = await opening(t, { edited: true,
+    output: 'Error: File "/tasks/app/evalbench/missing.py", line 3, in run\n    raise ValueError\n    at /tasks/app/module.js:12:5)' });
+  const { result, effects } = traced;
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:evalbench/missing.py',
+    'edit_workspace_file:module.js', 'run_command:' + command]);
+  assert.equal(result.outcome, 'verified');
 });
 
 test('nothing is read for the takeover model when the Run read no other file whole', async t => {
@@ -328,8 +368,10 @@ test('a failure that the preview of the check leaves out is located from the ret
   // The preview keeps the first characters of the output and its last ones. The traceback that
   // names the failing line lies between them; that part is read once from what the command retained.
   const { result, effects } = await opening(t, { cut: true });
-  assert.deepEqual(effects.slice(0, 4), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
-    'read_workspace_file:evalbench/evaluate.py', 'edit_workspace_file:module.js']);
+  // The files the traceback reports besides the source are read for the first request too.
+  assert.deepEqual(effects.slice(0, 6), ['run_command:' + command, 'read_command_output:' + 'a'.repeat(64),
+    'read_workspace_file:evalbench/evaluate.py', 'read_workspace_file:smoke.test.cjs', 'read_workspace_file:evalbench/scoring.py',
+    'read_workspace_file:public-prefix-test.py']);
   assert.equal(result.outcome, 'verified');
 });
 

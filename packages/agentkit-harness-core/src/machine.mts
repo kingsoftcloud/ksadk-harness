@@ -356,20 +356,29 @@ function planTakeoverSourceTail(snapshot: RunSnapshot, config: RunConfiguration,
   [{ kind: 'routing.takeover_source_tail_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
-/** Files this Run read whole before the handover: the ones the failure points at first, then the ones
- * the acceptance command names, then the most recently read. The file the takeover repairs is left
- * out; its page comes from the opening read. */
+/** Files this Run read whole before the handover, the most related last: the one the failure points at,
+ * the other files its output reports, the ones the acceptance command names, the modules those import,
+ * then the most recently read; a table of values after all of them. The file the takeover repairs is
+ * left out; its page comes from the opening read. */
 function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, exclude: string): { path: string; chars: number }[] {
   const calls = new Map<string, ToolCall>();
   for (const message of snapshot.messages) if (message.role === 'assistant')
     for (const call of message.toolCalls ?? []) calls.set(call.callId, call);
-  const latest = new Map<string, { chars: number; order: number }>();
+  const latest = new Map<string, { chars: number; order: number; content?: string }>(), opened = new Map<string, string>();
   const bare = (path: string) => path.replace(/^\.\//, '');
   for (const [index, message] of snapshot.messages.entries()) {
     const call = message.callId ? calls.get(message.callId) : undefined;
     const path = call?.arguments?.path;
-    if (message.role !== 'tool' || call?.name !== 'read_workspace_file' || typeof path !== 'string'
-      || bare(path) === bare(exclude)) continue;
+    if (message.role !== 'tool' || call?.name !== 'read_workspace_file' || typeof path !== 'string') continue;
+    // The source of the failure and the file of the opening are in the journal at the current
+    // revision already; what they import is all the ranking takes from them.
+    if (openingRead(call.callId)) {
+      try { const page: unknown = JSON.parse(message.content); const result = page && typeof page === 'object' && (page as Record<string, unknown>).status === 'ok'
+        ? (page as Record<string, unknown>).content as Record<string, unknown> : page as Record<string, unknown>;
+        if (result?.ok === true && typeof result.content === 'string') opened.set(bare(path), result.content); } catch { /* Not a page. */ }
+      continue;
+    }
+    if (bare(path) === bare(exclude)) continue;
     let page: Record<string, unknown> | null = null;
     try { const raw: unknown = JSON.parse(message.content); page = raw && typeof raw === 'object' && (raw as Record<string, unknown>).status === 'ok'
       ? (raw as Record<string, unknown>).content as Record<string, unknown> : raw as Record<string, unknown>; } catch { page = null; }
@@ -380,20 +389,48 @@ function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, ex
       latest.delete(path);
       continue;
     }
-    latest.set(path, { chars: message.content.length, order: index });
+    latest.set(path, { chars: message.content.length, order: index, content: page.content as string });
   }
   const located = failureLocatedPaths(snapshot, config).map(bare);
+  const reported = failureReportedPaths(snapshot, config).map(bare);
   // The words of the acceptance command that are file names, such as the test it runs.
   const named = (workspaceAcceptanceCommand(snapshot, config) ?? '').split(/[\s'"`;&|<>()$]+/).map(bare).filter(token => token.includes('.'));
-  const rank = (path: string) => located.includes(bare(path)) ? 0 : named.includes(bare(path)) ? 1 : 2;
+  // The modules the files the failure points at import are what a repair of them runs through.
+  const stems = new Set<string>();
+  for (const path of reported.length ? reported : located) {
+    const content = opened.get(path) ?? latest.get(path)?.content;
+    if (content) importedStems(content).forEach(stem => stems.add(stem));
+  }
+  const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  const rank = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2
+    : stems.has(stem(path)) ? 3 : /\.(?:jsonl?|csv|tsv)$/i.test(path) ? 5 : 4;
   return [...latest].sort((left, right) => rank(left[0]) - rank(right[0]) || right[1].order - left[1].order)
     .map(([path, read]) => ({ path, chars: read.chars }));
 }
 
+/** Whether a read is one the host made to open a takeover: the file to repair, or the source of the
+ * failure when the output of the check located it. */
+function openingRead(callId: string): boolean {
+  return callId.startsWith('takeover-source-') || callId.startsWith('takeover-failure-source-');
+}
+
+/** The names a source file imports its modules by: the last part of a Python module path, or the
+ * name of a relative file a JavaScript source requires or imports. */
+function importedStems(content: string): string[] {
+  const stems = new Set<string>();
+  for (const match of content.matchAll(/^\s*(?:from\s+[\w.]+\s+import\s+[\w.,\s*]+|import\s+[\w.,\s]+)/gm))
+    for (const name of match[0].match(/[\w.]+/g) ?? []) { const last = name.split('.').filter(Boolean).at(-1); if (last && last !== 'import' && last !== 'from') stems.add(last); }
+  for (const match of content.matchAll(/(?:require\(\s*|from\s+)['"](\.[./][^'"]+)['"]/g)) {
+    const last = match[1]!.split('/').filter(Boolean).at(-1); if (last) stems.add(last.replace(/\.[A-Za-z0-9]{1,6}$/, ''));
+  }
+  return [...stems];
+}
+
 /** Before the first request of a takeover model, the files the Run read whole before the handover are
  * read once more at the current revision, the least related first, so that a request short of room
- * gives up the earliest of them first. In the recorded rounds the model spent its few requests on
- * reading the test and its fixtures one at a time before its first change. */
+ * gives up the earliest of them first, and the files the failure reports that the Run never read whole
+ * are read once. In the recorded rounds the model spent its first requests on reading the test, its
+ * fixtures and the traceback's own files one at a time before its first change. */
 function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
   digest: (value: unknown) => string): CommitBatch | null {
   const route = snapshot.executionRoutingTakeover, active = route?.active;
@@ -412,18 +449,30 @@ function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, po
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   const ceiling = active.limits?.maxInputTokens;
   if (!path || !reader || typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || !(ceiling > 0)) return null;
-  // A third of the input limit, counted at under four characters per token; no single file above half of it.
-  const budget = Math.floor(ceiling * 1.08), prefix = 'takeover-support-';
+  // A sixth of the input limit, counted at under four characters per token; no single file above half of
+  // it. The rest of the limit stays with what the model reads itself and with the repair and the check
+  // that follow: a request filled by the host is over the limit as soon as the model reads.
+  const budget = Math.floor(ceiling * 2 / 3), prefix = 'takeover-support-';
   const scheduled = new Set(snapshot.messages.flatMap(message => message.role === 'assistant' ? (message.toolCalls ?? [])
     .filter(call => call.callId.startsWith(prefix)).map(call => String(call.arguments?.path)) : []));
   // The share goes to the most related files first; they are read last, so that a request short of
   // room retires the least related of them first.
+  const reads = earlierSupportReads(snapshot, config, path), known = new Set(reads.map(read => read.path));
+  for (const message of snapshot.messages) for (const call of message.role === 'assistant' ? message.toolCalls ?? [] : [])
+    if (openingRead(call.callId)) known.add(String(call.arguments?.path).replace(/^\.\//, ''));
   const selected: { path: string; chars: number }[] = [];
   let used = 0;
-  for (const read of earlierSupportReads(snapshot, config, path)) {
+  for (const read of reads) {
     if (scheduled.has(read.path)) used += read.chars;
     else if (read.chars <= budget / 2 && used + read.chars <= budget) { used += read.chars; selected.push(read); }
   }
+  // A file the failure reports that the Run never read whole is read for the first request as the
+  // source of the failure is: on the parity checkpoint the model spent its first request on the
+  // traceback's own files in every recorded round. At most six, each read once whether or not it exists.
+  const unread = failureReportedPaths(snapshot, config).map(path => path.replace(/^\.\//, ''))
+    .filter((reported, index, all) => reported !== path.replace(/^\.\//, '') && !known.has(reported)
+      && !scheduled.has(reported) && all.indexOf(reported) === index).slice(0, 6);
+  selected.push(...unread.map(reported => ({ path: reported, chars: 0 })));
   const read = selected.at(-1);
   if (!read) return null;
   const call = focusedSourceCall(reader, prefix + digest([snapshot.runId, active.compactionDigest, read.path]).slice(0, 24), read.path);
@@ -445,8 +494,7 @@ function takeoverOpening(snapshot: RunSnapshot, config: RunConfiguration): boole
  * first, the failing line before its callers. A path below the task directory is reduced to its
  * workspace-relative part. Frames of libraries elsewhere are left out when the traceback also
  * names a file of the task. */
-function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
-  const command = workspaceAcceptanceCommand(snapshot, config);
+function positionLocator(config: RunConfiguration) {
   const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
   const paths: string[] = [];
   const locate = (text: string) => {
@@ -463,6 +511,12 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
       if (path && !paths.includes(path)) paths.push(path);
     }
   };
+  return { root, paths, locate };
+}
+
+function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
   const add = (text: unknown) => {
     if (typeof text !== 'string') return;
     // Each failing test reports its own traceback. The first one that names a frame is the one located.
@@ -473,6 +527,38 @@ function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): s
     const task = root.replace(/\/$/, '') + '/';
     const inTask = frames.filter(frame => !root || !frame[1]!.startsWith('/') || frame[1]!.startsWith(task));
     for (const frame of (inTask.length ? inTask : frames).reverse()) locate(frame[1] + ':' + frame[2]);
+    locate(text.slice(0, 30_000));
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
+/** Every file of the workspace the failed check reports, in the order its output names them: a frame
+ * of the traceback of any failing test, not only of the first, and every position a test runner
+ * reports. The repair of one failing test runs through the files the others name. */
+function failureReportedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    const task = root.replace(/\/$/, '') + '/';
+    // A frame of a library outside the task directory is not a file of this workspace.
+    for (const [, file] of text.slice(0, 60_000).matchAll(/File\s+"([^"\n]+)",\s+line\s+\d{1,7}/g))
+      if (!root || !file!.startsWith('/') || file!.startsWith(task)) locate(file + ':0');
     locate(text.slice(0, 30_000));
   };
   for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
@@ -652,9 +738,13 @@ function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfigurati
     if (snapshot.messages.some(item => item.toolCalls?.some(call => call.callId === callId))) return null;
     const properties = reader.parameters.properties;
     if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Object.hasOwn(properties, 'max_bytes')) return null;
-    // The read starts at the first character the preview leaves out, where the first failure begins.
-    const from = outputBytes(preview.slice(0, cut));
-    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: 24_000,
+    // The read starts at the first character the preview leaves out, where the first failure begins. The
+    // output is evidence a short request never gives up, so it takes at most a quarter of the input
+    // limit in bytes: on the parser checkpoint the whole omitted part left no room for the files the
+    // host had supplied, and the model read them again.
+    const from = outputBytes(preview.slice(0, cut)), ceiling = active.limits?.maxInputTokens;
+    const maxBytes = typeof ceiling === 'number' && Number.isSafeInteger(ceiling) && ceiling > 0 ? Math.min(24_000, Math.floor(ceiling / 4)) : 24_000;
+    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: maxBytes,
       ...(Object.hasOwn(properties, 'stderr_cursor') ? { stderr_cursor: 0 } : {}) } };
     if (toolInputRejection(reader, call)) return null;
     return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,

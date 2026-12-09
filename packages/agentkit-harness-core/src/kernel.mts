@@ -510,7 +510,9 @@ export class NativeKernel {
           && !snapshot.pendingIntent && !snapshot.pendingInteraction && !snapshot.pendingTools.length
           && !snapshot.toolReconciliation && !snapshot.contextState?.compaction
           && snapshot.workspaceRevision && config.contextPolicy?.enabled
-          && modelRoom(snapshot, repairBudgetReturn ? admittedConfiguration : config) >= 2
+          // A return continues the Run with the original model, so its room is the Run's own and not
+          // the allowance the takeover model has left.
+          && modelRoom(snapshot, admittedConfiguration) >= 2
           && !snapshot.backgroundCommands.some(command => !command.notified) && !unsettledChildren(snapshot).length) {
           const sameRun = repairBudgetReturn || route.cutoffReturnAttempted;
           const sourceRun = sameRun ? runId : snapshot.parentRunId;

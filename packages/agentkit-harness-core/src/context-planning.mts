@@ -492,7 +492,7 @@ function completeSourceReads(group: number[], messages: Message[], definitions: 
  * source files go after other observations, and only while the file still shows what was read:
  * a read older than a later edit or carried from another workspace revision counts only when the
  * workspace confirms it. The files the Host read for the first request because the Run had read
- * them go after those and before the rest: they are the room the following turns use. The source
+ * them go before those: what the model reads for itself matters more to its next step. The source
  * the Host scheduled for the repair, the latest read of each file this Run edited and the receipt
  * of the failed check go after both. */
 async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
@@ -540,18 +540,22 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     if (fresh || confirmReadViews && await confirmReadViews(reads))
       (messages[group[0]!]!.toolCalls?.every(call => call.callId.startsWith('takeover-support-')) ? support : source).push(group);
   }
-  // A read is kept for the file it shows: an older copy gives way to the newest one.
+  // A read is kept for the file it shows: an older copy gives way to the newest one, be that a
+  // later read of the working set, a file the Host read again for the first request or the page of
+  // the repair. Two copies of one file in a small request leave less room for the turns that follow.
+  const pathsOf = (group: number[]) => (completeSourceReads(group, messages, definitions) ?? [])
+    .map(read => read.path.replace(/^\.\//, ''));
   const newest = new Map<string, number>();
-  for (const group of [...source].reverse()) {
-    const paths = completeSourceReads(group, messages, definitions)!.map(read => read.path.replace(/^\.\//, ''));
-    for (const path of paths) if (!newest.has(path)) newest.set(path, group[0]!);
+  for (const group of [...evidence, ...source, ...support].sort((left, right) => left[0]! - right[0]!).reverse()) {
+    for (const path of pathsOf(group)) if (!newest.has(path)) newest.set(path, group[0]!);
   }
-  const current = source.filter(group => [...newest.values()].includes(group[0]!));
+  const showsCurrent = (group: number[]) => pathsOf(group).some(path => newest.get(path) === group[0]);
+  const current = source.filter(showsCurrent), related = support.filter(showsCurrent);
   for (const start of latestEdited.values()) {
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current, support, evidence };
+  return { source: current, support: related, evidence };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
@@ -564,10 +568,9 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
     return kind === 'verification_feedback' || kind === 'verification_observation';
   });
   const useful = new Set(workingSet.map(group => group[0]));
-  // The files the Host supplied because the Run had read them go after other observations: a request
-  // that has outgrown the limit gives up the least related of them first. The working set and the
-  // complete source reads go after them, the evidence of a takeover's repair after all. A stable
-  // sort keeps each class in journal order.
+  // The files the Host supplied because the Run had read them go after other observations, the least
+  // related of them first. The working set and the complete source reads go after them, the evidence
+  // of a takeover's repair after all. A stable sort keeps each class in journal order.
   const kept = new Set([...(tiers?.source ?? []), ...workingSet].map(group => group[0]));
   const supplied = new Set((tiers?.support ?? []).map(group => group[0]));
   const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
@@ -1247,13 +1250,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
         newlyRetired: keptGroups.filter(group => !group.every(index => selected.includes(index))).map(group => group[0]!) };
       if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
       // The latest group is never retired for room alone: its result is what the model acts on next.
-      // The room for the turns that follow is kept by retiring more than this request needs, unless
-      // the files the Host supplied are still there to give up: then the limit itself is the mark,
-      // and the next growth retires the least related of them.
-      const flexible = (tiers?.support ?? []).some(group => !retired.has(group[0]!));
       const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
-        async selected => { const count = await countView(selected); return canSend(count)
-          && (flexible || count <= inputCeiling - boundedHistoryHeadroom(inputCeiling)); },
+        async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
         snapshot.messages.length, useful, tiers);
       // The exact fit remains the fallback when the working size cannot be reached.
       return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,

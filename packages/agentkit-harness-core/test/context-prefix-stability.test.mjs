@@ -138,22 +138,22 @@ test('a bounded takeover keeps each retirement of old history until the kept his
   assert.deepEqual(held.state.history.retiredGroups, [start]);
 });
 
-test('without the switch each overflowing request retires only what it needs, which moves the prefix', async () => {
-  const { bounded, planned, journal } = await boundedTakeover();
+test('a bounded takeover holds its retirements without a policy switch: what a request retires stays retired', async () => {
+  // A fit made again at every request retired, one request later, files the model had just been shown.
+  const { bounded, planned, journal, start } = await boundedTakeover();
 
-  // Only the oldest group is retired, although the next turn will need more room.
+  // Two groups are retired for this request, with room for the turns that follow.
   const first = await planned(bounded(journal));
   assert.equal(first.reason, 'context_retained_history_fitted');
-  assert.equal(first.admission.countedInputTokens, 900);
-  assert.ok(!first.messages.some(message => message.callId === 'old') && first.messages.some(message => message.callId === 'older'));
-  assert.equal(first.state.history.retiredGroups, undefined);
+  assert.equal(first.admission.countedInputTokens, 700);
+  assert.ok(!first.messages.some(message => message.callId === 'old' || message.callId === 'older'));
+  assert.deepEqual(first.state.history.retiredGroups, [start, start + 2]);
 
-  // The next request retires another group, so the request before it is no longer its leading part.
+  // The next request only appends to it: nothing of it moves.
   const second = await planned(bounded([...journal, ...turn('next')], first.state));
   assert.equal(second.admission.countedInputTokens, 850);
-  assert.ok(!second.messages.some(message => message.callId === 'older'));
-  assert.equal(JSON.stringify(second.messages.slice(0, first.messages.length)) === JSON.stringify(first.messages), false);
-  assert.equal(second.state.history.retiredGroups, undefined);
+  assert.deepEqual(second.messages.slice(0, first.messages.length), first.messages);
+  assert.deepEqual(second.state.history.retiredGroups, [start, start + 2]);
 });
 
 test('files the Host supplied for the first request give way after other history and before what the model reads for itself, and leave room to grow', async () => {
@@ -178,20 +178,17 @@ test('files the Host supplied for the first request give way after other history
   validateContextMessages(first.messages);
 
   // The room is used by the next turn; nothing else moves while it lasts.
-  // The room is used by the next turn; nothing else moves while it lasts.
-  console.log('DEBUG first', JSON.stringify(first.state.history).slice(0, 300), JSON.stringify(first.admission));
   const second = await planned(bounded([...journal, ...turn('more')], first.state));
-  console.log('DEBUG second', second.reason, second.admission.countedInputTokens, JSON.stringify(second.state.history).slice(0, 300));
   assert.equal(second.admission.countedInputTokens, 1750);
   assert.deepEqual(second.messages.slice(0, first.messages.length), first.messages);
   assert.deepEqual(second.state.history.retiredGroups, first.state.history.retiredGroups);
 
-  // The turn after that outgrows the limit. The older turn of the model goes, then the supplied file;
-  // the source and the failed check stay.
+  // The turn after that outgrows the limit. Room is not taken from the supplied file: the older
+  // turn of the model goes, and that is enough. The file, the source and the failed check stay.
   const third = await planned(bounded([...journal, ...turn('more'), ...turn('later')], second.state));
-  assert.equal(third.admission.countedInputTokens, 1100);
-  assert.ok(!kept(third, 'more') && !kept(third, 'takeover-support-fixture') && kept(third, 'takeover-source-fixture') && kept(third, 'check') && kept(third, 'later'));
-  assert.deepEqual(third.state.history.retiredGroups, [snapshot.messages.length, snapshot.messages.length + 4, snapshot.messages.length + 8]);
+  assert.equal(third.admission.countedInputTokens, 1750);
+  assert.ok(!kept(third, 'more') && kept(third, 'takeover-support-fixture') && kept(third, 'takeover-source-fixture') && kept(third, 'check') && kept(third, 'later'));
+  assert.deepEqual(third.state.history.retiredGroups, [snapshot.messages.length, snapshot.messages.length + 8]);
 
   // A file the takeover model read itself is kept longer than a file supplied because the Run had read it.
   const own = await retainedTakeover({ other: 100, 'takeover-support-fixture': 650, own: 600, 'takeover-source-fixture': 200, check: 200 }, 2000, {}, 3200);
@@ -215,10 +212,11 @@ test('files the Host supplied for the first request give way after other history
   const rereadPlan = await reread.planned(reread.bounded([...reread.snapshot.messages, ...read('takeover-support-a', 'evalbench/model.py'),
     ...read('takeover-support-b', 'evalbench/scoring.py'), ...turn('other'), ...source, ...failedCheck('check'),
     ...read('own-later', 'evalbench/scoring.py')]));
-  // 2300 tokens do not fit; the older copy is what the exact fit gives up, and that is enough.
-  assert.equal(rereadPlan.admission.countedInputTokens, 2000);
+  // 2300 tokens do not fit. The older copy and the other history go, with room for the turns that
+  // follow; the supplied file the model did not read again stays.
+  assert.equal(rereadPlan.admission.countedInputTokens, 1400);
   assert.ok(kept(rereadPlan, 'takeover-support-a') && !kept(rereadPlan, 'takeover-support-b') && kept(rereadPlan, 'own-later')
-    && kept(rereadPlan, 'takeover-source-fixture') && kept(rereadPlan, 'check') && kept(rereadPlan, 'other'));
+    && kept(rereadPlan, 'takeover-source-fixture') && kept(rereadPlan, 'check') && !kept(rereadPlan, 'other'));
 
   // A supplied file the workspace no longer confirms is ordinary history: it goes before anything else.
   const stale = await retainedTakeover({ 'takeover-support-stale': 650, other: 600, check: 200, more: 300 }, 2000, {}, 3200);
@@ -274,8 +272,9 @@ test('a page of a file edited after the Host read it gives way before what the m
   const plan = await planned(bounded([...snapshot.messages, ...read('takeover-failure-source-old', 'evalbench/old.py'),
     ...ownEdit('own-edit'), ...read('takeover-failure-source-new', 'evalbench/new.py'), ...failedCheck('check'),
     ...read('own-read', 'evalbench/model.py')]));
-  assert.equal(plan.admission.countedInputTokens, 1600);
-  assert.ok(!kept(plan, 'takeover-failure-source-old') && kept(plan, 'takeover-failure-source-new')
+  // The old page and the edit that superseded it are history: both go, with room for the turns that follow.
+  assert.equal(plan.admission.countedInputTokens, 1500);
+  assert.ok(!kept(plan, 'takeover-failure-source-old') && !kept(plan, 'own-edit') && kept(plan, 'takeover-failure-source-new')
     && kept(plan, 'own-read') && kept(plan, 'check'));
 
   const failing = await retainedTakeover({ ...weights, 'takeover-failure-source-new': 900 }, 2000, {}, 3200, ['evalbench/old.py']);

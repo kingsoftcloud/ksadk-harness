@@ -601,7 +601,8 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][]; data?: number[][] }): Promise<number[] | null> {
+  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][]; data?: number[][] },
+  historyOnly = false): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
@@ -619,7 +620,9 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : supplied.has(start!) ? 1 : tables.has(start!) ? .5 : 0;
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
-  const ordered = [...optional].sort((a, b) => rank(a[0]) - rank(b[0]));
+  // Room is taken from the history nothing needs any more. A file the model may still use is given
+  // up only when the request cannot be sent without it.
+  const ordered = [...(historyOnly ? optional.filter(group => rank(group[0]) <= .5) : optional)].sort((a, b) => rank(a[0]) - rank(b[0]));
   let best: number[] | null = null, low = 1, high = ordered.length;
   while (low <= high) {
     const count = Math.floor((low + high) / 2);
@@ -1279,15 +1282,17 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     const countView = async (selected: number[]) => checkedCount(await counters.countRequest(view(selected),
       copy(tools), 'task', config.profile.maxOutputTokens));
     // The exact fit retires only what the current request needs. On the next model
-    // call the request has grown again, so the prefix keeps moving and a provider
-    // cannot serve it from its prompt cache.
+    // call the request has grown again and the fit retires more of what the model
+    // was shown.
     const exact = async () => {
       const selected = await fitRetainedGroups(snapshot, config, indexes, groups,
         async selected => canSend(await countView(selected)), snapshot.messages.length, workingSet, tiers);
       return selected && { selected, counted: await countView(selected), newlyRetired: [] as number[] };
     };
     // A retirement holds for the rest of the bounded phase. A new one is made only
-    // once the kept history no longer fits, and then with room for the turns that follow.
+    // once the kept history no longer fits: first the history nothing needs any more, with room
+    // for the turns that follow; a file the model may still use only when the request cannot be
+    // sent without it.
     const held = async (): Promise<{ selected: number[]; counted: number; newlyRetired: number[] } | null> => {
       const retired = new Set(history.retiredGroups ?? []);
       const removed = new Set(groups.filter(group => retired.has(group[0]!)).flat());
@@ -1300,12 +1305,17 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       // The latest group is never retired for room alone: its result is what the model acts on next.
       const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
         async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
-        snapshot.messages.length, useful, tiers);
+        snapshot.messages.length, useful, tiers, true);
       // The exact fit remains the fallback when the working size cannot be reached.
       return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
         async selected => canSend(await countView(selected)), snapshot.messages.length, useful, tiers));
     };
-    const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' ? await held() ?? await exact() : await exact();
+    // A bounded takeover holds each retirement for the rest of its budget. A fit made again at every
+    // request retires what the model was shown one request earlier: in a recorded parity round the
+    // files the host supplied were retired a request after the model's first reads, and the model
+    // spent three requests on reading eleven of them back.
+    const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' || activeRoute?.limits
+      ? await held() ?? await exact() : await exact();
     if (fitted) {
       if (fitted.newlyRetired.length) state.history = { ...history,
         retiredGroups: [...(history.retiredGroups ?? []), ...fitted.newlyRetired] };

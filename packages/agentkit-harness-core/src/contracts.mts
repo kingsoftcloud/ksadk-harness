@@ -297,6 +297,11 @@ export interface ContextPlanningResult {
   action: 'ready' | 'compact' | 'blocked'; reason: string; state: ContextPlanningState;
   messages: Message[]; admission: ContextAdmission | null;
   toolResultPruning?: ToolResultPruning;
+  /** What a bounded request gave up to fit: names only, never content. */
+  retirement?: ContextRetirement;
+}
+export interface ContextRetirement {
+  held: number; before: number; newly: { tool: string; path?: string; host?: string }[];
 }
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];

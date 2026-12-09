@@ -1403,6 +1403,7 @@ export class NativeKernel {
             }
             facts.push({ kind: 'context.planned', payload: { action: result.action, reason: result.reason,
               admission: result.admission as unknown as ObjectValue | null, compactions: result.state.compactions,
+              ...(result.retirement ? { retirement: objectValue(result.retirement) } : {}),
               ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } });
             if (snapshot.executionRoutingTakeover?.pending && result.action !== 'compact') {
               const admitted = completedRoutingHandoff(snapshot, result, this.digest);

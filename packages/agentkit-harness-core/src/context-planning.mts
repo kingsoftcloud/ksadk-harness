@@ -1,7 +1,7 @@
 import { balancedInputRecovery } from './balanced-input-recovery.mjs';
 import { isApprovalDenialReason } from './approval-outcome.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
-import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, Message, ModelResult,
+import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, ContextRetirement, Message, ModelResult,
   ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage, WorkspaceReadView } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
 import { directoryProgressQuote } from './directory-progress.mjs';
@@ -586,16 +586,23 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const showsCurrent = (group: number[]) => pathsOf(group).some(path => newest.get(path) === group[0]);
   // A table of values takes as much room as several source files and tells less about a repair.
-  // It gives way after the other history and before any source file.
+  // It gives way after the other history and before any source file, unless the takeover model read
+  // it itself: that is the table its next change is made from. On the parser checkpoint a table the
+  // model had just read was retired by the next fit, and the model spent three requests on reading it.
   const table = /\.(?:jsonl?|csv|tsv)$/i;
   const isTable = (group: number[]) => { const paths = pathsOf(group); return paths.length > 0 && paths.every(path => table.test(path)); };
+  // The turns of the takeover model begin after the note that hands the task to it.
+  let handoff = -1;
+  for (const [index, message] of messages.entries()) if (message.kind === 'routing_handoff') handoff = index;
+  const own = (group: number[]) => handoff >= 0 && group[0]! > handoff
+    && !(messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-'));
   const current = source.filter(showsCurrent), related = support.filter(showsCurrent);
-  const data = [...related, ...current].filter(isTable);
+  const data = [...related, ...current.filter(group => !own(group))].filter(isTable);
   for (const start of latestEdited.values()) {
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current.filter(group => !isTable(group)), support: related.filter(group => !isTable(group)), evidence, data };
+  return { source: current.filter(group => !isTable(group) || own(group)), support: related.filter(group => !isTable(group)), evidence, data };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
@@ -1039,10 +1046,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       if (count + outputReserve <= contextWindow) contributions = next;
     }
   }
-  let acceptedPruning: ToolResultPruning | undefined;
+  let acceptedPruning: ToolResultPruning | undefined, acceptedRetirement: ContextRetirement | undefined;
   const result = (action: ContextPlanningResult['action'], reason: string, messages: Message[] = [], admission: ContextAdmission | null = null): ContextPlanningResult =>
     copy({ action, reason, state, messages, admission,
-      ...(acceptedPruning && action !== 'blocked' ? { toolResultPruning: acceptedPruning } : {}) });
+      ...(acceptedPruning && action !== 'blocked' ? { toolResultPruning: acceptedPruning } : {}),
+      ...(acceptedRetirement && action !== 'blocked' ? { retirement: acceptedRetirement } : {}) });
   const progress = digest({ goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
     workspaceModifiedPaths: snapshot.workspaceModifiedPaths,
     artifactRefs: config.artifactPolicy === 'runtime-artifacts/v1' ? artifactProgressIdentity(snapshot.artifactRefs) : snapshot.artifactRefs,
@@ -1317,6 +1325,12 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' || activeRoute?.limits
       ? await held() ?? await exact() : await exact();
     if (fitted) {
+      // What the request gave up is reported by name, so that a recorded round shows which reads a
+      // fit retired and whether the model read them again.
+      acceptedRetirement = { held: (history.retiredGroups ?? []).length, before: counted,
+        newly: fitted.newlyRetired.flatMap(start => (planningMessages[start]!.toolCalls ?? []).map(call => ({ tool: call.name,
+          ...(typeof call.arguments?.path === 'string' ? { path: call.arguments.path } : {}),
+          ...(call.callId.startsWith('takeover-') ? { host: call.callId.split('-').slice(0, 2).join('-') } : {}) }))) };
       if (fitted.newlyRetired.length) state.history = { ...history,
         retiredGroups: [...(history.retiredGroups ?? []), ...fitted.newlyRetired] };
       const bounded = view(fitted.selected);

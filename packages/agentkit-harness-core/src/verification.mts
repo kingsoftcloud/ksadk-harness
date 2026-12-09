@@ -335,13 +335,14 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     && required.every(item => checks.some(check => check.id === item.id && check.status === 'passed'
       && check.verificationMethod === 'deterministic' && check.evidenceRefs?.length));
   const context = { ...snapshot.context };
-  if (verified) delete context.reasoningRepairGoalRevision;
+  if (verified) { delete context.reasoningRepairGoalRevision; delete context.reasoningOffGoalRevision; }
   const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
   const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
     ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
     : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
-    ...(verified && snapshot.context.reasoningRepairGoalRevision !== undefined ? { context } : {}),
+    ...(verified && (snapshot.context.reasoningRepairGoalRevision !== undefined
+      || snapshot.context.reasoningOffGoalRevision !== undefined) ? { context } : {}),
     ...(snapshot.providerRetryNotBefore === undefined ? {} : { retryNotBefore: Math.max(snapshot.retryNotBefore, snapshot.providerRetryNotBefore) }),
     checkpointWorkspaceRevision: snapshot.workspaceRevision, checkpointWebMutationToolCall: snapshot.lastWebMutationToolCall,
     workspaceDirtySinceCheckpoint: false,

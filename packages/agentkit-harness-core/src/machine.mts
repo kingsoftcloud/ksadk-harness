@@ -1342,7 +1342,8 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
           ? { goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls }
           : undefined;
         return { ...base, phase: 'preparing_context', reasoningStallRetry: true, continuations: snapshot.continuations + 1, messages,
-          ...(reasoningWindow || verifiedCutoffRepair || directActionPath ? { context: { ...(base.context ?? snapshot.context),
+          // The repair that follows a reasoning cutoff stays without thinking until a patch is written.
+          context: { ...(base.context ?? snapshot.context), reasoningOffGoalRevision: snapshot.goalRevision,
             ...(reasoningWindow ? { reasoningWindow } : {}),
             ...(yieldedReasoning && repairTarget && canRequestReasoningRepair(snapshot, config, config.tools)
               ? { reasoningRepairGoalRevision: snapshot.goalRevision } : {}),
@@ -1351,7 +1352,7 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
               goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision, path: directActionPath,
               ...(earlyScopedAction ? { continuation: 1 } : {}),
             } } : {}),
-          } } : {}) };
+          } };
       }
       if (snapshot.continuations >= continuationLimit) {
         // Committed answer text stays a suffix contract even when the first
@@ -1488,6 +1489,12 @@ export function reduceTools(snapshot: RunSnapshot, results: ToolResult[], calls:
     }
     updated.usage.toolCalls += 1;
     Object.assign(updated, policies.reduceTool(updated, config, call, result));
+    // A committed patch ends the reasoning-free repair phase. A refused or failed write does not.
+    if (result.status === 'ok' && ['edit_workspace_file', 'write_workspace_file', 'multi_edit_workspace_file'].includes(call.name)
+      && updated.context.reasoningOffGoalRevision !== undefined) {
+      const { reasoningOffGoalRevision: _ended, ...context } = updated.context;
+      updated.context = context;
+    }
     if (result.workspaceChangedPaths?.length || workspaceChangeUnobserved(result)) {
       updated.workspaceDirtySinceCheckpoint = true;
       updated.lastWorkspaceMutationToolCall = updated.usage.toolCalls;

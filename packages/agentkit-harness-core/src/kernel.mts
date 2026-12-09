@@ -1892,13 +1892,18 @@ export class NativeKernel {
       && (firstCutoffRetry || firstAdvisedRepair || beforeCall.context.reasoningRepairGoalRevision === beforeCall.goalRevision)
       && canRequestReasoningRepair(beforeCall, configuration, tools)
       && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
+    // A reasoning cutoff opens a repair phase that stays without thinking until a patch is written.
+    const cutoffPhase = !review && !intent.payload.finalizationOnly
+      && beforeCall.context.reasoningOffGoalRevision === beforeCall.goalRevision
+      && canRequestReasoningRepair(beforeCall, configuration, tools)
+      && (!this.isReasoningRepairReview(beforeCall, configuration, intent, tools) || hasAdvice);
     const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
       ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
       : undefined;
     const automaticRepair = !review && !intent.payload.finalizationOnly
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
-      ...(reasoningActionRecovery && firstCutoffRetry ? { reasoningCutoffRetry: true as const } : {}),
+      ...(reasoningActionRecovery && firstCutoffRetry || cutoffPhase ? { reasoningCutoffRetry: true as const } : {}),
       ...(reasoningActionRecovery && firstAdvisedRepair ? { advisedRepairRetry: true as const } : {}),
       ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
       ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),

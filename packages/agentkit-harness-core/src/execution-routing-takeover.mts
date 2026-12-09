@@ -2,7 +2,7 @@ import { unsettledChildren } from './child-runtime.mjs';
 import { canonical } from './values.mjs';
 import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
-import type { ContextPlanningResult, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
+import type { ContextPlanningResult, Message, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
 import { routingTakeoverEvidence, type ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
 
 export interface RoutingTakeoverSelection {
@@ -160,6 +160,19 @@ export interface RoutingTakeoverState {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
     startingWorkspaceRevision?: string;
   };
+}
+
+/** The note that hands the next request to another model. A takeover states the workspace revision it
+ * continues on, the files changed so far and how the host opens its first request. A return to the
+ * original model keeps the instruction that model already follows. */
+export function routingHandoffNote(blocker: string, handoff: { workspaceRevision: string | null;
+  modifiedPaths: string[]; returning: boolean }): Message {
+  const { workspaceRevision, modifiedPaths, returning } = handoff;
+  return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker,
+    ...(returning ? {} : { workspaceRevision, modifiedPaths }),
+    instruction: returning
+      ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
+      : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: change the related source with the edit tools, then the host checks the new revision. Read another file only when the fix cannot be written without it. Do not repeat a completed read or effect unless the workspace changed.' }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

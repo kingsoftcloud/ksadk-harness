@@ -331,9 +331,48 @@ function planTakeoverSourceTail(snapshot: RunSnapshot, config: RunConfiguration,
   [{ kind: 'routing.takeover_source_tail_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
+/** The first request of a bounded takeover model has not been made yet. */
+function takeoverOpening(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  const active = snapshot.executionRoutingTakeover?.active;
+  return !!active?.limits && active.budgetRunId === snapshot.runId && active.startedModelCalls === snapshot.usage.modelCalls
+    && workspaceAcceptanceCommand(snapshot, config) !== null;
+}
+
+/** Workspace files that the output of the failed check locates as `path:line`. A path below the
+ * command directory of the task is reduced to its workspace-relative part. */
+function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
+  const paths: string[] = [];
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    for (const match of text.slice(0, 30_000).matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
+      const parts = match[1]!.split('/');
+      let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
+      // The longest prefix that names the task directory leaves the exact workspace path.
+      for (let cut = parts.length - 1; cut > 0; cut--) {
+        const head = parts.slice(0, cut).join('/');
+        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(cut).join('/'); break; }
+      }
+      if (path && !paths.includes(path)) paths.push(path);
+    }
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
 /** The source a repair of the current revision needs: a file this Run edited that the failed
- * check locates, else the file of its latest committed edit. Evidence alone never widens the choice. */
-function failedRepairSourcePath(snapshot: RunSnapshot): string | undefined {
+ * check locates, else the file of its latest committed edit. A Run that has not edited yet is
+ * pointed at the file its failed check locates. Evidence alone never widens the choice. */
+function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   for (const check of snapshot.verification?.checks ?? []) {
     if (check.status !== 'failed' || typeof check.safeSummary !== 'string') continue;
     for (const [, path] of check.safeSummary.matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
@@ -346,20 +385,22 @@ function failedRepairSourcePath(snapshot: RunSnapshot): string | undefined {
     const call = snapshot.messages[index - 1]!.toolCalls?.find(item => item.callId === receipt.callId);
     if (call && workspaceFileMutation(call.name) && namedRepairTarget(snapshot, call.arguments?.path)) return call.arguments.path;
   }
-  return undefined;
+  return failureLocatedPaths(snapshot, config)[0];
 }
 
 /** Once per failed revision, read the related source for the takeover model before it repairs. */
 function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
   digest: (value: unknown) => string): CommitBatch | null {
   const active = snapshot.executionRoutingTakeover?.active;
-  if (snapshot.phase !== 'preparing_context' || active?.budgetRunId !== snapshot.runId || toolErrorStreakExhausted(snapshot)
+  if (snapshot.phase !== 'preparing_context' || active?.budgetRunId !== snapshot.runId
     || policies.forRun(config).review.reviewPending(snapshot) || modelRoom(snapshot, config) <= 0 || toolRoom(snapshot, config) <= 0
     || !workspaceReceiptRepairPending(snapshot, config)) return null;
-  const path = failedRepairSourcePath(snapshot);
+  const path = failedRepairSourcePath(snapshot, config);
   const reader = advertisedTools(snapshot, config, policies)
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
-  if (!path || !reader) return null;
+  // A streak of failed commands keeps the model's calls refused. It does not stop the host from
+  // reading, once, the source of the failure those commands reported.
+  if (!path || !reader || toolErrorStreakExhausted(snapshot) && snapshot.toolErrorStreak?.action?.name === reader.name) return null;
   const callId = 'takeover-failure-source-' + digest([snapshot.runId, snapshot.goalRevision, snapshot.workspaceRevision, path]).slice(0, 24);
   if (snapshot.context.takeoverFailureSource === callId
     || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
@@ -759,11 +800,15 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
         && (initialCheck || snapshot.reasoningStallRetry || !!justRepaired || capabilities.workspaceAcceptance === 'merged_patch')
         && !snapshot.planMode?.active && capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
         && workspaceReceiptDeliveryRequested(snapshot, config);
-      const candidate = checkpointCandidate(snapshot, config, digest, reserved || recoveryCheck);
+      // The first request of a takeover model opens with the required check of the revision in front
+      // of it. A receipt of that revision is reused; a missing one is obtained once, while there is
+      // still room to repair and to check again.
+      const opening = takeoverOpening(snapshot, config);
+      const candidate = checkpointCandidate(snapshot, config, digest, reserved || recoveryCheck || opening);
       if (candidate) return transition(snapshot, { phase: 'verifying', candidate, verification: null, preparedContext: null },
         [{ kind: 'verification.checkpoint_started', payload: { workspaceRevision: snapshot.workspaceRevision } }]);
       const check = capabilities.workspaceAcceptance !== 'waiting_for_child_patch'
-        && (reserved || recoveryCheck || remainingModelCalls <= config.limits.verificationReserveModelCalls)
+        && (reserved || recoveryCheck || opening || remainingModelCalls <= config.limits.verificationReserveModelCalls)
         && toolRoom(snapshot, config) > 0 && pendingAcceptanceTool(snapshot, config, digest);
       if (check) {
         // Reserve the rest of the child window for editing and the final check.

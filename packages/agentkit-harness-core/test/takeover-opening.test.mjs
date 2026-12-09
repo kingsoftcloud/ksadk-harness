@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
+import { routingHandoffNote } from '../dist/execution-routing-takeover.mjs';
+import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
+
+const verifierRef = 'engine.workspace-command-receipt';
+const command = 'node --test smoke.test.cjs';
+const objective = ['Repair the evaluator and its supporting modules.', 'Delivery: workspace and acceptance receipt',
+  'Acceptance command: `' + command + '`'].join('\n\n');
+const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5);\n});\n', module: 'def score():\n    return 4\n' };
+
+// The first request of a takeover model. The opening state is the one a Host stores when it hands a
+// Run over: the bounded takeover is active and its model has not been called yet.
+async function opening(t, { checkedBefore, receipt, exhausted }) {
+  const { config, snapshot } = fixture({
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command },
+    outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
+    profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
+      streaming: true, streamTimeoutPolicy: 'idle/v1' },
+    contract: { objective, acceptance: [acceptance({ verifierRef })] },
+    contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
+      triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
+      maxCompactionsWithoutProgress: 4, minModelTurnsBetween: 1, maxSummaryRetries: 1 },
+    limits: { maxWallMs: 720_000, finalizationReserveWallMs: 30_000, maxModelCalls: 32, maxRepairs: 3 },
+    // The source model used its allowance on refused commands before the handover.
+    ...(exhausted ? { toolErrorRecoveryModelCalls: 10 } : {}),
+    modelSurface: { contract: 'bound-model-surface/v1', environment: { workspaceRoot: '/tasks/app', cwd: '/tasks/app',
+      platform: 'linux', date: '2026-12-09', commandCwd: '/tasks/app', commandBackend: 'local_process',
+      environmentNames: [], supportsImages: false } },
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+      ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false }))],
+  });
+  const stdout = '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)';
+  const checks = (status, revision) => [{ id: config.contract.acceptance[0].id, verifierId: verifierRef, verifierVersion: '1',
+    status, verificationMethod: 'deterministic', repairable: status !== 'passed', safeSummary: 'Test ' + status,
+    evidenceRefs: ['check-' + revision] }];
+  const active = { modelId: 'glm-5.4', profileId: 'route', budgetRunId: snapshot.runId, startedModelCalls: 11,
+    startingWorkspaceRevision: 'v1',
+    limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: 18, maxRepairModelCalls: 2,
+      firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
+    compactionDigest: 'handoff', receiptKeys: [] };
+  const start = { ...snapshot, activeElapsedMs: 200_000, phase: 'preparing_context', verificationToolCalls: 0,
+    workspaceRevision: 'v1', checkpointWorkspaceRevision: checkedBefore ? 'v1' : null, workspaceObservationStatus: 'captured',
+    usage: { ...snapshot.usage, modelCalls: 11 },
+    executionRoutingTakeover: { evaluated: 'earlier-failure', active },
+    ...(checkedBefore ? {
+      messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-check', name: 'run_command', arguments: { command } }] },
+        { role: 'tool', callId: 'earlier-check', name: 'run_command', toolOutcome: 'ok', content: receipt }],
+      verification: { status: 'failed', contractRevision: config.contract.revision, workspaceDependency: 'required',
+        workspaceRevision: 'v1', checks: checks('failed', 'v1') } } : {}),
+    ...(exhausted ? {
+      toolErrorStreak: { signature: 'f'.repeat(64), count: 6, modelCall: 11, goalRevision: snapshot.goalRevision,
+        workspaceRevision: 'v1', action: { name: 'run_command', argumentsDigest: null } },
+      toolErrorRecovery: { action: { name: 'run_command', argumentsDigest: null }, failureFingerprint: 'f'.repeat(64),
+        startedModelCall: 11, priorModelCallsSpent: 0, observationRevision: 0, goalRevision: snapshot.goalRevision,
+        workspaceRevision: 'v1', diagnosticObservationSeen: false, diagnosticModelCall: null, trialConsumed: false,
+        trialCallId: null, trialModelCall: null } } : {}) };
+
+  let clock = 0, edits = 0, routingCalls = 0;
+  const effects = [], checked = [], requests = [];
+  const store = new MemoryRunStore();
+  t.after(() => store.close?.());
+  const kernel = new NativeKernel({ store, digest, owner: 'takeover-opening', monotonicNow: () => clock,
+    routingTakeover: { enabled: () => true, returnsToDefault: () => false, async select() { return null; } },
+    ports: {
+      context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
+        async countText({ text }) { return Math.ceil(text.length / 4); },
+        async countRequest({ messages }) {
+          return 100 + Math.ceil(messages.reduce((total, message) => total + (message.content?.length ?? 0), 0) / 4);
+        } } },
+      workspace: { async observe() { return { status: 'ok', revision: 'v' + (1 + edits), changedPaths: [] }; } },
+      model: { async generate(request) {
+        if (request.purpose === 'compaction')
+          return { kind: 'final_candidate', text: 'The bound check failed. Repair and recheck.', toolCalls: [], usage: emptyUsage() };
+        clock += 5_000;
+        if (!request.routingModel) return { kind: 'final_candidate', text: 'Done', toolCalls: [], usage: emptyUsage() };
+        // The takeover model repairs from the opening material without a read of its own.
+        requests.push({ tools: request.tools.map(item => item.name), messages: request.messages });
+        routingCalls++;
+        return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
+          callId: 'takeover-edit', arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] };
+      } },
+      tools: { async execute({ call }) {
+        effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command));
+        if (call.name === 'read_workspace_file') return { status: 'ok', content: { ok: true, path: call.arguments.path,
+          content: call.arguments.path === 'smoke.test.cjs' ? source.smoke : source.module, partial: false, truncated: false } };
+        if (call.name === 'edit_workspace_file') { edits++;
+          return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
+        assert.equal(call.arguments.command, command);
+        const revision = 'v' + (1 + edits);
+        checked.push(revision);
+        return { status: 'ok', content: { command, exit_code: revision === 'v2' ? 0 : 1, backend: 'sandbox/local_process',
+          evidence_incomplete: false, stdout } };
+      } },
+      verification: { async verify(request) {
+        const revision = 'v' + (1 + edits);
+        const status = !checked.includes(revision) ? 'not_run' : revision === 'v2' ? 'passed' : 'failed';
+        return verificationReport(request, { status: status === 'not_run' ? 'unverified' : status, workspaceDependency: 'required',
+          checks: checks(status, revision) });
+      } },
+    } });
+  store.create(config, snapshot);
+  const lease = store.acquire(scope, 'run', 'earlier-worker', 0, 1000);
+  store.commit(scope, 'run', lease, 1, snapshot.revision, transition(snapshot, start, []));
+  store.release(scope, 'run', lease);
+  const result = await kernel.runUntilIdle(scope, 'run');
+  return { result, effects, checked, requests, routingCalls, events: store.events(scope, 'run') };
+}
+
+const receiptOf = revision => JSON.stringify({ command, exit_code: 1, backend: 'sandbox/local_process', evidence_incomplete: false,
+  stdout: '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)' });
+
+test('the first request of a takeover model opens with the check of the current revision and the source its failure locates', async t => {
+  const { result, effects, checked, requests, routingCalls, events } = await opening(t, {});
+  // No result existed for the revision in front of the takeover model. The host obtained it once,
+  // before the first request, and then read the file the failure points to.
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js',
+    'run_command:' + command]);
+  assert.deepEqual(checked, ['v1', 'v2']);
+  assert.equal(routingCalls, 1);
+  assert.equal(result.outcome, 'verified');
+  const [first] = requests;
+  assert.ok(first.messages.some(message => message.role === 'tool' && String(message.content).includes('"exit_code":1')));
+  assert.ok(first.messages.some(message => String(message.content).includes('test_eval_parity failed')));
+  assert.ok(first.messages.some(message => message.role === 'tool' && String(message.content).includes('score(), 5')));
+  assert.ok(first.tools.includes('edit_workspace_file'));
+  assert.ok(first.tools.includes('read_workspace_file'));
+  assert.equal(events.filter(event => event.kind === 'verification.command_scheduled').length, 2);
+});
+
+test('a failure receipt of the current revision is reused at the opening instead of running the check again', async t => {
+  const { result, effects, checked, requests } = await opening(t, { checkedBefore: true, receipt: receiptOf('v1') });
+  assert.deepEqual(effects.slice(0, 2), ['read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);
+  assert.deepEqual(checked, ['v2']);
+  assert.ok(requests[0].messages.some(message => message.role === 'tool' && message.callId === 'earlier-check'));
+  assert.equal(result.outcome, 'verified');
+});
+
+test('the note of a takeover states the revision it continues on and the opening of its first request', () => {
+  const takeover = routingHandoffNote('reasoning_cutoff', { workspaceRevision: 'v1', modifiedPaths: ['evalbench/evaluate.py'], returning: false });
+  assert.equal(takeover.kind, 'routing_handoff');
+  assert.deepEqual(Object.keys(JSON.parse(takeover.content)), ['blocker', 'instruction', 'modifiedPaths', 'type', 'workspaceRevision']);
+  assert.match(takeover.content, /"modifiedPaths":\["evalbench\/evaluate.py"\]/);
+  assert.match(takeover.content, /"workspaceRevision":"v1"/);
+  assert.match(takeover.content, /Start from that failure: change the related source with the edit tools/);
+  assert.match(takeover.content, /Read another file only when the fix cannot be written without it/);
+  // A return to the original model keeps the instruction that model already follows.
+  const returned = routingHandoffNote('repair_budget_exhausted', { workspaceRevision: 'v1', modifiedPaths: [], returning: true });
+  assert.equal(JSON.parse(returned.content).workspaceRevision, undefined);
+  assert.equal(JSON.parse(returned.content).modifiedPaths, undefined);
+  assert.match(returned.content, /Use retained observations as verified facts/);
+});
+
+test('a streak of refused commands does not stop the host reading the failure source at the opening', async t => {
+  const { result, effects, checked } = await opening(t, { checkedBefore: true, receipt: receiptOf('v1'), exhausted: true });
+  assert.deepEqual(effects.slice(0, 2), ['read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js']);
+  assert.deepEqual(checked, ['v2']);
+  assert.equal(result.outcome, 'verified');
+});

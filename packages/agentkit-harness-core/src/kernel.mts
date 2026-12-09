@@ -28,7 +28,7 @@ import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1414,10 +1414,9 @@ export class NativeKernel {
                 }
                 // Rebuild the next request with the admitted checkpoint and the
                 // handoff note at the tail. Existing effects remain in this Run.
-                changes.messages = [...snapshot.messages, { role: 'user', kind: 'routing_handoff',
-                  content: canonical({ type: 'routing_handoff',
-                    blocker: snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
-                    instruction: 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.' }) }];
+                changes.messages = [...snapshot.messages, routingHandoffNote(snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
+                  { workspaceRevision: snapshot.workspaceRevision, modifiedPaths: snapshot.workspaceModifiedPaths,
+                    returning: pending.returnToDefault === true })];
                 changes.preparedContext = null;
                 const path = configuration.hostVerification?.workspaceScopePath;
                 const retainedSource = path && retainedTakeoverSource(snapshot, result.messages, path, this.digest);

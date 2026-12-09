@@ -29,7 +29,7 @@ import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvide
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn,
-  retryAfterActionWindow, routingActionWindowNote, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1916,16 +1916,20 @@ export class NativeKernel {
       && !review && !intent.payload.finalizationOnly
       && beforeCall.context.reasoningOffGoalRevision === beforeCall.goalRevision
       && !beforeCall.planMode?.active && workspaceAcceptanceCommand(beforeCall, configuration) !== null;
-    const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
+    const taskRequest = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined;
+    const toolChoice = taskRequest
       ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
       : undefined;
+    // The request that follows the note of an exhausted action window is the model's last chance to
+    // act before a handback: on an endpoint that honours the choice, it ends in a tool call.
+    const windowAction = taskRequest && actionWindowNotePending(beforeCall);
     const automaticRepair = !review && !intent.payload.finalizationOnly
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
       ...(reasoningActionRecovery && firstCutoffRetry || cutoffPhase ? { reasoningCutoffRetry: true as const } : {}),
       ...(reasoningActionRecovery && firstAdvisedRepair ? { advisedRepairRetry: true as const } : {}),
       ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
-      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
+      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired || windowAction ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,

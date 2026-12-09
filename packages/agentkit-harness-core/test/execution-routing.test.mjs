@@ -203,9 +203,10 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
             failureDiagnostic: { contract: 'model-failure-diagnostic/v1', phase: 'http-error', protocol: 'openai-chat',
               httpStatus: authFailure ? 401 : 400, code: authFailure ? 'http_authentication' : 'http_client' } };
           if (!stream.startsWith('cutoff')) {
-            // The repeated request carries the note that asks for the action.
-            if (windowRetry && cutoffs > 1) assert.ok(request.messages.some(message => message.kind === 'routing_handoff'
-              && message.content.includes('action_window_exhausted')));
+            // The repeated request carries the note that asks for the action, and asks the endpoint
+            // for a tool call. The first request leaves the choice to the model.
+            if (windowRetry && cutoffs > 1) assert.equal(request.toolChoice, 'required');
+            if (windowRetry && cutoffs === 1) assert.notEqual(request.toolChoice, 'required');
             if (windowRetry && cutoffs > 1) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'edit_workspace_file', callId: 'takeover-edit', arguments: { path: 'module.js' } }] };
             if (!lastSlot) emit({ kind: 'thinking', text: 'Considering the failed check' });

@@ -132,6 +132,17 @@ export function routingActionWindowNote(): Message {
   return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'action_window_exhausted',
     instruction: 'The previous request ended without an action and nothing of it was kept. Do not reason at length or read further unless a file you need is missing. Change the file the failure points at with one edit now; the host checks the new revision and a later request can repair it.' }) };
 }
+/** Whether the next request is the one the note of an exhausted action window asks for: the note is
+ * the last Host message and the takeover model has not answered it. */
+export function actionWindowNotePending(snapshot: RunSnapshot): boolean {
+  for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role === 'assistant' || message.role === 'tool') return false;
+    if (message.kind !== 'routing_handoff') continue;
+    try { return (JSON.parse(message.content) as Record<string, unknown>)?.blocker === 'action_window_exhausted'; } catch { return false; }
+  }
+  return false;
+}
 
 export function grantRoutingRepair(snapshot: RunSnapshot, config: RunConfiguration, remainingMs: number, resume = false): RoutingTakeoverState | undefined {
   const state = snapshot.executionRoutingTakeover, active = state?.active, limits = active?.limits;

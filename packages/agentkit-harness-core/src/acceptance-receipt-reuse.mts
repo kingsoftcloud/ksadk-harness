@@ -54,11 +54,20 @@ function precedingAcceptanceIds(snapshot: RunSnapshot, config: RunConfiguration,
   }
 }
 
+/** The workspace is on a revision this Run may have checked before. A file changed back to an
+ * earlier content puts it there; whether a receipt of that revision exists is read from the record. */
+function earlierRevisionPossible(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+    && snapshot.workspaceObservationStatus === 'captured' && !!snapshot.workspaceRevision
+    && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length
+    && workspaceReceiptDeliveryRequested(snapshot, config);
+}
+
 export function acceptanceReuseCommand(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall): string | null {
   const command = workspaceAcceptanceCommand(snapshot, config);
   if (!command || !rootAcceptanceArguments(call, config, command)) return null;
   return verifierConfirmsAcceptance(snapshot, config) || precedingAcceptanceIds(snapshot, config, call, command)
-    ? command : null;
+    || earlierRevisionPossible(snapshot, config) ? command : null;
 }
 
 /** Resolve committed evidence from the current verifier or preceding identical calls
@@ -70,14 +79,17 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
   if (!args || workspaceAcceptanceCommand(snapshot, configuration) !== command) return;
   const previousInBatch = precedingAcceptanceIds(snapshot, configuration, call, command);
   const verifierAllowsReuse = verifierConfirmsAcceptance(snapshot, configuration);
-  if (!previousInBatch && !verifierAllowsReuse) return;
+  // A receipt of the revision the workspace is on now, from whatever came before: the same command
+  // on the same content has the same result.
+  const earlierRevision = earlierRevisionPossible(snapshot, configuration);
+  if (!previousInBatch && !verifierAllowsReuse && !earlierRevision) return;
   const required = configuration.contract.acceptance.find(item => item.required);
   const report = snapshot.verification;
   const status = acceptanceReceiptStatus(configuration, report);
   const check = verifierAllowsReuse ? report?.checks.find(item => item.id === required?.id && item.verifierId === required?.verifierRef
     && item.verifierVersion === required?.verifierVersion && item.verificationMethod === 'deterministic'
     && item.status === status) : undefined;
-  if (!check && !previousInBatch) return;
+  if (!check && !previousInBatch && !earlierRevision) return;
   const cited = new Set(check?.evidenceRefs);
   const initialCommandId = configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
     && snapshot.context.executorInitialRead === snapshot.workspaceRevision && args.timeout == null
@@ -89,11 +101,11 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
       batchOperations.add(intent.operationKey);
   }
   for (const event of record.events) {
-    if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId) continue;
+    if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId && !earlierRevision) continue;
     const operationKey = event.payload.operationKey;
     const citedByVerifier = cited.has(event.eventId);
     const batchEvidence = typeof operationKey === 'string' && batchOperations.has(operationKey);
-    if (!citedByVerifier && !batchEvidence) continue;
+    if (!citedByVerifier && !batchEvidence && !earlierRevision) continue;
     const original = record.intents.find(intent => intent.operationKey === operationKey && intent.kind === 'tool');
     const calls = original?.payload.calls as ToolCall[] | undefined;
     const previous = calls?.length === 1 ? calls[0] : undefined;
@@ -116,7 +128,7 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
       content: { code: 'workspace_acceptance_receipt_reused', status: 'reused', executed: false, command,
         exit_code: content.exit_code!, original_task_id: content.task_id, original_call_id: previous.callId,
         evidence_event_id: event.eventId, verification_summary: citedByVerifier ? check?.safeSummary ?? '' : '',
-        instruction: !citedByVerifier
+        instruction: batchEvidence
           ? 'This exact check already ran in the current tool batch. Use the recorded result. Required verification still applies.'
           : status === 'blocked'
             ? 'The command succeeded on this revision. Resolve the scope issue in the verification summary before delivering.'

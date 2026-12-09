@@ -329,6 +329,62 @@ for (const scenario of ['same revision', 'external change', 'different timeout',
   });
 }
 
+test('a workspace changed back to an earlier revision reuses the receipt of that revision', async () => {
+  // Commands of the model change the workspace twice. The second change puts it back on the
+  // revision the first check ran on: the declared command is not run for that revision again.
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test', workspace = '/workspace';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    modelSurface: { contract: 'bound-model-surface/v1',
+      environment: { workspaceRoot: workspace, cwd: workspace, platform: 'linux', date: '2026-12-06',
+        commandCwd: workspace, commandBackend: 'local_process', environmentNames: [], supportsImages: false } },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } })] });
+  const store = new MemoryRunStore(), executed = [];
+  let modelCalls = 0, revision = 'v0';
+  const observation = () => ({ contract: 'agentkit.workspace-change-observation/v1', status: 'captured', reason: null, revision });
+  const kernel = new NativeKernel({ store, owner: 'test', digest, ports: {
+    workspace: { async observe() { return { status: 'ok', revision, changedPaths: [], reason: null }; } },
+    tools: { async execute({ call }) {
+      const declared = call.arguments.command === command;
+      executed.push(call.callId + '@' + revision);
+      return { status: 'ok', content: { ok: true, task_id: 'task-' + call.callId, command: call.arguments.command, backend: 'sandbox/local_process',
+        status: 'failed', exit_code: 1, evidence_incomplete: false }, workspaceChangedPaths: declared ? [] : ['module.js'],
+        workspaceChangeObservation: observation() };
+    } },
+    model: { async generate(request) {
+      modelCalls++;
+      const reused = request.messages.find(message => message.role === 'tool' && message.name === 'run_command'
+        && message.content.includes('workspace_acceptance_receipt_reused'));
+      if (reused || modelCalls > 8) {
+        assert.equal(JSON.parse(reused?.content).original_task_id, 'task-original');
+        return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
+      }
+      const script = [['original', command], ['change', 'python fix.py'], ['second', command], ['revert', 'git checkout -- module.js']];
+      const [callId, issued] = script[modelCalls - 1] ?? ['again-' + modelCalls, command];
+      if (issued !== command) revision = callId === 'revert' ? 'v0' : 'v1';
+      return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'run_command', callId, arguments: { command: issued } }] };
+    } },
+    verification: { async verify(request) {
+      const current = store.load(scope, 'run');
+      const key = current.receipts.findLast(receipt => receipt.result.results?.some(result => result.content?.backend === 'sandbox/local_process'))?.operationKey;
+      const evidence = current.events.find(event => event.kind === 'effect.settled' && event.payload.operationKey === key);
+      assert.ok(evidence);
+      return verificationReport(request, { status: 'failed', reason: 'required_test_failed', workspaceDependency: 'required',
+        failureFingerprint: 'required_test_failed',
+        checks: [{ id: 'test', status: 'failed', verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          evidenceRefs: [evidence.eventId], repairable: true, safeSummary: 'One required test failed.' }] });
+    } } } });
+  kernel.start(snapshot, config);
+  await kernel.runUntilIdle(scope, 'run');
+  assert.equal(modelCalls, 6);
+  assert.deepEqual(executed.filter(entry => entry.endsWith('@v0')), ['original@v0', 'revert@v0']);
+});
+
 for (const variation of ['same batch', 'changed workspace', 'different timeout', 'incomplete receipt']) {
   test(`declared acceptance in one tool batch: ${variation}`, async () => {
     const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';

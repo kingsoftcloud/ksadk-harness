@@ -825,7 +825,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
       messages: [...snapshot.messages, ...pendingHookFeedback(snapshot), ...snapshot.queuedGuidance], queuedGuidance: [], preparedContext: null,
     });
     const first = snapshot.pendingTools[0]!;
-    const refused = refuseUndiagnosedToolAction(snapshot, first, digest);
+    const refused = refuseUndiagnosedToolAction(snapshot, first, digest, config);
     if (refused) return refused;
     const definition = config.tools.find(tool => tool.name === first.name);
     if (!definition || config.contract.allowedToolNames !== null && !config.contract.allowedToolNames.includes(first.name)) {
@@ -854,7 +854,7 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     if (pre) return pre;
     return reserveDiagnosticTrial(snapshot, first,
       prepareEffect(snapshot, 'tool', 'executing_tools', { calls: calls.map(objectValue), interaction: snapshot.interaction },
-        { interaction: null }), digest);
+        { interaction: null }), digest, config);
   }
   if (snapshot.phase === 'verifying') {
     invariant(snapshot.candidate, 'verification_candidate_missing');

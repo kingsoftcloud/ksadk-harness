@@ -1,6 +1,7 @@
 import type { CommitBatch, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResult } from './contracts.mjs';
 import { canonical, copy } from './values.mjs';
 import { transition } from './transitions.mjs';
+import { workspaceAcceptanceCallId, workspaceAcceptanceCommand } from './verification.mjs';
 
 type Digest = (value: unknown) => string;
 export const toolErrorRecoveryEnabled = (config: RunConfiguration): boolean =>
@@ -95,14 +96,24 @@ export function toolErrorRecoveryBoundary(snapshot: RunSnapshot, config: RunConf
   [{ kind: 'tool.error_recovery_started', payload: { failedTool: streak.action.name, modelCallAllowance: allowance } }]);
 }
 
-export function guardedToolErrorAction(snapshot: RunSnapshot, call: ToolCall, digest: Digest): boolean {
+/** The Host's scheduled acceptance is its own verification of a revision, not the model repeating
+ * a failed action. It neither waits for a diagnostic observation nor spends the model's one trial. */
+function hostAcceptanceCall(snapshot: RunSnapshot, call: ToolCall, config: RunConfiguration | undefined, digest: Digest): boolean {
+  const command = config && workspaceAcceptanceCommand(snapshot, config);
+  return !!command && call.callId === workspaceAcceptanceCallId(snapshot, command, digest);
+}
+
+export function guardedToolErrorAction(snapshot: RunSnapshot, call: ToolCall, digest: Digest,
+  config?: RunConfiguration): boolean {
   const recovery = snapshot.toolErrorRecovery;
-  return !!recovery && recovery.action.name === call.name
+  if (!recovery || hostAcceptanceCall(snapshot, call, config, digest)) return false;
+  return recovery.action.name === call.name
     && (recovery.action.argumentsDigest === null || recovery.action.argumentsDigest === digest(call.arguments));
 }
 
-export function refuseUndiagnosedToolAction(snapshot: RunSnapshot, call: ToolCall, digest: Digest): CommitBatch | null {
-  if (!guardedToolErrorAction(snapshot, call, digest)) return null;
+export function refuseUndiagnosedToolAction(snapshot: RunSnapshot, call: ToolCall, digest: Digest,
+  config?: RunConfiguration): CommitBatch | null {
+  if (!guardedToolErrorAction(snapshot, call, digest, config)) return null;
   const recovery = snapshot.toolErrorRecovery!;
   if (recovery.diagnosticObservationSeen && !recovery.trialConsumed && recovery.trialCallId === null
     && (recovery.diagnosticModelCall === null || snapshot.usage.modelCalls > recovery.diagnosticModelCall)
@@ -115,8 +126,9 @@ export function refuseUndiagnosedToolAction(snapshot: RunSnapshot, call: ToolCal
 }
 
 /** Trial reservation and original execution intent share one durable commit. */
-export function reserveDiagnosticTrial(snapshot: RunSnapshot, call: ToolCall, batch: CommitBatch, digest: Digest): CommitBatch {
-  if (!guardedToolErrorAction(snapshot, call, digest)) return batch;
+export function reserveDiagnosticTrial(snapshot: RunSnapshot, call: ToolCall, batch: CommitBatch, digest: Digest,
+  config?: RunConfiguration): CommitBatch {
+  if (!guardedToolErrorAction(snapshot, call, digest, config)) return batch;
   return { ...batch, snapshot: { ...batch.snapshot, toolErrorRecovery: { ...snapshot.toolErrorRecovery!,
     trialConsumed: true, trialCallId: call.callId, trialModelCall: snapshot.usage.modelCalls } } };
 }

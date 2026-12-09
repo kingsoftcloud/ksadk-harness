@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { NativeKernel, MemoryRunStore, emptyUsage, configure, canonical, contextContinuity, plan,
   refuseUndiagnosedToolAction, advanceObservedProgress, advanceToolErrorStreak } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
-import { returnToolErrorRecovery, toolErrorRecoveryBoundary } from '../dist/tool-error-recovery.mjs';
+import { reserveDiagnosticTrial, returnToolErrorRecovery, toolErrorRecoveryBoundary } from '../dist/tool-error-recovery.mjs';
+import { workspaceAcceptanceCallId, workspaceAcceptanceCommand } from '../dist/index.mjs';
 import { fixture, tool, scope, digest, acceptance, verificationReport } from './fixtures.mjs';
 
 const write = tool({ name: 'write', readOnly: false, concurrentSafe: false });
@@ -305,4 +306,74 @@ for (const parallel of [false, true]) test(`safe read timeout settles separately
   assert.deepEqual(results.map(result => result.callId), batch.map(call => call.callId));
   assert.equal(JSON.parse(results[0].content).code, 'tool_timeout');
   if (parallel) assert.equal(JSON.parse(results[1].content), 'kept');
+});
+
+test('the Host-scheduled acceptance is not a refused repeat and does not spend the trial of the model', () => {
+  const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' }, command = 'node --test smoke.test.cjs';
+  const { snapshot, config } = fixture({ toolErrorRecoveryPolicy: 'diagnose-before-repeat/v2', toolErrorRecoveryModelCalls: 10,
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false }), read],
+    contract: { objective: 'Write and verify', acceptance: [acceptance(verifier)] },
+    hostVerification: { ...verifier, bindingDigest: 'sha256:' + 'a'.repeat(64), evidenceTools: ['run_command'], contextSourceId: null,
+      workspaceReceiptDelivery: true, acceptanceCommand: command } });
+  const revision = 'sha256:' + 'c'.repeat(64);
+  // The source model repeated a refused command; nothing has changed in the workspace since.
+  const state = { ...snapshot, workspaceRevision: revision, toolErrorRecovery: { action: { name: 'run_command', argumentsDigest: null },
+    failureFingerprint: 'unavailable', startedModelCall: 6, priorModelCallsSpent: 0, observationRevision: 0,
+    goalRevision: snapshot.goalRevision, workspaceRevision: revision, diagnosticObservationSeen: false, diagnosticModelCall: null,
+    trialConsumed: false, trialCallId: null, trialModelCall: null } };
+  const scheduled = { callId: workspaceAcceptanceCallId(state, command, digest), name: 'run_command', arguments: { command } };
+  const pending = call => ({ ...state, pendingTools: [call] });
+  const batch = { snapshot: pending(scheduled), messages: [], events: [] };
+  assert.equal(workspaceAcceptanceCommand(state, config), command);
+  assert.equal(refuseUndiagnosedToolAction(pending(scheduled), scheduled, digest, config), null);
+  assert.equal(reserveDiagnosticTrial(pending(scheduled), scheduled, batch, digest, config), batch);
+  // The same command asked for by the model stays a refused repeat until it diagnoses the failure.
+  const own = { ...scheduled, callId: 'call-own' };
+  assert.equal(refuseUndiagnosedToolAction(pending(own), own, digest, config).events[0].kind, 'tool.error_recovery_refused');
+  assert.notEqual(reserveDiagnosticTrial(pending(own), own, batch, digest, config), batch);
+  // Without the Run configuration the guard cannot tell the Host's call from the model's.
+  assert.equal(refuseUndiagnosedToolAction(pending(scheduled), scheduled, digest).events[0].kind, 'tool.error_recovery_refused');
+});
+
+test('the Host runs its scheduled acceptance while the model is refused the same command', async t => {
+  const verifierRef = 'engine.workspace-command-receipt', item = acceptance({ verifierRef });
+  const { config, snapshot } = fixture({
+    toolErrorRecoveryPolicy: 'diagnose-before-repeat/v1', toolErrorRecoveryModelCalls: 3,
+    contract: { objective: '验收命令：`npm test`', acceptance: [item] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+    limits: { maxModelCalls: 1, finalizationReserveModelCalls: 1 },
+  });
+  // The repeated-error guard is active for the command when the Host schedules the missing check.
+  const guarded = { ...snapshot, toolErrorRecovery: { action: { name: 'run_command', argumentsDigest: null }, failureFingerprint: 'denied',
+    startedModelCall: 0, priorModelCallsSpent: 0, observationRevision: 0, goalRevision: snapshot.goalRevision,
+    workspaceRevision: snapshot.workspaceRevision, diagnosticObservationSeen: false, diagnosticModelCall: null,
+    trialConsumed: false, trialCallId: null, trialModelCall: null } };
+  const store = new MemoryRunStore();
+  let commands = 0;
+  const kernel = new NativeKernel({ store, owner: 'acceptance', digest, ports: {
+    model: { async generate() { assert.fail('The explicitly required command is the whole deliverable'); } },
+    workspace: { async observe() { return { status: 'ok', revision: 'same-workspace', changedPaths: [] }; } },
+    tools: { async execute({ call }) {
+      commands++;
+      assert.equal(call.name, 'run_command');
+      assert.deepEqual(call.arguments, { command: 'npm test' });
+      return { status: 'ok', content: { backend: 'sandbox/local_process', evidence_incomplete: false, exit_code: 0 } };
+    } },
+    verification: { async verify(request) {
+      assert.equal(request.candidate.purpose, 'checkpoint');
+      return verificationReport(request, { status: commands ? 'passed' : 'unverified', workspaceDependency: 'required',
+        checks: [{ id: item.id, status: commands ? 'passed' : 'not_run', verifierId: verifierRef, verifierVersion: '1',
+          verificationMethod: 'deterministic', repairable: !commands, safeSummary: 'Current command status', evidenceRefs: ['observed'] }] });
+    } },
+  } });
+  // A Run resumed with the guard already active, as a takeover after a repeated refusal finds it.
+  store.create(config, guarded);
+  kernel.attach(scope, "run", config);
+  t.after(() => store.close?.());
+  const result = await kernel.runUntilIdle(scope, 'run');
+  assert.equal(commands, 1, 'the scheduled acceptance is dispatched');
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.outcome, 'verified');
 });

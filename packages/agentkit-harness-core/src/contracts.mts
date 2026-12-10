@@ -265,6 +265,9 @@ export interface ContextHistory {
   /** A bounded takeover that left out the reasoning of its earlier turns to fit a request keeps it out
    * of its later requests, so that the request prefix stops moving. */
   reasoningReplayReleased?: true;
+  /** Journal indexes of the turns of a bounded takeover model whose reasoning is sent back as its end
+   * only, so that a request fits. They stay so for the rest of the bounded phase. */
+  reasoningReplayTrimmed?: number[];
   /** The requests a bounded takeover model has been sent since the handover. */
   boundedRequests?: number;
 }
@@ -309,7 +312,7 @@ export interface ContextRetirement {
   held: number; before: number; newly: { tool: string; path?: string; host?: string }[];
   /** The request leaves out the reasoning the provider would get back for the earlier turns of the
    * takeover model, and counts its input as this, from what the provider counted for the request before. */
-  reasoningReleased?: true; plannedInput?: number;
+  reasoningReleased?: true; reasoningTrimmed?: true; plannedInput?: number;
 }
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];

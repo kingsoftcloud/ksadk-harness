@@ -682,6 +682,36 @@ test('the request repeated after an ended first response carries the reasoning, 
   assert.match(JSON.parse(requests[1].messages.at(-1).content).instruction, /The reasoning you had written is kept in your preceding message/);
 });
 
+test('a request of a takeover model that needs room sends the reasoning of the latest turn as its end before a file the host supplied', async t => {
+  // In a recorded round of the parser checkpoint one turn of the takeover model held 8610 characters of
+  // reasoning. Sent back whole, it took the place of two files the host had supplied in the request after
+  // it, and the model read both again in the request after that. The end of the reasoning is sent back
+  // in its place, and stays so for the requests that follow.
+  const read = { name: 'read_workspace_file', arguments: { path: 'smoke.test.cjs' } };
+  const options = { edited: true, history: true, countReplay: true, script: [[read], [read]], reasoning: [16_000, 16_000],
+    module: 'x'.repeat(4000) + '\nreturn 4;', support: [['later.txt', 'y'.repeat(2000)], ['smoke.test.cjs', 'z'.repeat(2000)]] };
+  const roomy = await opening(t, { ...options, inputTokens: 12_000 });
+  assert.equal(roomy.result.outcome, 'verified');
+  const base = roomy.events.filter(event => event.kind === 'context.planned')[0].payload.admission.countedInputTokens;
+  // The request after the first turn adds what the model read and 4000 tokens of reasoning.
+  const { result, events, requests } = await opening(t, { ...options, inputTokens: base + 2500 });
+  const planned = events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  const plans = JSON.stringify(planned.map(item => [item.reason, item.admission?.countedInputTokens, item.retirement ?? null]));
+  assert.equal(planned[1].retirement?.reasoningTrimmed, true, plans);
+  // No group gave way: both pages the host supplied are still in the request.
+  assert.deepEqual(planned[1].retirement.newly, [], plans);
+  const supplied = request => request.messages.filter(message => message.role === 'tool' && String(message.callId).startsWith('takeover-support-'));
+  assert.ok(supplied(requests[1]).length >= 2, plans);
+  const turns = request => request.messages.filter(message => message.role === 'assistant' && message.providerReplay);
+  assert.deepEqual(turns(requests[1]).map(message => message.providerReplay.reasoningContent.length), [2_000]);
+  assert.equal(turns(requests[1])[0].providerReplay.reasoningContent, 'r'.repeat(2_000));
+  // The request that follows has no room for both turns: the reasoning of the first turn is left out, as
+  // that of an earlier turn is, and the second is sent as its end.
+  assert.ok(requests.length >= 3, plans);
+  assert.deepEqual(turns(requests[2]).map(message => message.providerReplay.reasoningContent.length), [0, 2_000]);
+  assert.equal(result.outcome, 'verified');
+});
+
 test('a later request of a takeover model counts as the provider counted the one before it, and the estimate of what it adds', async t => {
   // In the recorded rounds of the parser checkpoint the provider counted 0.786 of the estimate of each
   // first request. A second request that adds little is sent whole: the count the provider gave the
@@ -705,7 +735,7 @@ test('a later request of a takeover model counts as the provider counted the one
   assert.ok(fitted.retirement?.newly.length > 0);
 });
 
-test('the module the file under repair imports stays after the first change of the takeover model, and files the Run merely read give way', async t => {
+test('the module the file under repair imports stays after the first change of the takeover model', async t => {
   // The file under repair is read by the host in two parts. Judged by its parts, the module it imports
   // ranked with the files the Run had merely read, and a request short of room gave it up with them.
   // It follows the files the failure relates to: the request after the change gives up one of the other
@@ -721,9 +751,10 @@ test('the module the file under repair imports stays after the first change of t
     ['smoke.test.cjs', 'a.txt', 'b.txt', 'c.txt', 'helper.js']);
   const planned = events.filter(event => event.kind === 'context.planned').map(event => event.payload);
   const fitted = planned[1];
-  // One of the other files gives way to fit the limit; the module and the other two stay.
-  assert.deepEqual(fitted.retirement.newly.filter(item => item.host).map(item => item.path), ['a.txt']);
-  assert.ok(!fitted.retirement.newly.some(item => item.path === 'helper.js'));
+  // The reasoning of the turn is sent as its end to fit the limit: no file gives way, and in particular
+  // the module the file under repair imports stays.
+  assert.equal(fitted.retirement.reasoningTrimmed, true);
+  assert.deepEqual(fitted.retirement.newly, []);
   assert.ok(fitted.admission.countedInputTokens <= 7200);
   assert.equal(result.outcome, 'verified');
 });

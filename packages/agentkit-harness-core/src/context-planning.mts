@@ -699,6 +699,9 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
  * supplied, what the model read in its latest turns, the reasoning the host handed back, and last the
  * newest output of a check. */
 type RetirementGroup = ReadonlySet<number | undefined>;
+/** How much of the reasoning of a turn is sent back once a request can hold it as its end only. */
+export const replayTailChars = 2_000;
+
 export function boundedRetirementRank(start: number | undefined, tiers: { critical: RetirementGroup; handedBack: RetirementGroup;
   recent: RetirementGroup; last: RetirementGroup; kept: RetirementGroup; related: RetirementGroup; ownTables: RetirementGroup;
   generic: RetirementGroup; tables: RetirementGroup; checkOutput: RetirementGroup }): number {
@@ -1280,7 +1283,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   // the output of the check, and the model spent its remaining requests on reading them again. The
   // latest turn keeps its reasoning: it is the one the model acts on, and a provider that thinks
   // between tool calls expects it back. Both endpoints of the chain accept a tool loop without it.
-  let reasoningReleased = state.history?.reasoningReplayReleased === true;
+  let reasoningReleased = state.history?.reasoningReplayReleased === true, reasoningTrimmed = false;
   let handoffAt = -1;
   for (const [index, message] of snapshot.messages.entries()) if (message.kind === 'routing_handoff') handoffAt = index;
   // A call the host scheduled itself: a read it made for a takeover, or the check of the acceptance command.
@@ -1300,8 +1303,13 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) => {
     const chosen = new Set(selected), latest = latestTurn(selected);
     return withSummary(selected.map(index => { let message = copy(planningMessages[index]!);
+      const replay = message.providerReplay?.reasoningContent;
       if (reasoningReleased && boundedView && replays(index, latest))
         message = { ...message, providerReplay: { ...message.providerReplay, reasoningContent: '' } };
+      // The reasoning of a turn the request can hold as its end only.
+      else if (boundedView && typeof replay === 'string' && replay.length > replayTailChars
+        && (state.history?.reasoningReplayTrimmed ?? []).includes(index))
+        message = { ...message, providerReplay: { ...message.providerReplay, reasoningContent: replay.slice(-replayTailChars) } };
       const call = index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined;
       return boundedView ? editReceiptWithoutDiff(hostPageWithoutProvenance(message, call), call) : message; }),
     summary, continuity, additions);
@@ -1492,6 +1500,20 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
         keptCount = await countView(kept);
         if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
       }
+      // The reasoning of the turn the model acts on is sent as its end before a group gives way. In a
+      // recorded round of the parser checkpoint one turn of the takeover model held 8610 characters of
+      // reasoning; the request after it gave up two files the host had supplied, and the model read both
+      // again in the request after that.
+      const acting = latestTurn(kept), replay = acting >= 0 ? planningMessages[acting]!.providerReplay?.reasoningContent : undefined;
+      if (typeof replay === 'string' && replay.length > replayTailChars
+        && !(state.history?.reasoningReplayTrimmed ?? []).includes(acting)) {
+        reasoningTrimmed = true;
+        // The turn the release above may have recorded stays recorded.
+        state.history ??= history;
+        state.history = { ...state.history, reasoningReplayTrimmed: [...(state.history.reasoningReplayTrimmed ?? []), acting] };
+        keptCount = await countView(kept);
+        if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
+      }
       const room = await withRoom();
       // The exact fit remains the fallback when the working size cannot be reached.
       return settle(room ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
@@ -1504,11 +1526,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' || activeRoute?.limits
       ? await held() ?? await exact() : await exact();
     // A first request that needed nothing retired goes on as any request that fits.
-    if (fitted && (!fits || fitted.newlyRetired.length || reasoningReleased)) {
+    if (fitted && (!fits || fitted.newlyRetired.length || reasoningReleased || reasoningTrimmed)) {
       // What the request gave up is reported by name, so that a recorded round shows which reads a
       // fit retired and whether the model read them again.
       acceptedRetirement = { held: (history.retiredGroups ?? []).length, before: counted,
-        ...(reasoningReleased ? { reasoningReleased: true } : {}),
+        ...(reasoningReleased ? { reasoningReleased: true } : {}), ...(reasoningTrimmed ? { reasoningTrimmed: true } : {}),
         ...(countedInput(fitted.counted) !== fitted.counted
           ? { plannedInput: Math.round(countedInput(fitted.counted) * 10) / 10 } : {}),
         newly: fitted.newlyRetired.flatMap(start => (planningMessages[start]!.toolCalls ?? []).map(call => ({ tool: call.name,

@@ -721,7 +721,8 @@ test('a page the host read for a bounded request shows the file and not the prov
   const reads = request => request.messages.filter(message => message.role === 'tool' && message.name === 'read_workspace_file');
   const host = reads(requests[0]).filter(message => String(message.callId).startsWith('takeover-'));
   assert.ok(host.length >= 2, String(host.length));
-  for (const message of host) {
+  // The page of the file under repair is the exception: see the test that follows.
+  for (const message of host.filter(message => !String(message.callId).startsWith('takeover-source-'))) {
     const page = JSON.parse(message.content);
     assert.deepEqual(Object.keys(page).sort(), ['content', 'ok', 'partial', 'path', 'read_range', 'total_lines', 'truncated']);
   }
@@ -731,6 +732,47 @@ test('a page the host read for a bounded request shows the file and not the prov
   assert.equal(own.length, 1);
   assert.equal(own[0].source_sha256, 'a'.repeat(64));
   assert.equal(result.outcome, 'verified');
+});
+
+test('the page of the file under repair shows line numbers and its digest until the takeover model reads or changes that file', async t => {
+  // On the parser checkpoint GLM-5.4 wrote, before its first change, that it needed line numbers and read
+  // the file again although its page was in front of the model: the page had neither the line numbers
+  // nor the digest that an edit by line_range takes from a read.
+  const pages = requests => requests.map(request => request.messages
+    .filter(message => message.role === 'tool' && message.name === 'read_workspace_file' && String(message.callId).startsWith('takeover-source-'))
+    .map(message => JSON.parse(message.content)));
+  const other = { name: 'read_workspace_file', arguments: { path: 'later.txt' } };
+  const kept = await opening(t, { edited: true, provenance: true, script: [[other]], support: [['later.txt', 'y'.repeat(300)]], passAfter: 2 });
+  const [openingPage, laterPage] = pages(kept.requests);
+  assert.equal(openingPage.length, 1);
+  assert.equal(openingPage[0].source_sha256, 'a'.repeat(64));
+  // Numbered as the read tool numbers a page.
+  assert.equal(openingPage[0].content, '1 | def score():\n2 |     return 4\n3 | ');
+  // A read of another file leaves the page as it is.
+  assert.equal(laterPage.length, 1);
+  assert.equal(laterPage[0].content, openingPage[0].content);
+  assert.equal(kept.result.outcome, 'verified');
+  // The read of the model supersedes the page: the numbers of a file the model may change next would
+  // count lines that are no longer there.
+  const own = { name: 'read_workspace_file', arguments: { path: 'module.js', include_line_numbers: true } };
+  const read = await opening(t, { edited: true, provenance: true, script: [[own]], passAfter: 2 });
+  const [before, after] = pages(read.requests);
+  assert.equal(before[0].source_sha256, 'a'.repeat(64));
+  assert.equal(after.length, 1);
+  assert.equal(after[0].source_sha256, undefined);
+  assert.equal(after[0].content, 'def score():\n    return 4\n');
+  // So does a change of the file.
+  const changed = await opening(t, { edited: true, provenance: true, passAfter: 2 });
+  const [, afterChange] = pages(changed.requests);
+  assert.equal(afterChange.length, 1);
+  assert.equal(afterChange[0].source_sha256, undefined);
+  assert.equal(afterChange[0].content, 'def score():\n    return 4\n');
+});
+
+test('the note of a bounded takeover says that the page of the file under repair can be edited as it is', () => {
+  const note = routingHandoffNote('verification-failure', { workspaceRevision: 'v1', modifiedPaths: [], returning: false, modelCalls: 4 });
+  assert.match(note.content, /its page shows line numbers and its source_sha256/);
+  assert.equal(routingHandoffNote('verification-failure', { workspaceRevision: 'v1', modifiedPaths: [], returning: false }).content.includes('source_sha256'), false);
 });
 
 test('the note of a bounded takeover asks for a first change before long deliberation', () => {

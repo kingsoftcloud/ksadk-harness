@@ -1,6 +1,6 @@
 import { unsettledChildren } from './child-runtime.mjs';
 import { canonical } from './values.mjs';
-import { canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
+import { acceptanceTimedOut, canRequestReasoningRepair, workspaceReceiptRepairPending } from './verification.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextPlanningResult, Message, ModelResult, RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult } from './contracts.mjs';
 import { routingTakeoverEvidence, type ExecutionRoutingEvidence } from './execution-routing-evidence.mjs';
@@ -146,10 +146,33 @@ export function retryAfterActionWindow(snapshot: RunSnapshot, config: RunConfigu
 }
 
 /** The note that follows a request of the takeover model that ended without an action. */
-export function routingActionWindowNote(): Message {
+export function routingActionWindowNote(continued = false): Message {
   return { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'action_window_exhausted',
-    instruction: 'The previous request ended without an action and nothing of it was kept. Do not reason at length or read further unless a file you need is missing. Change the file the failure points at with one edit now; the host checks the new revision and a later request can repair it.' }) };
+    instruction: (continued
+      ? 'The host ended your previous response at its time for a first action. The reasoning you had written is kept in your preceding message; nothing else of that response was kept.'
+      : 'The previous request ended without an action and nothing of it was kept.')
+      + ' Continue from that point and do not reason at length or read further unless a file you need is missing. Change the file the failure points at with one edit now; the host checks the new revision and a later request can repair it.' }) };
 }
+
+/** The end of the reasoning a takeover model had written when the host ended its response at the time
+ * for a first action, handed back to it as its own preceding message. Asked again from nothing,
+ * GLM-5.4 on the parser checkpoint reasoned at length again and the host ended the second response as
+ * well. Replaying the ended request with the last 6000 characters of its reasoning, the model began a
+ * change within the window in 7 of 10 tries (4 of them under 5 seconds); asking again from nothing did
+ * so in 1 of 5. The message carries the reasoning the way the provider gives it back between tool
+ * calls, bound to the profile of the takeover model as every replay is. Only the end is kept: it is
+ * what fits beside the opening of a request limited to 20000 input tokens. */
+export function routingCutReasoning(reasoning: string, profile: RunConfiguration['profile']): Message | undefined {
+  const kept = reasoning.slice(-cutReasoningChars);
+  if (!kept.trim() || profile.providerReplayMode !== 'reasoning_content') return undefined;
+  return { role: 'assistant', kind: 'routing_cut_reasoning', content: '',
+    providerReplay: { version: 'model-replay/v1',
+      profileFingerprint: [profile.profileId, profile.profileVersion, profile.compatibilityDigest].map(part => String(part ?? '')).join('\0'),
+      compatibilityDigest: String(profile.compatibilityDigest ?? ''), reasoningContent: kept } };
+}
+/** How much of the reasoning of an ended response is handed back, from its end. */
+export const cutReasoningChars = 6_000;
+
 /** Whether the next request is the one the note of an exhausted action window asks for: the note is
  * the last Host message and the takeover model has not answered it. */
 export function actionWindowNotePending(snapshot: RunSnapshot): boolean {
@@ -166,7 +189,9 @@ export function grantRoutingRepair(snapshot: RunSnapshot, config: RunConfigurati
   const state = snapshot.executionRoutingTakeover, active = state?.active, limits = active?.limits;
   if (!state || !active || !limits || active.budgetRunId !== snapshot.runId || active.startedModelCalls === undefined
     || snapshot.pendingIntent || snapshot.pendingTools.length || unsettledChildren(snapshot).length
-    || !workspaceReceiptRepairPending(snapshot, config)) return;
+    // A check that did not end in the time the host allows for it leaves the revision without a result the
+    // verifier reports as failed. The repair is needed all the same.
+    || !workspaceReceiptRepairPending(snapshot, config) && !acceptanceTimedOut(snapshot, config)) return;
   if (resume ? snapshot.phase !== 'paused' || snapshot.reason !== 'delivery_repair_budget_exhausted'
     : snapshot.phase !== 'preparing_context' || active.repairModelCalls !== undefined) return;
   // No estimate means there is no evidence that extra inference leaves time
@@ -244,7 +269,10 @@ export function routingHandoffNote(blocker: string, handoff: { workspaceRevision
         + (modelCalls === undefined ? '' : ' This takeover allows at most ' + modelCalls + ' model requests in all. A request spent on reading leaves fewer for changing the source and for repairing it after a failed check.'
           // On the parser checkpoint the takeover model read again, in its second request, a file the
           // host had read for its first request.
-          + ' The read_workspace_file results at the end of your first request are files the host read for you at this revision: the source the failure points to, the files the check names or imports, and the data the check reads. Use them as they are; read one again only when it is no longer in front of you.') }) };
+          + ' The read_workspace_file results at the end of your first request are files the host read for you at this revision: the source the failure points to, the files the check names or imports, and the data the check reads. Use them as they are; read one again only when it is no longer in front of you.'
+          // Before its first change on the parser checkpoint GLM-5.4 wrote that it needed line numbers and
+          // read the file under repair again, although its page was in front of the model.
+          + ' Until you read or change the source the failure points to, its page shows line numbers and its source_sha256: they are what an edit by line_range takes, so change it from the page without reading it again.') }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

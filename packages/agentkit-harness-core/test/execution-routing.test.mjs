@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
+import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, observeAcceptanceTimeout, transition } from '../dist/index.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from '../dist/execution-routing-advisor.mjs';
-import { requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
+import { grantRoutingRepair, requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only current scoped advice narrows the next repair request', () => {
@@ -101,7 +101,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const { config, snapshot } = fixture({ hostVerification: verifier,
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
-      streaming: true, streamTimeoutPolicy: 'idle/v1' },
+      streaming: true, streamTimeoutPolicy: 'idle/v1', ...(windowRetry ? { providerReplayMode: 'reasoning_content' } : {}) },
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
       acceptance: [acceptance({ verifierRef })] },
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
@@ -207,6 +207,21 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
             // for a tool call. The first request leaves the choice to the model.
             if (windowRetry && cutoffs > 1) assert.equal(request.toolChoice, 'required');
             if (windowRetry && cutoffs === 1) assert.notEqual(request.toolChoice, 'required');
+            // The repeated request carries the reasoning the ended response wrote, as the message
+            // before the note that asks for the action.
+            if (windowRetry && cutoffs > 1) {
+              const carried = request.messages.filter(message => message.kind === 'routing_cut_reasoning');
+              assert.equal(carried.length, 1);
+              assert.equal(carried[0].role, 'assistant');
+              assert.equal(carried[0].content, '');
+              assert.equal(carried[0].toolCalls, undefined);
+              assert.deepEqual(carried[0].providerReplay, { version: 'model-replay/v1', profileFingerprint: 'test\x001\x00fixture/v1',
+                compatibilityDigest: 'fixture/v1', reasoningContent: 'Considering the failed check' });
+              assert.equal(request.messages.at(-2), carried[0]);
+              assert.equal(request.messages.at(-1).kind, 'routing_handoff');
+              assert.match(JSON.parse(request.messages.at(-1).content).instruction, /The reasoning you had written is kept in your preceding message/);
+            }
+            if (windowRetry && cutoffs === 1) assert.equal(request.messages.some(message => message.kind === 'routing_cut_reasoning'), false);
             if (windowRetry && cutoffs > 1) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
               toolCalls: [{ name: 'edit_workspace_file', callId: 'takeover-edit', arguments: { path: 'module.js' } }] };
             if (!lastSlot) emit({ kind: 'thinking', text: 'Considering the failed check' });
@@ -805,4 +820,40 @@ test('a bound failed acceptance can reserve repair steps once, within time and t
   assert.deepEqual(resumed.snapshot.executionRoutingTakeover.active.receiptKeys, ['one-receipt']);
   assert.deepEqual(resumed.intents, []);
   assert.equal(routingConfiguration(resumed.snapshot, withRoom).limits.maxModelCalls, 14);
+});
+
+test('a bounded takeover keeps its repair requests after a check that did not end in the time the host allows', () => {
+  // The verifier reports a run of the declared check that did not end as not observed, and the repair
+  // requests of a bounded takeover were granted for a reported failure only. On the parser checkpoint the
+  // takeover model spent what it had left on anything but a repair, and the Run ended with it.
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000, maxModelCalls: 12 },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false })],
+  });
+  const active = { modelId: 'slow-model', profileId: 'selected', budgetRunId: snapshot.runId, startedModelCalls: 5,
+    startingWorkspaceRevision: 'v2', limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192,
+      maxModelCalls: 4, maxRepairModelCalls: 2, firstActionMs: 25_000, deliveryReserveMs: 30_000 } };
+  const state = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'v2', checkpointWorkspaceRevision: 'v2',
+    workspaceObservationStatus: 'captured', usage: { ...snapshot.usage, modelCalls: 9 },
+    executionRoutingTakeover: { evaluated: 'earlier-failure', active },
+    verification: { status: 'unverified', reason: 'acceptance_command_not_observed', contractRevision: config.contract.revision,
+      workspaceDependency: 'required', workspaceRevision: 'v2', checks: [{ id: 'test', status: 'not_run', repairable: true,
+        verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic', evidenceRefs: ['revision-v2'] }] } };
+  // A revision whose check was not observed leaves the model nothing the host knows to repair.
+  assert.equal(grantRoutingRepair(state, config, 150_000), undefined);
+  const changes = {};
+  observeAcceptanceTimeout(state, config, changes, [{ callId: 'acceptance-1', name: 'run_command', arguments: { command } }],
+    [{ status: 'ok', content: { backend: 'sandbox/local_process', command, status: 'timed_out', evidence_incomplete: false,
+      exit_code: 124, process_timeout_seconds: 30 }, workspaceChangedPaths: [],
+      workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', reason: null, revision: 'v2' } }]);
+  const marked = { ...state, context: changes.context };
+  assert.equal(grantRoutingRepair(marked, config, 150_000).active.repairModelCalls, 2);
+  // The time a repair needs is still required.
+  assert.equal(grantRoutingRepair(marked, config, 40_000), undefined);
 });

@@ -285,6 +285,38 @@ export function acceptanceCommandTimeout(snapshot: RunSnapshot, config: RunConfi
   return Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
 }
 
+/** A run of the declared check that did not end in the time the host allows for it. The content it ran
+ * on keeps that result while the workspace stays as it is: a bounded takeover is not given that time
+ * again for the same content. On the parser checkpoint a change of the takeover model kept the check
+ * from ending: the host ran the check on the same content again at the final answer, waited as long as
+ * before, and the Run ended with the time of a repair spent on waiting. The mark leaves with the next
+ * change of the workspace or with a run of the check that ends. */
+export function observeAcceptanceTimeout(snapshot: RunSnapshot, config: RunConfiguration, changes: Partial<RunSnapshot>,
+  calls: ToolCall[], results: ToolResult[]): void {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || !workspaceReceiptDeliveryRequested(snapshot, config)) return;
+  const call = calls[0], result = results[0], observation = result?.workspaceChangeObservation;
+  const content = result?.content && typeof result.content === 'object' && !Array.isArray(result.content) ? result.content : null;
+  const acceptance = calls.length === 1 && !!call && call.name === 'run_command' && call.arguments.command === command && result?.status === 'ok'
+    && !!content && content.command === command && observation?.status === 'captured';
+  const timedOut = acceptance && !!call && content.status === 'timed_out' && typeof observation.revision === 'string';
+  if (results.some(item => item.workspaceChangedPaths?.length) || acceptance && !timedOut) {
+    if (snapshot.context.workspaceAcceptanceTimeout === undefined) return;
+    const { workspaceAcceptanceTimeout: _mark, ...context } = changes.context ?? snapshot.context;
+    changes.context = context;
+  } else if (timedOut && call) {
+    changes.context = { ...(changes.context ?? snapshot.context), workspaceAcceptanceTimeout: { goalRevision: snapshot.goalRevision,
+      command, callId: call.callId, revision: observation.revision as string, seconds: content.process_timeout_seconds ?? null } };
+  }
+}
+
+export function acceptanceTimedOut(snapshot: RunSnapshot, config: RunConfiguration): { callId: string; seconds: unknown } | undefined {
+  const mark = snapshot.context.workspaceAcceptanceTimeout, command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || !mark || typeof mark !== 'object' || Array.isArray(mark) || mark.goalRevision !== snapshot.goalRevision
+    || mark.command !== command || typeof mark.callId !== 'string') return undefined;
+  return { callId: mark.callId, seconds: mark.seconds };
+}
+
 /** The declared command to run for a revision whose required check has no receipt. A report
  * left by a repeated final answer already names the current revision, so that command can
  * be run before any checkpoint of the revision exists. */
@@ -295,6 +327,9 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
     || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision
     || !repeatedFinalAnswer && snapshot.workspaceDirtySinceCheckpoint
+    // The check did not end on this content in the time the host allows for a run of it. A bounded
+    // takeover repairs instead of waiting for the same result once more.
+    || snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId && !!acceptanceTimedOut(snapshot, config)
     || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
       && check.evidenceRefs?.length)
     || !tool
@@ -480,9 +515,15 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
   if (verified) delete context.reasoningRepairGoalRevision;
   if (verified && reasoningPhasePassed(snapshot)) delete context.reasoningOffGoalRevision;
   const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
+  const timedOut = config ? acceptanceTimedOut(checkpoint, config) : undefined;
   const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
     ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
     : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';
+  // A check that did not end may be reported by the verifier as not observed, which reads to a model
+  // like a missing record. The cause is the content of the revision, and the repair is the model's to
+  // make. Where the verifier reports the check as failed, its own repair instruction stands.
+  const timedOutInstruction = 'The declared check did not end within the ' + String(timedOut?.seconds)
+    + ' seconds the host allows for a run of it on the current workspace revision. A revision on which the check does not end cannot be delivered, and the host does not run the check again on the same content. Change the source so that the check ends, in the next tool call; the host checks the next workspace revision.';
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
     ...(verified && (snapshot.context.reasoningRepairGoalRevision !== undefined
       || snapshot.context.reasoningOffGoalRevision !== undefined) ? { context } : {}),
@@ -492,7 +533,9 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
       instruction: verified
         ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
-        : config && workspaceReceiptRepairPending(checkpoint, config)
+        : timedOut && snapshot.verification.status === 'unverified' && !config?.childOwnerBinding
+          ? timedOutInstruction
+          : config && workspaceReceiptRepairPending(checkpoint, config)
           ? repairInstruction
           : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
       ...(verified ? { passed: required.map(item => item.id) } : {}),

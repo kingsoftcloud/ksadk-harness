@@ -116,6 +116,11 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
     if (intent.kind === 'tool' && calls?.length === 1 && calls[0] && previousInBatch.has(calls[0].callId))
       batchOperations.add(intent.operationKey);
   }
+  // A failure that settled on the content the workspace is on now is the same result whatever time
+  // that run was given. On the parser checkpoint the original model, back at its task, undid its last
+  // change; the host ran the declared check again on content that had a settled result because the
+  // recorded run and its own run were not given the same time.
+  const settledFailure = earlierRevision && !verifierAllowsReuse;
   for (const event of record.events) {
     if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId && !earlierRevision) continue;
     const operationKey = event.payload.operationKey;
@@ -126,8 +131,9 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
     const calls = original?.payload.calls as ToolCall[] | undefined;
     const previous = calls?.length === 1 ? calls[0] : undefined;
     const previousArgs = previous && rootAcceptanceArguments(previous, configuration, command);
+    const sameTime = previousArgs?.timeout === args.timeout;
     if (!previous || !previousArgs || previous.callId === call.callId
-      || previousArgs.timeout !== args.timeout && (!citedByVerifier || previous.callId !== initialCommandId)) continue;
+      || !sameTime && !settledFailure && (!citedByVerifier || previous.callId !== initialCommandId)) continue;
     const receipt = record.receipts.find(item => item.operationKey === operationKey && item.status === 'committed');
     const results = receipt?.result.results as ToolResult[] | undefined;
     const result = results?.length === 1 ? results[0] : undefined;
@@ -138,6 +144,7 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
       || content.ok !== true || content.backend !== 'sandbox/local_process' || content.command !== command
       || content.evidence_incomplete !== false || !Number.isSafeInteger(content.exit_code)
       || (content.exit_code === 0 ? content.status !== 'completed' : content.status !== 'failed')
+      || !sameTime && content.status !== 'failed'
       || citedByVerifier && (status === 'failed') !== (content.exit_code !== 0)
       || typeof content.task_id !== 'string' || !content.task_id) continue;
     return { status: 'ok', workspaceChangedPaths: [], workspaceChangeObservation: observation,

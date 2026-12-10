@@ -5,9 +5,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
+import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, observeAcceptanceTimeout, acceptanceTimedOut, finishCheckpoint, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { routingConfiguration } from '../dist/execution-routing-takeover.mjs';
-import { boundedAcceptanceRun } from '../dist/acceptance-receipt-reuse.mjs';
+import { acceptanceReceiptToReuse, boundedAcceptanceRun } from '../dist/acceptance-receipt-reuse.mjs';
 import { transition } from '../dist/transitions.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
@@ -313,6 +313,143 @@ test('a declared check that hangs when the model runs it is ended at the time of
   assert.equal(modelCalls, 2);
 });
 
+test('a declared check that did not end in the time the host allows is not run again on the same content by a bounded takeover', () => {
+  // On the parser checkpoint a change of the takeover model kept the check from ending. The verifier
+  // reports a run that did not end as not observed, and the host ran the check again on the same
+  // content at the final answer and waited as long as before.
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`', acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000 },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'integer' } },
+        required: ['command'], additionalProperties: false } })],
+  });
+  const action = { callId: 'acceptance-1', name: 'run_command', arguments: { command } };
+  const timedOut = (revision, overrides = {}) => ({ status: 'ok', content: { backend: 'sandbox/local_process', command,
+    status: 'timed_out', evidence_incomplete: false, exit_code: 124, process_timeout_seconds: 30 }, workspaceChangedPaths: [],
+    workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', reason: null, revision }, ...overrides });
+  const takeover = { active: { budgetRunId: snapshot.runId } };
+  const state = { ...snapshot, workspaceRevision: 'v2', checkpointWorkspaceRevision: 'v2', workspaceObservationStatus: 'captured',
+    executionRoutingTakeover: takeover,
+    verification: { contractRevision: config.contract.revision, workspaceRevision: 'v2', workspaceDependency: 'required', status: 'unverified',
+      reason: 'acceptance_command_not_observed', checks: [{ id: 'test', status: 'not_run', repairable: true, verifierId: verifierRef,
+        verifierVersion: '1', verificationMethod: 'deterministic', evidenceRefs: ['revision-v2'], safeSummary: 'Not observed.' }] } };
+  const pending = current => pendingAcceptanceTool({ ...current, activeElapsedMs: 100_000 }, config, digest);
+  // A revision without a result gets its run of the check.
+  assert.deepEqual(pending(state).arguments, { command });
+  const changes = {};
+  observeAcceptanceTimeout(state, config, changes, [action], [timedOut('v2')]);
+  assert.deepEqual(changes.context.workspaceAcceptanceTimeout, { goalRevision: snapshot.goalRevision, command,
+    callId: 'acceptance-1', revision: 'v2', seconds: 30 });
+  const marked = { ...state, context: changes.context };
+  assert.deepEqual(acceptanceTimedOut(marked, config), { callId: 'acceptance-1', seconds: 30 });
+  // The same content is not given that time again.
+  assert.equal(pending(marked), null);
+  // Outside a bounded takeover the check is scheduled as before.
+  assert.deepEqual(pending({ ...marked, executionRoutingTakeover: undefined }).arguments, { command });
+  // Another command, or another goal, ends the mark.
+  assert.equal(acceptanceTimedOut({ ...marked, context: { ...marked.context, workspaceAcceptanceTimeout: { ...marked.context.workspaceAcceptanceTimeout,
+    goalRevision: marked.goalRevision + 1 } } }, config), undefined);
+  // The model is told what happened and what to do.
+  const observation = finishCheckpoint({ ...marked, candidate: { purpose: 'checkpoint' } }, config);
+  const note = JSON.parse(observation.messages.at(-1).content);
+  // Where the verifier reports the check as failed, its repair instruction stands.
+  const failed = { ...marked, verification: { ...marked.verification, status: 'failed',
+    checks: [{ ...marked.verification.checks[0], status: 'failed' }] } };
+  assert.match(JSON.parse(finishCheckpoint({ ...failed, candidate: { purpose: 'checkpoint' } }, config).messages.at(-1).content).instruction,
+    /The required check failed on the current workspace/);
+  assert.match(note.instruction, /did not end within the 30 seconds the host allows/);
+  assert.match(note.instruction, /the host does not run the check again on the same content/);
+  // A run of another command that changes the workspace ends the mark.
+  const repaired = {};
+  observeAcceptanceTimeout(marked, config, repaired, [{ callId: 'edit', name: 'edit_workspace_file', arguments: {} }],
+    [{ status: 'ok', content: 'Changed', workspaceChangedPaths: ['module.js'] }]);
+  assert.equal(repaired.context.workspaceAcceptanceTimeout, undefined);
+  assert.deepEqual(pending({ ...marked, context: repaired.context }).arguments, { command });
+  // A result that does not change the workspace leaves the mark.
+  const read = {};
+  observeAcceptanceTimeout(marked, config, read, [{ callId: 'read', name: 'read_workspace_file', arguments: {} }],
+    [{ status: 'ok', content: 'text', workspaceChangedPaths: [] }]);
+  assert.equal(read.context, undefined);
+  // A run of the check that ends on that content ends the mark too.
+  const ended = {};
+  observeAcceptanceTimeout(marked, config, ended, [action], [{ ...timedOut('v2'), content: { ...timedOut('v2').content,
+    status: 'failed', exit_code: 1 } }]);
+  assert.equal(ended.context.workspaceAcceptanceTimeout, undefined);
+});
+
+test('a later run of the declared check on content that went back to a revision with a settled result reuses that result, whatever time the earlier run was given', async () => {
+  // On the parser checkpoint the original model, back at its task after a takeover without an action,
+  // undid its last change. The host then ran the declared check again on content that had a settled
+  // result: the earlier run had been given fifteen minutes and the run of the host thirty seconds.
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test', workspace = '/workspace';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    modelSurface: { contract: 'bound-model-surface/v1',
+      environment: { workspaceRoot: workspace, cwd: workspace, platform: 'linux', date: '2026-12-06',
+        commandCwd: workspace, commandBackend: 'local_process', environmentNames: [], supportsImages: false } },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'integer' } },
+        required: ['command'], additionalProperties: false } })] });
+  const store = new MemoryRunStore(), executed = [];
+  let modelCalls = 0, revision = 'v0';
+  const observation = () => ({ contract: 'agentkit.workspace-change-observation/v1', status: 'captured', reason: null, revision });
+  const kernel = new NativeKernel({ store, owner: 'test', digest, ports: {
+    workspace: { async observe() { return { status: 'ok', revision, changedPaths: [], reason: null }; } },
+    tools: { async execute({ call }) {
+      const declared = call.arguments.command === command;
+      executed.push(call.callId + '@' + revision);
+      return { status: 'ok', content: { ok: true, task_id: 'task-' + call.callId, command: call.arguments.command, backend: 'sandbox/local_process',
+        status: 'failed', exit_code: 1, evidence_incomplete: false }, workspaceChangedPaths: declared ? [] : ['module.js'],
+        workspaceChangeObservation: observation() };
+    } },
+    model: { async generate(request) {
+      modelCalls++;
+      const reused = request.messages.find(message => message.role === 'tool' && message.name === 'run_command'
+        && message.content.includes('workspace_acceptance_receipt_reused'));
+      if (reused || modelCalls > 6) {
+        // The run asked for with the time of the host was answered with the result recorded for that content.
+        assert.equal(reused.callId, 'bounded');
+        assert.equal(JSON.parse(reused.content).original_task_id, 'task-original');
+        return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
+      }
+      const script = [['original', command, 900], ['change', 'python fix.py'], ['revert', 'git checkout -- module.js'], ['bounded', command, 30]];
+      const [callId, issued, timeout] = script[modelCalls - 1] ?? ['again-' + modelCalls, command, 30];
+      if (issued !== command) revision = callId === 'revert' ? 'v0' : 'v1';
+      return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'run_command', callId,
+        arguments: { command: issued, ...(issued === command ? { timeout } : {}) } }] };
+    } },
+    verification: { async verify(request) {
+      const current = store.load(scope, 'run');
+      const key = current.receipts.findLast(receipt => receipt.result.results?.some(result => result.content?.backend === 'sandbox/local_process'))?.operationKey;
+      const evidence = current.events.find(event => event.kind === 'effect.settled' && event.payload.operationKey === key);
+      assert.ok(evidence);
+      return verificationReport(request, { status: 'failed', reason: 'required_test_failed', workspaceDependency: 'required',
+        failureFingerprint: 'required_test_failed',
+        checks: [{ id: 'test', status: 'failed', verifierId: verifierRef, verifierVersion: '1', verificationMethod: 'deterministic',
+          evidenceRefs: [evidence.eventId], repairable: true, safeSummary: 'One required test failed.' }] });
+    } } } });
+  kernel.start(snapshot, config);
+  await kernel.runUntilIdle(scope, 'run');
+  assert.equal(modelCalls, 5);
+  // The declared check ran once for the first content. The later run on it, asked for with another
+  // time, was answered with the first result.
+  assert.deepEqual(executed, ['original@v0', 'change@v1', 'revert@v0']);
+  // The run the host schedules for a revision without a result takes the same answer.
+  const record = store.load(scope, 'run');
+  assert.equal(record.snapshot.workspaceRevision, 'v0');
+  const host = { callId: 'acceptance-host', name: 'run_command', arguments: { command } };
+  assert.equal(JSON.stringify(acceptanceReceiptToReuse(record, host, command, digest)?.content.exit_code), '1');
+});
+
 test('checkpoint boundaries require changed work, model room and a current workspace revision', () => {
   const { config, snapshot } = fixture({ limits: { verificationIdleToolCalls: 4 } });
   const current = { ...snapshot, phase: 'preparing_context', workspaceRevision: 'v2', workspaceDirtySinceCheckpoint: true,
@@ -354,7 +491,7 @@ test('a new workspace test receipt can checkpoint before delivery artifacts are 
   assert.equal(checkpointCandidate(withReceipt(testCall.arguments, { ...receipt, toolOutcome: 'uncertain' }), bound, digest), null);
 });
 
-for (const scenario of ['same revision', 'external change', 'different timeout', 'unconfirmed revision']) {
+for (const scenario of ['same revision', 'external change', 'different timeout', 'unconfirmed revision', 'run that did not end']) {
   test(`acceptance receipt after restart: ${scenario}`, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'native-acceptance-reuse-')), filename = join(directory, 'runs.sqlite');
     let store = new SqliteRunStore(filename);
@@ -386,8 +523,10 @@ for (const scenario of ['same revision', 'external change', 'different timeout',
       } },
       tools: { async execute({ call }) {
         executed.push(call.callId);
+        const unsettled = scenario === 'run that did not end' && call.callId === 'original';
         return { status: 'ok', content: { ok: true, task_id: 'task-' + call.callId, command,
-          backend: 'sandbox/local_process', status: 'failed', exit_code: 1, evidence_incomplete: false },
+          backend: 'sandbox/local_process', status: unsettled ? 'timed_out' : 'failed', exit_code: unsettled ? 124 : 1,
+          evidence_incomplete: false, ...(unsettled ? { process_timeout_seconds: 30 } : {}) },
           workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
             status: 'captured', reason: null, revision } };
       } },
@@ -401,6 +540,8 @@ for (const scenario of ['same revision', 'external change', 'different timeout',
               ...(modelCalls === 3 && scenario === 'different timeout' ? { timeout: 60 } : {}) } }] };
         }
         const receipt = JSON.parse(request.messages.find(message => message.role === 'tool' && message.callId === 'repeat').content);
+        // A result the verifier confirmed for this revision is reused for the same request only. A run
+        // that did not end settled nothing and is never reused.
         assert.equal(receipt.code === 'workspace_acceptance_receipt_reused', scenario === 'same revision');
         if (scenario === 'same revision') {
           assert.equal(receipt.original_task_id, 'task-original');
@@ -537,17 +678,21 @@ for (const variation of ['same batch', 'changed workspace', 'different timeout',
     const last = result.messages.find(message => message.role === 'tool' && message.callId === 'second-check');
     assert.ok(last);
     const receipt = JSON.parse(last.content);
-    assert.equal(receipt.code === 'workspace_acceptance_receipt_reused', variation === 'same batch', JSON.stringify({ receipt, executed }));
-    if (variation === 'same batch') {
+    // A failure that settled on this content is the same result whatever time a later run asks for.
+    const reused = variation === 'same batch' || variation === 'different timeout';
+    assert.equal(receipt.code === 'workspace_acceptance_receipt_reused', reused, JSON.stringify({ receipt, executed }));
+    if (reused) {
       assert.equal(receipt.original_task_id, 'task-first-check');
       assert.equal(receipt.executed, false);
       assert.equal(receipt.exit_code, 1);
-      const next = result.messages.find(message => message.role === 'tool' && message.callId === 'third-check');
-      assert.ok(next);
-      assert.deepEqual(JSON.parse(next.content), receipt);
+      if (variation === 'same batch') {
+        const next = result.messages.find(message => message.role === 'tool' && message.callId === 'third-check');
+        assert.ok(next);
+        assert.deepEqual(JSON.parse(next.content), receipt);
+      }
     }
     assert.equal(modelCalls, 2);
-    assert.deepEqual(executed, variation === 'same batch' ? ['first-check'] : ['first-check', 'second-check']);
+    assert.deepEqual(executed, reused ? ['first-check'] : ['first-check', 'second-check']);
   });
 }
 

@@ -22,14 +22,14 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, observeAcceptanceTimeout, workspaceRepairTarget } from './verification.mjs';
 import { acceptanceReceiptToReuse, acceptanceReuseCommand, boundedAcceptanceRun, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn,
-  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, boundedInputCount, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, routingCutReasoning, boundedInputCount, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1030,6 +1030,8 @@ export class NativeKernel {
     const key = runKey(snapshot.scope, snapshot.runId);
     const interruptibleModel = guidanceCanInterruptModel(snapshot, configuration, intent);
     let modelStreaming = false, immediateGuidanceAccepted = false;
+    // The reasoning of a response the host may end at the time for a first action, to hand back to the model.
+    let cutReasoning = '';
     const interruptForGuidance = () => {
       if (modelStreaming && immediateGuidanceAccepted && !effectSignal.aborted)
         abort.abort(new NativeError('model_interrupted_for_guidance'));
@@ -1045,6 +1047,7 @@ export class NativeKernel {
       const operation = this.dispatch(context, snapshot, configuration, intent, event => {
         if (!receiving || effectSignal.aborted) return;
         renewActivity(event);
+        if (firstActionMs !== undefined && event.kind === 'thinking' && typeof event.text === 'string') cutReasoning += event.text;
         // Liveness has no transcript, display, or execution authority.
         if (!effectSignal.aborted && event.kind !== 'activity') {
           capture?.emit(event);
@@ -1268,6 +1271,7 @@ export class NativeKernel {
             changes.context = context;
           }
           observeAcceptanceTiming(snapshot, configuration, changes, calls, results, this.monotonicNow() - started, this.digest);
+          observeAcceptanceTimeout(snapshot, configuration, changes, calls, results);
           for (const [index, result] of results.entries()) if (result.browserIsolation
             && configuration.tools.find(tool => tool.name === calls[index]!.name)?.recoveryPolicy === 'ephemeral-browser/v1') {
             facts.push({ kind: 'browser.isolated', payload: { operationKey: intent.operationKey, callId: calls[index]!.callId,
@@ -1584,9 +1588,12 @@ export class NativeKernel {
         const remainingMs = Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started)));
         const again = retryAfterActionWindow(snapshot, configuration, remainingMs);
         if (again) {
+          // The reasoning the ended response wrote is the model's own head start on the change it is asked for.
+          const kept = routingCutReasoning(cutReasoning, configuration.profile);
           changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
             diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
-            executionRoutingTakeover: again, messages: [...snapshot.messages, routingActionWindowNote()] };
+            executionRoutingTakeover: again,
+            messages: [...snapshot.messages, ...(kept ? [kept] : []), routingActionWindowNote(!!kept)] };
           facts.push({ kind: 'routing.action_window_retry', payload: { remainingMs, previousModelId: routing.modelId } });
         } else {
           changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',

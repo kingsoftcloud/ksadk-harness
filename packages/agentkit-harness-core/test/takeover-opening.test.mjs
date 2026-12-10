@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonical, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
+import { canonical, contextMessageRef, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { routingHandoffNote } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
@@ -13,14 +13,15 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
-  refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false }) {
+  refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false, inputTokens = 12_000,
+  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
       ...(edited ? { workspaceScopePath: 'module.js' } : {}) },
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
-      streaming: true, streamTimeoutPolicy: 'idle/v1' },
+      streaming: true, streamTimeoutPolicy: 'idle/v1', ...(countReplay ? { providerReplayMode: 'reasoning_content' } : {}) },
     contract: { objective, acceptance: [acceptance({ verifierRef })] },
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
       triggerRatio: .8, targetRatio: .45, summaryMaxTokens: 100, maxCompactions: null,
@@ -75,13 +76,20 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
     evidenceRefs: ['check-' + revision] }];
   const active = { modelId: 'glm-5.4', profileId: 'route', budgetRunId: snapshot.runId, startedModelCalls: 11,
     startingWorkspaceRevision: 'v1',
-    limits: { contextWindow: 24_000, maxInputTokens: 12_000, maxOutputTokens: 8192, maxModelCalls: calls, maxRepairModelCalls: 2,
+    limits: { contextWindow: 24_000, maxInputTokens: inputTokens, maxOutputTokens: 8192, maxModelCalls: calls, maxRepairModelCalls: 2,
       firstActionMs: 25_000, deliveryReserveMs: 30_000, disableSourceSummaryThinking: true },
     compactionDigest: 'handoff', receiptKeys: [] };
   const start = { ...snapshot, activeElapsedMs: 200_000, phase: 'preparing_context', verificationToolCalls: 0,
     workspaceRevision: 'v1', checkpointWorkspaceRevision: checkedBefore ? 'v1' : null, workspaceObservationStatus: 'captured',
     ...(edited ? { workspaceModifiedPaths: ['module.js'] } : {}),
     usage: { ...snapshot.usage, modelCalls: 11 },
+    // The handover summarized what came before it, as the opening of a takeover does; what the Run read
+    // and did after that summary is history a bounded request may give up.
+    ...(history ? { contextState: { history: { prefixCount: snapshot.messages.length, prefixDigest: digest(snapshot.messages),
+      contractDigest: digest(config.contract), tokenizerDigest: config.contextPolicy.tokenizerDigest,
+      retainedRefs: snapshot.messages.map((message, index) => contextMessageRef(message, index, digest)),
+      routingInputCeiling: inputTokens, summary: 'The bound check failed. Repair and recheck.' }, compaction: null, compactions: 1, compactionsWithoutProgress: 1,
+      progressDigest: null, lastModelCall: 11 } } : {}),
     ...(earlier.length || earlierEdit ? { messages: [...snapshot.messages,
       // The source model edited the file of the task before the handover, as on the parser checkpoint.
       ...(earlierEdit ? [{ role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-edit', name: 'edit_workspace_file',
@@ -111,10 +119,14 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
     ports: {
       context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
         async countText({ text }) { return Math.ceil(text.length / 4); },
+        // The reasoning a provider gets back is part of the request where the test counts it.
         async countRequest({ messages }) {
-          return 100 + Math.ceil(messages.reduce((total, message) => total + (message.content?.length ?? 0), 0) / 4);
+          return 100 + Math.ceil(messages.reduce((total, message) => total + (message.content?.length ?? 0)
+            + (countReplay ? String(message.providerReplay?.reasoningContent ?? '').length : 0), 0) / 4);
         } } },
-      workspace: { async observe() { return { status: 'ok', revision: 'v' + (1 + edits), changedPaths: [] }; } },
+      workspace: { async observe() { return { status: 'ok', revision: 'v' + (1 + edits), changedPaths: [] }; },
+        // The workspace confirms a page that still shows the file, as the workspace of the runtime does.
+        async confirmReadViews({ views }) { return views.every(view => pages[view.path] === view.content); } },
       model: { async generate(request) {
         if (request.purpose === 'compaction')
           return { kind: 'final_candidate', text: 'The bound check failed. Repair and recheck.', toolCalls: [], usage: emptyUsage() };
@@ -129,11 +141,27 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         // The model may spend its first requests on reading before it changes anything.
         if (routingCalls <= modelReads) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
           toolCalls: [{ name: 'read_workspace_file', callId: 'takeover-read-' + routingCalls, arguments: { path: 'smoke.test.cjs' } }] };
+        // A scripted turn: calls of its own, reasoning the provider would get back, and a usage report.
+        const turn = script[routingCalls - 1];
+        if (turn) {
+          const estimate = 100 + Math.ceil(request.messages.reduce((total, message) => total + (message.content?.length ?? 0)
+            + (countReplay ? String(message.providerReplay?.reasoningContent ?? '').length : 0), 0) / 4);
+          const thought = reasoning[routingCalls - 1] ?? 0;
+          return { kind: 'tool_calls', text: '', toolCalls: turn.map((item, index) => ({ name: item.name,
+            callId: 'script-' + routingCalls + '-' + index, arguments: item.arguments })),
+            usage: { ...emptyUsage(), ...(reported ? { inputTokens: Math.floor(share * estimate), outputTokens: 10 } : {}) },
+            ...(reported ? { usageReported: true } : {}),
+            ...(thought ? { providerReplay: { version: 'model-replay/v1', profileFingerprint: 'fixture', compatibilityDigest: 'fixture/v1',
+              reasoningContent: 'r'.repeat(thought) } } : {}) };
+        }
         return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
           callId: 'takeover-edit-' + routingCalls, arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] };
       } },
       tools: { async execute({ call }) {
         effects.push(call.name + ':' + (call.arguments.path ?? call.arguments.command ?? call.arguments.task_id));
+        // A scripted edit of a second file counts as a change of the workspace.
+        if (call.name === 'edit_workspace_file' && call.arguments.path !== 'module.js') {
+          edits++; return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
         if (call.name === 'read_command_output') {
           // A quarter of the 12000 input tokens in bytes.
           assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes === 3_000);
@@ -321,15 +349,18 @@ test('a file the Run last saw cut off and a file above half the share of the inp
 });
 
 test('the share of the input limit goes to the most related files when not all of them fit', async t => {
-  // The share is a sixth of the 12000 input tokens at under four characters per token. The test the
-  // acceptance command names and the file read most recently get it; the oldest read, as large as the
-  // test, does not. The two that do are read least related first.
-  const { effects, events } = await opening(t, { edited: true, support: [['least.txt', 'x'.repeat(3000)], ['later.txt', 'y'.repeat(2500)],
-    ['smoke.test.cjs', 'z'.repeat(3000)]] });
-  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:later.txt',
-    'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js', 'run_command:' + command]);
+  // The share is three characters for every two of the 12000 input tokens. It goes to the test the
+  // acceptance command names and then to the other files the Run read, the one read most recently
+  // first; it holds the test and four of them, and the two read before those are left to the model,
+  // not the test. What is selected is read least related first.
+  const { result, events } = await opening(t, { edited: true, support: [['oldest.txt', 'x'.repeat(3000)], ['b.txt', 'x'.repeat(3000)],
+    ['c.txt', 'x'.repeat(3000)], ['d.txt', 'x'.repeat(3000)], ['e.txt', 'x'.repeat(3000)], ['newest.txt', 'x'.repeat(3000)],
+    ['smoke.test.cjs', 'z'.repeat(3000)], ['above.txt', 'x'.repeat(4001)]] });
+  // The least related is read first, so that a short request gives it up first. A file above a third
+  // of the input limit is never supplied.
   assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
-    ['later.txt', 'smoke.test.cjs']);
+    ['c.txt', 'd.txt', 'e.txt', 'newest.txt', 'smoke.test.cjs']);
+  assert.equal(result.outcome, 'verified');
 });
 
 test('the modules the file to repair imports are supplied before other files the Run read, a table of values last', async t => {
@@ -346,13 +377,13 @@ test('the modules the file to repair imports are supplied before other files the
 test('a table of values that the test the acceptance command names is supplied with it, before other files the Run read', async t => {
   // On the parser checkpoint the public test reads its cases from a table. Ranked with the other
   // tables it came last and did not fit the share, and the takeover model spent its first request on
-  // reading it in every recorded round. It follows the files the check names. Of two other files that
-  // are as large as the share allows beside it, the one read earlier gives way.
+  // reading it in every recorded round. It follows the files the check names, after the other files
+  // the Run read.
   const { result, events } = await opening(t, { edited: true, support: [['cases.json', '{"case": 2}'.padEnd(2000, ' ')],
     ['earlier.txt', 'x'.repeat(3000)], ['later.txt', 'y'.repeat(3000)], ['smoke.test.cjs', 'const cases = require("./cases.json");\n' + 'z'.repeat(1480)]] });
   // The least related is read first, so that a short request gives it up first.
   assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
-    ['later.txt', 'cases.json', 'smoke.test.cjs']);
+    ['earlier.txt', 'later.txt', 'cases.json', 'smoke.test.cjs']);
   assert.equal(result.outcome, 'verified');
 });
 
@@ -494,5 +525,143 @@ test('the last repair request keeps what the model read instead of reading the u
   assert.equal(last.toolChoice, 'required');
   assert.ok(last.messages.some(message => message.role === 'tool' && String(message.callId).startsWith('takeover-read-')
     && String(JSON.parse(message.content).content).includes('test("eval parity"')), 'the forced request carries what the model read');
+  assert.equal(result.outcome, 'verified');
+});
+
+
+test('the module through which a check reaches the file under repair is supplied with the modules that file imports', async t => {
+  // On the parser checkpoint the entry point of the task imports the file under repair. Ranked with the
+  // other files the Run had read, it was left out of the first request, and both takeover models read it
+  // in their first request in ten of twelve recorded rounds. It follows the other files the Run read
+  // and comes before the modules the file imports.
+  const { result, events } = await opening(t, { edited: true, module: 'import { score } from "./helper.js";\nmodule.exports = { score };\n',
+    support: [['helper.js', 'export const score = () => 4;\n'], ['later.txt', 'y'.repeat(3000)],
+      ['bridge.js', 'import { score } from "./module.js";\nmodule.exports = { score };\n']] });
+  // The reads run least related first.
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['later.txt', 'helper.js', 'bridge.js']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('the first request of a takeover model gives up the history nothing needs to leave room for the turns that follow', async t => {
+  // With a large limit the history of the model before the takeover fills the first request by itself.
+  // In a recorded round of the parity checkpoint the takeover model then spent its first seven to nine
+  // requests on reading the modules of the task, while the turns that follow had no room. The files the
+  // earlier model read are shown again by the host at the current revision: the older copies give way
+  // until a quarter of the limit is free, and the pages the host read stay.
+  const files = ['helper.js', 'a1.txt', 'a2.txt', 'a3.txt', 'a4.txt', 'a5.txt', 'a6.txt'];
+  const { result, events, requests } = await opening(t, { edited: true, history: true, inputTokens: 9000, module: 'import { score } from "./helper.js";\nmodule.exports = { score };\n',
+    support: files.map(path => [path, (path === 'helper.js' ? 'h' : path[1]).repeat(1800)]) });
+  const planned = events.find(event => event.kind === 'context.planned');
+  assert.equal(planned.payload.reason, 'context_retained_history_fitted');
+  assert.ok(planned.payload.admission.countedInputTokens <= 9000 - Math.floor(9000 / 4), String(planned.payload.admission.countedInputTokens));
+  // Only what the earlier model read gives way; nothing the host read for the first request does.
+  const newly = planned.payload.retirement.newly;
+  assert.deepEqual(newly.map(item => item.path).sort(), [...files].sort());
+  assert.ok(newly.every(item => item.tool === 'read_workspace_file' && item.host === undefined), JSON.stringify(newly));
+  const supplied = requests[0].messages.filter(message => message.role === 'tool' && String(message.callId).startsWith('takeover-support-'));
+  assert.equal(supplied.length, 7);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a first request that leaves a quarter of its limit free keeps the history of the earlier model', async t => {
+  // The same opening with room to spare: nothing is retired, and the request goes as it is.
+  const { result, events } = await opening(t, { edited: true, history: true, inputTokens: 12_000, support: [['later.txt', 'y'.repeat(3000)]] });
+  const planned = events.find(event => event.kind === 'context.planned');
+  assert.equal(planned.payload.retirement, undefined);
+  assert.equal(planned.payload.retirement, undefined);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a request of a takeover model that needs room leaves out the reasoning of its earlier turns before a file the host supplied', async t => {
+  // In a recorded round of the parser checkpoint one turn of the takeover model held 19691 characters of
+  // reasoning. Sent back with the reasoning of the turn before, it took the place of the source, the
+  // files the host had supplied and the output of the check. The reasoning of the turn the model acts
+  // on stays.
+  const read = { name: 'read_workspace_file', arguments: { path: 'smoke.test.cjs' } };
+  const { result, events, requests } = await opening(t, { edited: true, history: true, inputTokens: 8500, countReplay: true, script: [[read], [read]],
+    reasoning: [14_000, 14_000], support: [['later.txt', 'y'.repeat(2000)], ['smoke.test.cjs', 'z'.repeat(2000)]] });
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path), ['later.txt', 'smoke.test.cjs']);
+  const planned = events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  // The first two requests go as they are. The third carries the reasoning of two turns.
+  assert.deepEqual(planned.slice(0, 2).map(item => item.retirement ?? null), [null, null]);
+  assert.equal(planned[2].reason, 'context_retained_history_fitted');
+  assert.equal(planned[2].retirement.reasoningReleased, true);
+  assert.deepEqual(planned[2].retirement.newly, []);
+  // No group gave way: both pages the host supplied are still in the third request and in the one after.
+  for (const request of requests.slice(2)) {
+    const supplied = request.messages.filter(message => message.role === 'tool' && String(message.callId).startsWith('takeover-support-'));
+    assert.ok(supplied.length >= 2, 'supplied pages ' + supplied.length + ' of ' + request.messages.length);
+  }
+  const turns = requests[2].messages.filter(message => message.role === 'assistant' && message.providerReplay);
+  assert.deepEqual(turns.map(message => message.providerReplay.reasoningContent.length), [0, 14_000]);
+  assert.equal(turns[1].providerReplay.reasoningContent.length, 14_000);
+  // The reasoning stays out of the requests that follow.
+  assert.equal(planned.slice(2).every(item => item.retirement?.reasoningReleased === true), true);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a request of a takeover model that fits keeps the reasoning of its earlier turns', async t => {
+  const read = { name: 'read_workspace_file', arguments: { path: 'smoke.test.cjs' } };
+  const { result, events, requests } = await opening(t, { edited: true, history: true, inputTokens: 12_000, countReplay: true, script: [[read], [read]],
+    reasoning: [14_000, 14_000], support: [['later.txt', 'y'.repeat(2000)]] });
+  assert.equal(events.filter(event => event.kind === 'context.planned').some(event => event.payload.retirement), false);
+  const turns = requests[2].messages.filter(message => message.role === 'assistant' && message.providerReplay);
+  assert.deepEqual(turns.map(message => message.providerReplay.reasoningContent.length), [14_000, 14_000]);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a later request of a takeover model is planned with the share of its estimate the provider counted', async t => {
+  // In the recorded rounds of the parser checkpoint the provider counted 0.786 of the estimate of each
+  // first request. A second request above the limit by estimate and below it by that share, with a
+  // margin, is sent whole; the first request of a model keeps the estimate.
+  const options = { edited: true, history: true, inputTokens: 5900, support: [['big.txt', 'b'.repeat(20_000)]],
+    script: [[{ name: 'read_workspace_file', arguments: { path: 'big.txt' } }]] };
+  const measured = await opening(t, { ...options, reported: true });
+  assert.equal(measured.result.outcome, 'verified');
+  const planned = measured.events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  assert.ok(planned[1].admission.countedInputTokens > 5900, String(planned[1].admission.countedInputTokens));
+  assert.equal(planned[1].retirement.inputFactor, 0.92);
+  assert.deepEqual(planned[1].retirement.newly, []);
+  // The page the model read itself is whole in the second request.
+  assert.ok(measured.requests[1].messages.some(message => message.role === 'tool' && message.content.length > 20_000));
+  // Without a count from the provider the same request is fitted to the estimate.
+  const unmeasured = await opening(t, options);
+  assert.equal(unmeasured.events.filter(event => event.kind === 'context.planned').map(event => event.payload.reason)[1], 'context_retained_history_fitted');
+});
+
+test('the module the file under repair imports stays after the first change of the takeover model, and files the Run merely read give way', async t => {
+  // The file under repair is read by the host in two parts. Judged by its parts, the module it imports
+  // ranked with the files the Run had merely read, and a request short of room gave it up with them.
+  // It follows the files the failure relates to: the request after the change gives up one of the other
+  // files the Run read to fit the limit, and keeps the module.
+  const longModule = 'import { score } from "./helper.js";\n' + Array.from({ length: 20 }, () => 'module.exports = { score };\n').join('');
+  // The reader of the fixture pages twenty lines at a time: the host reads this file in two parts.
+  const { result, events } = await opening(t, { edited: true, earlierEdit: true, paged: true, history: true, inputTokens: 7200, countReplay: true,
+    module: longModule, passAfter: 2, reasoning: [15_500], output: '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)', script: [[{ name: 'edit_workspace_file', arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }]],
+    support: [['helper.js', 'h'.repeat(2200) + '\n'], ['a.txt', 'a'.repeat(2200)], ['b.txt', 'b'.repeat(2200)], ['c.txt', 'c'.repeat(2200)]] });
+  // The test the output names is read first, then the other files, the module the file under repair
+  // imports last.
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['smoke.test.cjs', 'a.txt', 'b.txt', 'c.txt', 'helper.js']);
+  const planned = events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  const fitted = planned[1];
+  // One of the other files gives way to fit the limit; the module and the other two stay.
+  assert.deepEqual(fitted.retirement.newly.filter(item => item.host).map(item => item.path), ['a.txt']);
+  assert.ok(!fitted.retirement.newly.some(item => item.path === 'helper.js'));
+  assert.ok(fitted.admission.countedInputTokens <= 7200);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a later request of a takeover model that fits is not trimmed to leave room', async t => {
+  // Only the first request of a takeover model gives up what nothing needs to leave room for the turns
+  // that follow. A later request that fits goes as it is: the files the host supplied are what the
+  // model repairs from.
+  const { result, events } = await opening(t, { edited: true, history: true, inputTokens: 7000, support: [['a.txt', 'a'.repeat(2100)],
+    ['b.txt', 'b'.repeat(2100)], ['c.txt', 'c'.repeat(2100)], ['big.txt', 'b'.repeat(12_000)]],
+    script: [[{ name: 'read_workspace_file', arguments: { path: 'big.txt' } }]] });
+  const planned = events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  assert.ok(planned[1].admission.countedInputTokens > 7000 - Math.floor(7000 / 4), String(planned[1].admission.countedInputTokens));
+  assert.deepEqual(planned[1].retirement?.newly ?? [], []);
   assert.equal(result.outcome, 'verified');
 });

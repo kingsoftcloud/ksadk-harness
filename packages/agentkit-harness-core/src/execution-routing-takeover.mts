@@ -52,6 +52,19 @@ export function routingConfiguration(snapshot: RunSnapshot, config: RunConfigura
       maxOutputTokens: selected.maxOutputTokens, maxContinuations: Math.min(1, config.profile.maxContinuations) } };
 }
 
+/** Room a later request of a bounded takeover may plan with. Until the provider has counted a request of
+ * this budget the estimate stands as it is. From then on the estimate is read with the largest share of
+ * it the provider has counted so far, and a margin for content a later request adds: in the recorded
+ * rounds of the parser checkpoint the provider counted 0.786 of the estimate of each first request and
+ * at most 0.870 of a later one, and no request of the three models exceeded its estimate. Never more
+ * room than the estimate allows. */
+export function boundedInputFactor(snapshot: RunSnapshot): number {
+  const active = snapshot.executionRoutingTakeover?.active, measured = active?.measuredInput;
+  if (!active?.limits || active.budgetRunId !== snapshot.runId || !measured || !(measured.counted > 0)
+    || !(measured.measured > 0)) return 1;
+  return Math.min(1, measured.measured / measured.counted * 1.15);
+}
+
 /** Rejected physical requests are still journaled and count against the
  * outer Run budget, wall time and provider retries, but not execution steps. */
 export function routingRateLimit(snapshot: RunSnapshot, result: ModelResult): RoutingTakeoverState | undefined {
@@ -197,6 +210,8 @@ export interface RoutingTakeoverState {
   active?: RoutingTakeoverSelection & {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
     startingWorkspaceRevision?: string; actionWindowRetries?: number;
+    /** The request of this budget for which the provider counted the largest share of its estimate. */
+    measuredInput?: { counted: number; measured: number };
   };
 }
 

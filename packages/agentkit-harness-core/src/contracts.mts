@@ -262,6 +262,11 @@ export interface ContextHistory {
   /** Journal indexes at which groups retired by a bounded request start. They stay
    * retired for the rest of the bounded phase, so the request prefix stops moving. */
   retiredGroups?: number[];
+  /** A bounded takeover that left out the reasoning of its earlier turns to fit a request keeps it out
+   * of its later requests, so that the request prefix stops moving. */
+  reasoningReplayReleased?: true;
+  /** The requests a bounded takeover model has been sent since the handover. */
+  boundedRequests?: number;
 }
 export interface ContextChunk {
   start: number; stop: number; sourceDigest: string; projectionDigest: string;
@@ -302,6 +307,9 @@ export interface ContextPlanningResult {
 }
 export interface ContextRetirement {
   held: number; before: number; newly: { tool: string; path?: string; host?: string }[];
+  /** The request leaves out the reasoning the provider would get back for the earlier turns of the
+   * takeover model, and plans with this share of its estimate of the input, which the provider counted. */
+  reasoningReleased?: true; inputFactor?: number;
 }
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];

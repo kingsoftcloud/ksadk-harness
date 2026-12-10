@@ -196,8 +196,8 @@ export function failureReportedPaths(snapshot: RunSnapshot, config: RunConfigura
 }
 
 /** How closely a file relates to a failed check: 0 the source it locates, 1 a file it reports, 2 a file
- * the acceptance command names, 3 a module those import, 3.5 the data of the check, 4 other code, 5 other
- * tables of values. A table that a file of the first four kinds refers to by name is the data of the
+ * the acceptance command names, 2.5 a module that imports one of those, 3 a module those import, 3.5 the
+ * data of the check, 4 other code, 5 other tables of values. A table that a file of the first four kinds refers to by name is the data of the
  * check. The pages are what the Run has read of each file, by path. The modules come from the files the
  * failure names, or from the files named for it: the file under repair is one of them when the output
  * of the check names only its test. */
@@ -212,8 +212,14 @@ export function supportRelation(located: string[], reported: string[], command: 
   for (const path of importers) for (const stem of importedStems(pages.get(bare(path)) ?? '')) stems.add(stem);
   const table = /\.(?:jsonl?|csv|tsv)$/i, base = (path: string) => bare(path).split('/').pop()!.toLowerCase();
   const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  // The modules through which a check reaches those files: the entry point of the task imports the file
+  // under repair, as the bridge of the parser checkpoint imports its solution. Ranked with the other
+  // code the Run had read, it was left out of the first request, and the takeover models read it in
+  // their first request in ten of twelve recorded rounds.
+  const under = new Set(importers.map(path => stem(bare(path)))), entry = new Set<string>();
+  for (const [path, content] of pages) if (importedStems(content).some(item => under.has(item))) entry.add(bare(path));
   const code = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2
-    : stems.has(stem(path)) ? 3 : table.test(path) ? 5 : 4;
+    : stems.has(stem(path)) ? 3 : entry.has(bare(path)) ? 2.5 : table.test(path) ? 5 : 4;
   const data = new Set<string>();
   for (const [path, content] of pages) if (code(path) < 4)
     for (const match of content.matchAll(/[A-Za-z0-9_./-]+\.(?:jsonl?|csv|tsv)\b/gi)) data.add(match[0].split('/').pop()!.toLowerCase());

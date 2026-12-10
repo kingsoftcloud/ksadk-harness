@@ -445,14 +445,17 @@ function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, po
     .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
   const ceiling = active.limits?.maxInputTokens;
   if (!path || !reader || typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || !(ceiling > 0)) return null;
-  // A sixth of the input limit, counted at under four characters per token; no single file above half of
-  // it. The rest of the limit stays with what the model reads itself and with the repair and the check
-  // that follow: a request filled by the host is over the limit as soon as the model reads.
-  const budget = Math.floor(ceiling * 2 / 3), prefix = 'takeover-support-';
+  // Three characters for every two of the input limit, counted at under four characters per token; no
+  // single file above a third of the limit. The first request of a takeover model gives up what nothing
+  // needs before a file the host read for it, the least related of those first, so the share may hold
+  // every file the Run read whole: with two thirds of the limit the modules of the parity checkpoint did
+  // not fit it and the model spent seven to nine requests on reading them, and on the parser checkpoint
+  // the bridge of the task was left out and both takeover models read it in their first request.
+  const budget = Math.floor(ceiling * 3 / 2), cap = Math.floor(ceiling / 3), prefix = 'takeover-support-';
   const scheduled = new Set(snapshot.messages.flatMap(message => message.role === 'assistant' ? (message.toolCalls ?? [])
     .filter(call => call.callId.startsWith(prefix)).map(call => String(call.arguments?.path)) : []));
-  // The share goes to the most related files first; they are read last, so that a request short of
-  // room retires the least related of them first.
+  // The reads come most related first, so the share goes to them before the others; they are read last,
+  // so that a request short of room retires the least related of them first.
   const reads = earlierSupportReads(snapshot, config, path), known = new Set(reads.map(read => read.path));
   for (const message of snapshot.messages) for (const call of message.role === 'assistant' ? message.toolCalls ?? [] : [])
     if (openingRead(call.callId)) known.add(String(call.arguments?.path).replace(/^\.\//, ''));
@@ -460,7 +463,7 @@ function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, po
   let used = 0;
   for (const read of reads) {
     if (scheduled.has(read.path)) used += read.chars;
-    else if (read.chars <= budget / 2 && used + read.chars <= budget) { used += read.chars; selected.push(read); }
+    else if (read.chars <= cap && used + read.chars <= budget) { used += read.chars; selected.push(read); }
   }
   // A file the failure reports that the Run never read whole is read for the first request as the
   // source of the failure is: on the parity checkpoint the model spent its first request on the
@@ -1250,7 +1253,19 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     ? { ...validated, toolCalls: resolveDiscoveredCalls(snapshot, config, validated.toolCalls) } : validated;
   const replay = boundReplay(result, config);
   const usage = addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 });
+  // What the provider counted for the request a bounded takeover model just answered, next to the
+  // estimate it was admitted with. The request of the budget with the largest share of its estimate is
+  // the one kept: a later request is planned with that share, never with a smaller one.
+  const route = snapshot.executionRoutingTakeover, activeRoute = route?.active, admission = snapshot.preparedContext?.admission;
+  const counted = admission?.countedInputTokens ?? 0;
+  const measuredInput = activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId
+    && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind) && result.usageReported === true
+    && !result.failureDiagnostic && counted > 0 && result.usage.inputTokens > 0
+    ? activeRoute.measuredInput && counted > 0
+      && activeRoute.measuredInput.measured / activeRoute.measuredInput.counted >= result.usage.inputTokens / counted
+      ? activeRoute.measuredInput : { counted, measured: result.usage.inputTokens } : undefined;
   const base: Partial<RunSnapshot> = { pendingIntent: null, preparedContext: null, usage,
+    ...(measuredInput && activeRoute ? { executionRoutingTakeover: { ...route!, active: { ...activeRoute, measuredInput } } } : {}),
     // provider-recovery/v2: any provider response ends the consecutive-failure streak.
     ...(['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '') && result.kind !== 'provider_retryable_error'
       && snapshot.providerErrors ? { providerErrors: 0, ...(snapshot.rateLimitErrors ? { rateLimitErrors: 0 } : {}) } : {}),

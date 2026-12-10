@@ -2,7 +2,7 @@ import { balancedInputRecovery } from './balanced-input-recovery.mjs';
 import { isApprovalDenialReason } from './approval-outcome.mjs';
 import { reasoningOnlyCutoff } from './model-failure.mjs';
 import type { ContextAdmission, ContextCompaction, ContextPlanningResult, ContextPlanningState, ContextRetirement, Message, ModelResult,
-  ObjectValue, RunConfiguration, RunSnapshot, ToolDefinition, ToolResultPruning, Usage, WorkspaceReadView } from './contracts.mjs';
+  ObjectValue, RunConfiguration, RunSnapshot, ToolCall, ToolDefinition, ToolResultPruning, Usage, WorkspaceReadView } from './contracts.mjs';
 import { canonical, copy, invariant } from './values.mjs';
 import { directoryProgressQuote } from './directory-progress.mjs';
 import { NativePolicyRegistry } from './policy-registry.mjs';
@@ -23,7 +23,7 @@ import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
 import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
-import { returningWithinRun } from './execution-routing-takeover.mjs';
+import { boundedInputFactor, returningWithinRun } from './execution-routing-takeover.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -564,10 +564,13 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     const reads = completeSourceReads(group, messages, definitions);
     if (reads && !shown.has(key(reads))) shown.set(key(reads), group[0]!);
   }
-  // A page of a file that was edited after the Host read it shows a revision the workspace has left.
-  // The page of the file the failure points at now stays: the model repairs that file from it.
-  const pages = supplied.filter(group => !isOutput(group) && completeSourceReads(group, messages, definitions));
-  const target = new Set(pathsOf(pages.at(-1) ?? []));
+  // The file under repair is the one the host last opened for the repair, be its page whole or read in
+  // parts. A page of a file that was edited after the Host read it shows a revision the workspace has
+  // left; the page of that file stays: the model repairs it from that page.
+  let repaired = '';
+  for (const group of supplied) for (const call of messages[group[0]!]!.toolCalls ?? [])
+    if (/^takeover-(?:source|source-tail|failure-source|repair-source)-/.test(call.callId) && pathOf(call)) repaired = pathOf(call);
+  const target = new Set(repaired ? [repaired] : []);
   const mutated = new Map<string, number>();
   for (const group of groups) for (const index of group) for (const call of messages[index]!.toolCalls ?? []) {
     const definition = definitions.get(call.name), path = pathOf(call);
@@ -595,6 +598,25 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   const read = new Map<string, string>();
   for (const group of groups) for (const item of completeSourceReads(group, messages, definitions) ?? [])
     read.set(item.path.replace(/^\.\//, ''), item.content);
+  // The file under repair is read by the host in parts, and a part is not a whole file: its parts follow
+  // each other in the journal, and only their sum says what it imports. Left out, the module it imports
+  // ranked with the files the Run had merely read and was among the first a later request gave up.
+  const callsBy = new Map<string, ToolCall>(), parts = new Map<string, { text: string; end: number }>();
+  for (const message of messages) if (message.role === 'assistant') for (const call of message.toolCalls ?? []) callsBy.set(call.callId, call);
+  for (const message of messages) {
+    const call = message.callId ? callsBy.get(message.callId) : undefined;
+    if (message.role !== 'tool' || !call || !/^takeover-(?:source|failure-source|repair-source)-/.test(call.callId)
+      || typeof call.arguments?.path !== 'string' || message.toolOutcome && message.toolOutcome !== 'ok') continue;
+    try {
+      const page = JSON.parse(message.content), content = page?.status === 'ok' ? page.content : page, range = content?.read_range;
+      const path = call.arguments.path.replace(/^\.\//, ''), prior = parts.get(path);
+      if (content?.ok !== true || typeof content.content !== 'string' || !range || typeof range.end !== 'number'
+        || typeof content.total_lines !== 'number' || !(range.start === 1 || prior && prior.end + 1 === range.start)) continue;
+      const joined = range.start === 1 ? content.content : prior!.text + content.content;
+      if (range.end === content.total_lines) read.set(path, joined);
+      parts.set(path, { text: joined, end: range.end });
+    } catch { /* Not a page. */ }
+  }
   // The file under repair counts among the files whose modules are related, as it does for the supply.
   const reported = failureReportedPaths(snapshot, config), located = failureLocatedPaths(snapshot, config);
   const relation = supportRelation(located, reported, command, read, [...(reported.length ? reported : located), ...target]);
@@ -1019,7 +1041,11 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
   const routing = snapshot.executionRoutingTakeover;
   const inputCeiling = inputBudget.request ?? (returningWithinRun(snapshot) ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
-  const canSend = (counted: number) => counted <= inputCeiling && (adaptiveOutput
+  // A later request of a bounded takeover is planned with the share of its estimate the provider has
+  // counted so far; the first request of a model, and a budget set for one request, keep the estimate.
+  const inputFactor = routing?.active?.limits && routing.active.budgetRunId === snapshot.runId && inputBudget.request === undefined
+    ? boundedInputFactor(snapshot) : 1;
+  const canSend = (counted: number) => counted * inputFactor <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
   const projectRepair = scopedRepairContext(snapshot, config, digest);
@@ -1086,10 +1112,14 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     }
   }
   let acceptedPruning: ToolResultPruning | undefined, acceptedRetirement: ContextRetirement | undefined;
-  const result = (action: ContextPlanningResult['action'], reason: string, messages: Message[] = [], admission: ContextAdmission | null = null): ContextPlanningResult =>
-    copy({ action, reason, state, messages, admission,
+  const result = (action: ContextPlanningResult['action'], reason: string, messages: Message[] = [], admission: ContextAdmission | null = null): ContextPlanningResult => {
+    // Each request a bounded takeover model is sent is counted, so that its first is known.
+    if (action === 'ready' && admission && routing?.active?.limits && routing.active.budgetRunId === snapshot.runId && state.history)
+      state.history = { ...state.history, boundedRequests: (state.history.boundedRequests ?? 0) + 1 };
+    return copy({ action, reason, state, messages, admission,
       ...(acceptedPruning && action !== 'blocked' ? { toolResultPruning: acceptedPruning } : {}),
       ...(acceptedRetirement && action !== 'blocked' ? { retirement: acceptedRetirement } : {}) });
+  };
   const progress = digest({ goalRevision: snapshot.goalRevision, workspaceRevision: snapshot.workspaceRevision,
     workspaceModifiedPaths: snapshot.workspaceModifiedPaths,
     artifactRefs: config.artifactPolicy === 'runtime-artifacts/v1' ? artifactProgressIdentity(snapshot.artifactRefs) : snapshot.artifactRefs,
@@ -1182,9 +1212,35 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const prunedGroups = new Set<number>();
   // The request of a bounded takeover does not repeat the diff of an edit whose call it shows.
   const boundedView = Boolean(routing?.active?.limits) && !returningWithinRun(snapshot);
+  // The reasoning a provider gets back for the earlier turns of a bounded takeover model is left out of
+  // a request that needs the room, before any file or evidence gives way. In a recorded round of the
+  // parser checkpoint one turn of the model held 19691 characters of reasoning; sent back with the
+  // reasoning of the turn before, it took the place of the source, the files the host had supplied and
+  // the output of the check, and the model spent its remaining requests on reading them again. The
+  // latest turn keeps its reasoning: it is the one the model acts on, and a provider that thinks
+  // between tool calls expects it back. Both endpoints of the chain accept a tool loop without it.
+  let reasoningReleased = state.history?.reasoningReplayReleased === true;
+  let handoffAt = -1;
+  for (const [index, message] of snapshot.messages.entries()) if (message.kind === 'routing_handoff') handoffAt = index;
+  // A call the host scheduled itself: a read it made for a takeover, or the check of the acceptance command.
+  const hostScheduled = (call: ToolCall) => call.callId.startsWith('takeover-') || call.callId.startsWith('acceptance-');
+  // The turn the model acts on next is the last one of its own: the calls the host schedules between
+  // the turns of the model are not turns of the model.
+  const latestTurn = (selected: number[]) => {
+    for (let position = selected.length - 1; position >= 0; position--) { const index = selected[position]!, message = planningMessages[index]!;
+      if (message.role === 'assistant' && (message.toolCalls ?? []).length && !(message.toolCalls ?? []).every(hostScheduled)) return index; }
+    return -1;
+  };
+  const replays = (index: number, latest: number) => {
+    const message = planningMessages[index]!;
+    return index > handoffAt && index < latest && message.role === 'assistant'
+      && typeof message.providerReplay?.reasoningContent === 'string' && message.providerReplay.reasoningContent !== '';
+  };
   const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) => {
-    const chosen = new Set(selected);
-    return withSummary(selected.map(index => { const message = copy(planningMessages[index]!);
+    const chosen = new Set(selected), latest = latestTurn(selected);
+    return withSummary(selected.map(index => { let message = copy(planningMessages[index]!);
+      if (reasoningReleased && boundedView && replays(index, latest))
+        message = { ...message, providerReplay: { ...message.providerReplay, reasoningContent: '' } };
       return boundedView ? editReceiptWithoutDiff(message, index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined) : message; }),
     summary, continuity, additions);
   };
@@ -1323,7 +1379,10 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   }
   if (!policy.enabled) return fits && !forceCompaction ? result('ready', 'context_compaction_disabled', messages, admission)
     : result('blocked', 'context_compaction_disabled');
-  if (!forceCompaction && !fits && state.history && Number.isFinite(inputCeiling)) {
+  // The first request of a bounded takeover model is fitted even where it fits: see held().
+  const openingRequest = Boolean(activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId)
+    && state.history?.routingInputCeiling !== undefined && state.history.boundedRequests === undefined;
+  if (!forceCompaction && state.history && Number.isFinite(inputCeiling) && (!fits || openingRequest)) {
     const history = state.history;
     const tiers = await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, history, confirmReadViews);
     const countView = async (selected: number[]) => checkedCount(await counters.countRequest(view(selected),
@@ -1345,16 +1404,35 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       const removed = new Set(groups.filter(group => retired.has(group[0]!)).flat());
       const kept = indexes.filter(index => !removed.has(index)), keptGroups = groups.filter(group => !retired.has(group[0]!));
       const useful = workingSet.filter(group => !retired.has(group[0]!));
-      const keptCount = removed.size ? await countView(kept) : Infinity;
       const settle = async (selected: number[] | null) => selected && { selected, counted: await countView(selected),
         newlyRetired: keptGroups.filter(group => !group.every(index => selected.includes(index))).map(group => group[0]!) };
-      if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
       // The latest group is never retired for room alone: its result is what the model acts on next.
-      const withRoom = await fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
-        async selected => { const count = await countView(selected); return canSend(count) && count <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
+      const withRoom = () => fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
+        async selected => { const count = await countView(selected); return canSend(count)
+          && count * inputFactor <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
         snapshot.messages.length, useful, tiers, true);
+      // The first request of a takeover model. With a large limit the history of the model before it
+      // fills the request by itself: in a recorded round of the parity checkpoint the first request held
+      // 30785 tokens as the provider counted them, most of them what the earlier model had read, and the
+      // takeover model spent its first seven to nine requests on reading the modules of the task one at a
+      // time. What nothing needs gives way while that leaves a quarter of the limit to the turns that
+      // follow; the files the host read for the first request stay.
+      let keptCount = await countView(kept);
+      if (openingRequest && keptCount * inputFactor > inputCeiling - boundedHistoryHeadroom(inputCeiling)) {
+        const room = await withRoom();
+        if (room && room.length < kept.length) return settle(room);
+      }
+      if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
+      // The reasoning of the earlier turns of the takeover model is left out before a group gives way.
+      if (!reasoningReleased && kept.some(index => replays(index, latestTurn(kept)))) {
+        reasoningReleased = true;
+        state.history = { ...history, reasoningReplayReleased: true };
+        keptCount = await countView(kept);
+        if (canSend(keptCount)) return { selected: kept, counted: keptCount, newlyRetired: [] };
+      }
+      const room = await withRoom();
       // The exact fit remains the fallback when the working size cannot be reached.
-      return settle(withRoom ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
+      return settle(room ?? await fitRetainedGroups(snapshot, config, kept, keptGroups,
         async selected => canSend(await countView(selected)), snapshot.messages.length, useful, tiers));
     };
     // A bounded takeover holds each retirement for the rest of its budget. A fit made again at every
@@ -1363,14 +1441,17 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     // spent three requests on reading eleven of them back.
     const fitted = policy.boundedRetirement === 'keep-until-overflow/v1' || activeRoute?.limits
       ? await held() ?? await exact() : await exact();
-    if (fitted) {
+    // A first request that needed nothing retired goes on as any request that fits.
+    if (fitted && (!fits || fitted.newlyRetired.length || reasoningReleased)) {
       // What the request gave up is reported by name, so that a recorded round shows which reads a
       // fit retired and whether the model read them again.
       acceptedRetirement = { held: (history.retiredGroups ?? []).length, before: counted,
+        ...(reasoningReleased ? { reasoningReleased: true } : {}),
+        ...(inputFactor !== 1 ? { inputFactor: Math.round(inputFactor * 1000) / 1000 } : {}),
         newly: fitted.newlyRetired.flatMap(start => (planningMessages[start]!.toolCalls ?? []).map(call => ({ tool: call.name,
           ...(typeof call.arguments?.path === 'string' ? { path: call.arguments.path } : {}),
           ...(call.callId.startsWith('takeover-') ? { host: call.callId.split('-').slice(0, 2).join('-') } : {}) }))) };
-      if (fitted.newlyRetired.length) state.history = { ...history,
+      if (fitted.newlyRetired.length) state.history = { ...state.history,
         retiredGroups: [...(history.retiredGroups ?? []), ...fitted.newlyRetired] };
       const bounded = view(fitted.selected);
       assertHookFeedbackRetained(snapshot, bounded);

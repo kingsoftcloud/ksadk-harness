@@ -351,6 +351,18 @@ test('the notes the host addresses to a bounded takeover model stay in each of i
   assert.ok(plan.messages.some(message => message.kind === 'routing_handoff') && !kept(plan, 'other') && kept(plan, 'own-source') && kept(plan, 'check'));
 });
 
+test('a module the file under repair imports is a file the failure relates to, although the output of the check names the test alone', async () => {
+  // The same relation decides which files the host supplies and the order in which a bounded request gives
+  // them up. The page of the file under repair is the host's source read; its imports count.
+  const source = readText('takeover-source-fixture', 'evalbench/evaluate.py', 'import run\nfrom helper import score\n');
+  const supplied = read('takeover-support-helper', 'evalbench/helper.js');
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'takeover-support-helper': 700, 'own-table': 300, 'own-source': 500, check: 400 }, 2000);
+  const plan = await planned(bounded([...snapshot.messages, ...source, ...supplied, ...read('own-table', 'data/public.json'),
+    ...read('own-source', 'evalbench/model.py'), ...failedCheckNaming('check', 'smoke.test.cjs')]));
+  assert.equal(plan.admission.countedInputTokens, 2000);
+  assert.ok(kept(plan, 'takeover-support-helper') && !kept(plan, 'own-table') && kept(plan, 'own-source') && kept(plan, 'check'));
+});
+
 test('the output of the check the host read at the opening gives way once the check the model asked for has run', async () => {
   // Each output of a check describes the revision it ran on. On the parser checkpoint the output the
   // host read at the opening stayed in the request beside the output of the model's own check, and the
@@ -372,6 +384,14 @@ test('the output of the check the host read at the opening gives way once the ch
     ...outputRead('takeover-failure-output-opening'), ...read('own-read', 'evalbench/model.py'), ...turn('after')]));
   assert.equal(superseded.admission.countedInputTokens, 1500);
   assert.ok(!kept(superseded, 'old-check') && kept(superseded, 'takeover-failure-output-opening') && kept(superseded, 'own-read'));
+
+  // A message that calls nothing after the check does not take the place of its output: the check stays
+  // the evidence, and an older output and a file the model read give way before it.
+  const followed = await retainedTakeover({ 'takeover-failure-output-opening': 100, 'own-read': 500, check: 600, 'own-source': 900 }, 2000);
+  const last = await followed.planned(followed.bounded([...followed.snapshot.messages, ...outputRead('takeover-failure-output-opening'),
+    ...read('own-read', 'evalbench/model.py'), ...failedCheck('check'), ...read('own-source', 'evalbench/scoring.py'), { role: 'assistant', content: 'Done.' }]));
+  assert.equal(last.admission.countedInputTokens, 1900);
+  assert.ok(!kept(last, 'takeover-failure-output-opening') && !kept(last, 'own-read') && kept(last, 'check') && kept(last, 'own-source'));
 });
 
 test('a file the host supplied that the failure does not relate to gives way before a table the model read itself; a file the failure reports gives way after it', async () => {
@@ -429,6 +449,11 @@ const failedCheck = callId => [
     status: 'failed', exit_code: 1, evidence_incomplete: false, stdout: '1 failing',
     workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
 const kept = (plan, callId) => plan.messages.some(message => message.callId === callId);
+// A whole read of a file whose page holds the given text.
+const readText = (callId, path, content) => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'read_workspace_file', arguments: { path } }] },
+  { role: 'tool', name: 'read_workspace_file', callId, toolOutcome: 'ok', content: canonical({ ok: true, path, content, partial: false, truncated: false,
+    read_range: { start: 1, end: 2 }, total_lines: 2 }) }];
 // A failed check whose output names a file of the workspace.
 const failedCheckNaming = (callId, path) => [
   { role: 'assistant', content: '', toolCalls: [{ callId, name: 'run_command', arguments: { command } }] },

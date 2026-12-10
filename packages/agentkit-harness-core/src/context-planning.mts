@@ -552,7 +552,7 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   // parser checkpoint the output the host read at the opening stayed beside the output of the check
   // the model asked for after its edit, and the two together pushed out the table it had read.
   let newestCheck = -1;
-  for (const group of groups) if (group.length && (isOutput(group) || isReceipt(group))) newestCheck = group[0]!;
+  for (const group of groups) if (messages[group[0]!]!.toolCalls?.length && (isOutput(group) || isReceipt(group))) newestCheck = group[0]!;
   for (const group of groups) {
     const calls = messages[group[0]!]!.toolCalls;
     if (!calls?.length) continue;
@@ -595,7 +595,9 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   const read = new Map<string, string>();
   for (const group of groups) for (const item of completeSourceReads(group, messages, definitions) ?? [])
     read.set(item.path.replace(/^\.\//, ''), item.content);
-  const relation = supportRelation(failureLocatedPaths(snapshot, config), failureReportedPaths(snapshot, config), command, read);
+  // The file under repair counts among the files whose modules are related, as it does for the supply.
+  const reported = failureReportedPaths(snapshot, config), located = failureLocatedPaths(snapshot, config);
+  const relation = supportRelation(located, reported, command, read, [...(reported.length ? reported : located), ...target]);
   for (const group of groups) {
     const reads = completeSourceReads(group, messages, definitions);
     if (!reads) continue;

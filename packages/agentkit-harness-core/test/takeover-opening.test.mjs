@@ -13,7 +13,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
-  refusedTool, support = [], module, numbered = [], earlierEdit = false }) {
+  refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -32,7 +32,9 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       cwd: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app',
       platform: 'linux', date: '2026-12-09', commandCwd: preview ? '/tasks/area-dec06/bench/task/app' : '/tasks/app', commandBackend: 'local_process',
       environmentNames: [], supportsImages: false } },
-    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read' }),
+    // A reader that pages a long file, as the workspace tool does, and the host reads the rest of it.
+    tools: [tool({ name: 'read_workspace_file', contextRole: 'workspace_read', ...(paged ? { parameters: { type: 'object',
+      properties: { path: { type: 'string' }, start_line: { type: 'integer' }, include_line_numbers: { type: 'boolean' } }, required: ['path'] } } : {}) }),
       ...['edit_workspace_file', 'run_command'].map(name => tool({ name, readOnly: false, concurrentSafe: false })),
       // The reader of what a command retained; the preview of a long output stops before its end.
       tool({ name: 'read_command_output', parameters: { type: 'object', properties: { task_id: { type: 'string' },
@@ -144,9 +146,12 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         }
         if (call.name === 'read_workspace_file' && !Object.hasOwn(pages, call.arguments.path))
           return { status: 'ok', content: { ok: false, path: call.arguments.path, error: 'file_not_found' } };
-        if (call.name === 'read_workspace_file') { const content = pages[call.arguments.path] ?? source.module, lines = content.split('\n').length;
-          return { status: 'ok', content: { ok: true, path: call.arguments.path, content, partial: false, truncated: false,
-            read_range: { start: 1, end: lines }, total_lines: lines } }; }
+        if (call.name === 'read_workspace_file') {
+          // The file of the task is read twenty lines at a time when the reader pages.
+          const content = pages[call.arguments.path] ?? source.module, lines = content.split('\n'), first = call.arguments.start_line ?? 1;
+          const last = paged && call.arguments.path === 'module.js' ? Math.min(lines.length, first + 19) : lines.length;
+          return { status: 'ok', content: { ok: true, path: call.arguments.path, content: lines.slice(first - 1, last).join('\n'),
+            partial: last < lines.length, truncated: false, read_range: { start: first, end: last }, total_lines: lines.length } }; }
         if (call.name === 'edit_workspace_file') { edits++;
           return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
         assert.equal(call.arguments.command, command);
@@ -382,8 +387,10 @@ test('a module the file under repair imports is supplied with the files the fail
   // On the parser checkpoint the output of the check names the test alone. The file under repair imports a
   // module of its own; ranked by the test's imports alone it was one of the other files the Run had read,
   // and the takeover model spent its first request on reading it in both recorded rounds of fix16.
-  const { result, events } = await opening(t, { edited: true, earlierEdit: true, output: '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)',
-    module: 'import { score } from "./helper.js";\nmodule.exports = { score };\n',
+  // The host reads the file under repair in two parts; its imports are in the first.
+  const longModule = 'import { score } from "./helper.js";\n' + Array.from({ length: 30 }, () => 'module.exports = { score };\n').join('');
+  const { result, events } = await opening(t, { edited: true, earlierEdit: true, paged: true, output: '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)',
+    module: longModule,
     support: [['helper.js', 'export const score = () => 4;\n'], ['later.txt', 'y'.repeat(3000)], ['smoke.test.cjs', 'z'.repeat(3000)]] });
   // The reads run least related first: the other file, then the module the file under repair imports, then
   // the test the failure names.

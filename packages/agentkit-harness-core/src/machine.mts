@@ -376,7 +376,9 @@ function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, ex
     if (openingRead(call.callId)) {
       try { const page: unknown = JSON.parse(message.content); const result = page && typeof page === 'object' && (page as Record<string, unknown>).status === 'ok'
         ? (page as Record<string, unknown>).content as Record<string, unknown> : page as Record<string, unknown>;
-        if (result?.ok === true && typeof result.content === 'string') opened.set(bare(path), result.content); } catch { /* Not a page. */ }
+        // A file the host reads in parts is shown from its first line: the parts follow each other in the
+        // journal, and only their sum says what the file imports.
+        if (result?.ok === true && typeof result.content === 'string') opened.set(bare(path), (opened.get(bare(path)) ?? '') + result.content); } catch { /* Not a page. */ }
       continue;
     }
     if (bare(path) === bare(exclude)) continue;

@@ -403,8 +403,12 @@ function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, ex
   // On the parser checkpoint the public test reads its cases from a table of values. Ranked with the
   // other tables it came last and did not fit the share, and the takeover model spent its first request
   // on reading it in every recorded round.
-  const order = supportRelation(failureLocatedPaths(snapshot, config), failureReportedPaths(snapshot, config),
-    workspaceAcceptanceCommand(snapshot, config), pages);
+  // On the parser checkpoint the output of the check names the test alone. The file under repair imports
+  // a module of its own, the takeover model read that module first in both recorded rounds of fix16, and
+  // it was ranked with the files the Run had merely read.
+  const repair = failureReportedPaths(snapshot, config);
+  const order = supportRelation(failureLocatedPaths(snapshot, config), repair, workspaceAcceptanceCommand(snapshot, config), pages,
+    [...(repair.length ? repair : failureLocatedPaths(snapshot, config)), bare(exclude)]);
   return [...latest].sort((left, right) => order(left[0]) - order(right[0]) || right[1].order - left[1].order)
     .map(([path, read]) => ({ path, chars: read.chars }));
 }

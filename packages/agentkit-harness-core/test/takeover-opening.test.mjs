@@ -13,7 +13,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
-  refusedTool, support = [], module, numbered = [] }) {
+  refusedTool, support = [], module, numbered = [], earlierEdit = false }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -80,7 +80,12 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
     workspaceRevision: 'v1', checkpointWorkspaceRevision: checkedBefore ? 'v1' : null, workspaceObservationStatus: 'captured',
     ...(edited ? { workspaceModifiedPaths: ['module.js'] } : {}),
     usage: { ...snapshot.usage, modelCalls: 11 },
-    ...(earlier.length ? { messages: [...snapshot.messages, ...earlier] } : {}),
+    ...(earlier.length || earlierEdit ? { messages: [...snapshot.messages,
+      // The source model edited the file of the task before the handover, as on the parser checkpoint.
+      ...(earlierEdit ? [{ role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-edit', name: 'edit_workspace_file',
+        arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] },
+      { role: 'tool', callId: 'earlier-edit', name: 'edit_workspace_file', toolOutcome: 'ok', content: '{"ok":true,"path":"module.js"}' }] : []),
+      ...earlier] } : {}),
     executionRoutingTakeover: { evaluated: 'earlier-failure', active },
     ...(checkedBefore ? {
       messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-check', name: 'run_command', arguments: { command } }] },
@@ -370,6 +375,20 @@ test('the files the failure reports are supplied before the other files the Run 
   assert.deepEqual(effects.filter(effect => effect.startsWith('read_workspace_file:')).slice(1, 5),
     ['read_workspace_file:smoke.test.cjs', 'read_workspace_file:later.txt', 'read_workspace_file:public-prefix-test.py',
       'read_workspace_file:evalbench/scoring.py']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a module the file under repair imports is supplied with the files the failure reports', async t => {
+  // On the parser checkpoint the output of the check names the test alone. The file under repair imports a
+  // module of its own; ranked by the test's imports alone it was one of the other files the Run had read,
+  // and the takeover model spent its first request on reading it in both recorded rounds of fix16.
+  const { result, events } = await opening(t, { edited: true, earlierEdit: true, output: '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)',
+    module: 'import { score } from "./helper.js";\nmodule.exports = { score };\n',
+    support: [['helper.js', 'export const score = () => 4;\n'], ['later.txt', 'y'.repeat(3000)], ['smoke.test.cjs', 'z'.repeat(3000)]] });
+  // The reads run least related first: the other file, then the module the file under repair imports, then
+  // the test the failure names.
+  assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
+    ['later.txt', 'helper.js', 'smoke.test.cjs']);
   assert.equal(result.outcome, 'verified');
 });
 

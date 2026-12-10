@@ -198,15 +198,18 @@ export function failureReportedPaths(snapshot: RunSnapshot, config: RunConfigura
 /** How closely a file relates to a failed check: 0 the source it locates, 1 a file it reports, 2 a file
  * the acceptance command names, 3 a module those import, 3.5 the data of the check, 4 other code, 5 other
  * tables of values. A table that a file of the first four kinds refers to by name is the data of the
- * check. The pages are what the Run has read of each file, by path. */
-export function supportRelation(located: string[], reported: string[], command: string | null, pages: Map<string, string>): (path: string) => number {
+ * check. The pages are what the Run has read of each file, by path. The modules come from the files the
+ * failure names, or from the files named for it: the file under repair is one of them when the output
+ * of the check names only its test. */
+export function supportRelation(located: string[], reported: string[], command: string | null, pages: Map<string, string>,
+  importers: string[] = reported.length ? reported : located): (path: string) => number {
   const bare = (path: string) => path.replace(/^\.\//, '');
   located = located.map(bare); reported = reported.map(bare);
   // The words of the acceptance command that are file names, such as the test it runs.
   const named = (command ?? '').split(/[\s'"`;&|<>()$]+/).map(bare).filter(token => token.includes('.'));
   // The modules the files the failure points at import are what a repair of them runs through.
   const stems = new Set<string>();
-  for (const path of reported.length ? reported : located) for (const stem of importedStems(pages.get(path) ?? '')) stems.add(stem);
+  for (const path of importers) for (const stem of importedStems(pages.get(bare(path)) ?? '')) stems.add(stem);
   const table = /\.(?:jsonl?|csv|tsv)$/i, base = (path: string) => bare(path).split('/').pop()!.toLowerCase();
   const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
   const code = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2

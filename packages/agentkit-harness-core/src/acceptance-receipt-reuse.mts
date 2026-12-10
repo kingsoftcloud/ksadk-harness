@@ -1,5 +1,6 @@
-import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult, WorkspaceObservation } from './contracts.mjs';
-import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolDefinition, ToolResult, WorkspaceObservation } from './contracts.mjs';
+import { acceptanceCommandTimeout, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import { toolInputRejection } from './tool-input.mjs';
 import { WORKSPACE_CHANGE_CONTRACT } from './workspace-change.mjs';
 
 function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration, command: string) {
@@ -10,6 +11,21 @@ function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration
   if (cwd !== undefined && cwd !== '.' && !(typeof cwd === 'string' && cwd === environment?.workspaceRoot
     && cwd === environment.commandCwd && environment.commandBackend === 'local_process')) return null;
   return { timeout: call.arguments.timeout };
+}
+
+/** The declared check that the model runs itself is given the time the host allows its own run of it, and
+ * no more. The port ends the process at that time and the Run goes on to the model and to the next check.
+ * On the parser checkpoint a takeover model asked for fifteen minutes for a check that hung on its own
+ * change: the command ran up to the wall limit of the Run, which then ended without a result of the check. */
+export function boundedAcceptanceRun(snapshot: RunSnapshot, config: RunConfiguration, tool: ToolDefinition, call: ToolCall,
+  digest: (value: unknown) => string): { call: ToolCall; timeout: number | null } {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const args = command ? rootAcceptanceArguments(call, config, command) : null;
+  const timeout = command && args ? acceptanceCommandTimeout(snapshot, config, command, digest) : null;
+  if (!args || timeout === null || tool.workspaceChangePolicy !== 'observed-command/v1'
+    || typeof args.timeout === 'number' && args.timeout <= timeout) return { call, timeout: null };
+  const bounded = { ...call, arguments: { ...call.arguments, timeout } };
+  return toolInputRejection(tool, bounded) ? { call, timeout: null } : { call: bounded, timeout };
 }
 
 function acceptanceReceiptStatus(config: RunConfiguration, report: RunSnapshot['verification']) {

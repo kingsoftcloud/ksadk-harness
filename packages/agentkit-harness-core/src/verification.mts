@@ -274,6 +274,17 @@ export function observeAcceptanceTiming(snapshot: RunSnapshot, config: RunConfig
     maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs) } };
 }
 
+/** The seconds a run of the declared check is allowed: twice the longest settled run beside the time kept
+ * for delivery, once two revisions of the Run have been compared. */
+export function acceptanceCommandTimeout(snapshot: RunSnapshot, config: RunConfiguration, command: string,
+  digest: (value: unknown) => string): number | null {
+  const reserve = config.limits.finalizationReserveWallMs;
+  if (config.limits.maxWallMs === null || reserve <= 0) return null;
+  const timing = acceptanceTiming(snapshot, digest(command));
+  if (!timing || timing.comparableRevisions < 2) return null;
+  return Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
+}
+
 /** The declared command to run for a revision whose required check has no receipt. A report
  * left by a repeated final answer already names the current revision, so that command can
  * be run before any checkpoint of the revision exists. */
@@ -292,12 +303,10 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
   if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
   const acceptance = { callId, name: 'run_command', arguments: { command } };
   const reserve = config.limits.finalizationReserveWallMs;
-  if (config.limits.maxWallMs === null || reserve <= 0 || tool.workspaceChangePolicy !== 'observed-command/v1') return acceptance;
-  const timing = acceptanceTiming(snapshot, digest(command));
-  if (!timing || timing.comparableRevisions < 2) return acceptance;
+  const timeout = acceptanceCommandTimeout(snapshot, config, command, digest);
   // Keep room for the supervisor to settle the process and for the model to use the failed receipt.
-  const timeout = Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
-  if (config.limits.maxWallMs - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
+  if (timeout === null || tool.workspaceChangePolicy !== 'observed-command/v1'
+    || config.limits.maxWallMs! - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
   const bounded = { ...acceptance, arguments: { command, timeout } };
   return toolInputRejection(tool, bounded) ? acceptance : bounded;
 }

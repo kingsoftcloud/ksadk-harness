@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { MemoryRunStore, NativeKernel, advertisedTools, modelToolCatalog, reduceModel, reduceTools, checkpointCandidate, emptyUsage, hookResult, observeAcceptanceTiming, pendingAcceptanceTool, plan, reduceVerification, sealCandidate } from '../dist/index.mjs';
 import { routingConfiguration } from '../dist/execution-routing-takeover.mjs';
+import { boundedAcceptanceRun } from '../dist/acceptance-receipt-reuse.mjs';
 import { transition } from '../dist/transitions.mjs';
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
@@ -203,6 +204,113 @@ test('automatic acceptance budgets use two distinct, confirmed revisions of the 
   assert.equal(bounded.callId, pending(snapshot.context).callId);
   assert.deepEqual(pending(second, 200_000).arguments, { command: 'npm test' });
   assert.equal(pending(second, 100_000, [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [bounded] }]), null);
+});
+
+test('the declared check run by the model itself gets the time the host allows its own run of it', () => {
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test';
+  const options = limits => ({
+    contract: { objective: 'Repair module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null },
+    limits,
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, cwd: { type: 'string' }, timeout: { type: 'integer' } },
+        required: ['command'], additionalProperties: false } })],
+  });
+  const { config, snapshot } = fixture(options({ maxWallMs: 240_000, finalizationReserveWallMs: 30_000 }));
+  const timing = { goalRevision: snapshot.goalRevision, commandDigest: digest(command), comparableRevisions: 2,
+    lastWorkspaceRevision: 'v1', maxElapsedMs: 402 };
+  const compared = { ...snapshot, context: { ...snapshot.context, workspaceAcceptanceTiming: timing } };
+  const own = (arguments_, state = compared, definition = config.tools[0]) => boundedAcceptanceRun(state, config, definition,
+    { callId: 'own', name: 'run_command', arguments: arguments_ }, digest);
+  const bounded = timeout => ({ call: { callId: 'own', name: 'run_command', arguments: { command, timeout } }, timeout });
+  // A longer time, and no time at all, are both the host's time for the check.
+  assert.deepEqual(own({ command, timeout: 900 }), bounded(30));
+  assert.deepEqual(own({ command }), bounded(30));
+  assert.deepEqual(own({ command, cwd: '.', timeout: 900 }), { call: { callId: 'own', name: 'run_command', arguments: { command, cwd: '.', timeout: 30 } }, timeout: 30 });
+  // A shorter time is the model's own, and the call is then the one the model made.
+  assert.deepEqual(own({ command, timeout: 5 }), { call: { callId: 'own', name: 'run_command', arguments: { command, timeout: 5 } }, timeout: null });
+  assert.deepEqual(own({ command, timeout: 30 }), { call: { callId: 'own', name: 'run_command', arguments: { command, timeout: 30 } }, timeout: null });
+  // Another command, another argument, a check of one revision only or a Run without a wall limit is not bounded.
+  assert.equal(own({ command: 'npm run build', timeout: 900 }).timeout, null);
+  assert.equal(own({ command, env: {}, timeout: 900 }).timeout, null);
+  assert.equal(own({ command, timeout: 900 }, { ...snapshot, context: { ...snapshot.context,
+    workspaceAcceptanceTiming: { ...timing, comparableRevisions: 1 } } }).timeout, null);
+  assert.equal(own({ command, timeout: 900 }, snapshot).timeout, null);
+  assert.equal(own({ command, timeout: 900 }, compared, { ...config.tools[0], workspaceChangePolicy: undefined }).timeout, null);
+  const withoutWall = fixture(options({ maxWallMs: null, finalizationReserveWallMs: 30_000 }));
+  assert.equal(boundedAcceptanceRun({ ...withoutWall.snapshot, context: { ...withoutWall.snapshot.context, workspaceAcceptanceTiming:
+    { ...timing, goalRevision: withoutWall.snapshot.goalRevision } } }, withoutWall.config, withoutWall.config.tools[0],
+  { callId: 'own', name: 'run_command', arguments: { command, timeout: 900 } }, digest).timeout, null);
+  // A tool that takes no timeout keeps the call the model made.
+  const plain = tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+    parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } });
+  const made = { callId: 'own', name: 'run_command', arguments: { command } };
+  assert.deepEqual(boundedAcceptanceRun(compared, config, plain, made, digest), { call: made, timeout: null });
+});
+
+test('a declared check that hangs when the model runs it is ended at the time of the host and the Run goes on', async t => {
+  const verifierRef = 'engine.workspace-command-receipt', command = 'npm test', workspace = '/workspace';
+  const { config, snapshot } = fixture({
+    outputRecoveryPolicy: 'response-boundary/v9',
+    contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
+      acceptance: [acceptance({ verifierRef })] },
+    hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
+      evidenceTools: ['run_command'], contextSourceId: null, workspaceScopePath: 'module.js' },
+    limits: { maxWallMs: 240_000, finalizationReserveWallMs: 30_000 },
+    modelSurface: { contract: 'bound-model-surface/v1',
+      environment: { workspaceRoot: workspace, cwd: workspace, platform: 'linux', date: '2026-12-06',
+        commandCwd: workspace, commandBackend: 'local_process', environmentNames: [], supportsImages: false } },
+    tools: [tool({ name: 'run_command', readOnly: false, concurrentSafe: false, workspaceChangePolicy: 'observed-command/v1',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, cwd: { type: 'string' }, timeout: { type: 'integer' } },
+        required: ['command'], additionalProperties: false } })],
+  });
+  // The host has timed the check on two revisions of this Run.
+  const started = { ...snapshot, context: { ...snapshot.context, workspaceAcceptanceTiming: { goalRevision: snapshot.goalRevision,
+    commandDigest: digest(command), comparableRevisions: 2, lastWorkspaceRevision: 'v0', maxElapsedMs: 400 } } };
+  const dispatched = [];
+  let modelCalls = 0;
+  const ports = {
+    workspace: { async observe() { return { status: 'ok', revision: 'v0', changedPaths: [], reason: null }; } },
+    tools: { async execute({ call }) {
+      dispatched.push(call.arguments);
+      return { status: 'ok', content: { ok: true, task_id: 'task-own', command, backend: 'sandbox/local_process',
+        status: call.arguments.timeout === 30 ? 'timed_out' : 'completed', exit_code: call.arguments.timeout === 30 ? 124 : 0,
+        evidence_incomplete: false, process_timeout_seconds: call.arguments.timeout,
+        instruction: 'The command is terminal and there is no more retained output at these cursors.' },
+        workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
+          status: 'captured', reason: null, revision: 'v0' } };
+    } },
+    model: { async generate(request) {
+      modelCalls++;
+      if (modelCalls > 1) {
+        const receipt = JSON.parse(request.messages.find(message => message.role === 'tool' && message.callId === 'own').content);
+        assert.equal(receipt.exit_code, 124);
+        assert.match(receipt.instruction, /at most 30 seconds/);
+        return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
+      }
+      return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'run_command', callId: 'own',
+        arguments: { command, cwd: '.', timeout: 900 } }] };
+    } },
+    verification: { async verify(request) {
+      return verificationReport(request, { status: 'failed', reason: 'required_test_failed', workspaceDependency: 'required',
+        failureFingerprint: 'required_test_failed',
+        checks: [{ id: 'test', status: 'failed', verifierId: verifierRef, verifierVersion: '1',
+          verificationMethod: 'deterministic', evidenceRefs: ['revision-v0'], repairable: true, safeSummary: 'One required test failed.' }] });
+    } },
+  };
+  const store = new MemoryRunStore();
+  t.after(() => store.close?.());
+  store.create(config, snapshot);
+  const lease = store.acquire(scope, 'run', 'host', 0, 1000);
+  store.commit(scope, 'run', lease, 1, snapshot.revision, transition(snapshot, started, []));
+  store.release(scope, 'run', lease);
+  const kernel = new NativeKernel({ store, owner: 'host', digest, ports });
+  kernel.start(snapshot, config);
+  await kernel.runUntilIdle(scope, 'run');
+  assert.deepEqual(dispatched, [{ command, cwd: '.', timeout: 30 }]);
+  assert.equal(modelCalls, 2);
 });
 
 test('checkpoint boundaries require changed work, model room and a current workspace revision', () => {

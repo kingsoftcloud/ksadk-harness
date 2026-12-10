@@ -23,7 +23,7 @@ import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
-import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
+import { acceptanceReceiptToReuse, acceptanceReuseCommand, boundedAcceptanceRun, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
@@ -2074,6 +2074,9 @@ export class NativeKernel {
               if (current && sameAcceptanceWorkspace(current, reuse)) return reuse;
             }
           }
+          // A run of the declared check by the model itself lasts no longer than the host's own run of it.
+          const bounded = calls.length === 1 ? boundedAcceptanceRun(snapshot, configuration, definition, call, this.digest)
+            : { call, timeout: null as number | null };
           const sourceReadBudget = sourceReadBudgetFor(snapshot, configuration, call, this.digest);
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY && (definition.sourceObservationPolicy || call.name === 'ArtifactRead')
             && !sourceReadBudget) return { status: 'error' as const, content: { code: call.name === 'ArtifactRead'
@@ -2107,7 +2110,7 @@ export class NativeKernel {
               ...(configuration.artifactPolicy === RUNTIME_ARTIFACT_POLICY ? { resultGovernance: RUNTIME_ARTIFACT_POLICY } : {}),
               ...(sourceReadBudget ? { sourceReadBudget } : {}),
               operationKey: calls.length > 1 ? `${context.operationKey}:call:${calls.indexOf(call) + 1}` : context.operationKey,
-              call: copy(call), definition: copy(definition), budget: admittedToolBudget(snapshot, configuration, calls.length),
+              call: copy(bounded.call), definition: copy(definition), budget: admittedToolBudget(snapshot, configuration, calls.length),
               interaction: intent.payload.interaction as ObjectValue | null };
             const execute = async (): Promise<ToolResult> => {
               if (this.policies.forRun(configuration).planning.activePlanMode(snapshot, configuration) && this.policies.forRun(configuration).planning.isPlanChildCall(configuration, call, definition)
@@ -2132,7 +2135,13 @@ export class NativeKernel {
             };
             const result = await execute();
             toolSignal.throwIfAborted();
-            return ownerExecution ? result : await governArtifactResult(request, definition, result, configuration, this.ports.artifacts);
+            // The model is told when the host shortened the time it asked for.
+            const shown: ToolResult = bounded.timeout !== null && result.status === 'ok' && result.content
+              && typeof result.content === 'object' && !Array.isArray(result.content)
+              ? { ...result, content: { ...result.content, instruction: String((result.content as Record<string, unknown>).instruction ?? '')
+                + ` The host ran this declared check with at most ${bounded.timeout} seconds, the time it allows its own run of it.` } }
+              : result;
+            return ownerExecution ? shown : await governArtifactResult(request, definition, shown, configuration, this.ports.artifacts);
           } });
           // Projection/archiving is outside the tool's I/O deadline. The
           // enclosing effect still enforces cancellation, wall budget and

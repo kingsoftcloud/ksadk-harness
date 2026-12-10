@@ -13,7 +13,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // The first request of a takeover model. The opening state is the one a Host stores when it hands a
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
-  refusedTool, support = [], module }) {
+  refusedTool, support = [], module, numbered = [] }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -45,7 +45,10 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   const earlier = support.length ? [{ role: 'assistant', content: '', toolCalls: support.map(([path], index) =>
     ({ callId: 'earlier-read-' + index, name: 'read_workspace_file', arguments: { path } })) },
   ...support.map(([path, , state], index) => ({ role: 'tool', callId: 'earlier-read-' + index, name: 'read_workspace_file', toolOutcome: 'ok',
-    content: canonical({ ok: true, path, content: 'Earlier ' + pages[path], partial: state === 'cut', truncated: state === 'cut',
+    // A page the source model saw with line numbers states the size of the file without them.
+    content: canonical({ ok: true, path, ...(numbered.includes(path) ? { size: pages[path].length } : {}),
+      content: numbered.includes(path) ? pages[path].split('\n').map((line, number) => number + 1 + '→' + line).join('\n') : 'Earlier ' + pages[path],
+      partial: state === 'cut', truncated: state === 'cut',
       read_range: { start: 1, end: 1 }, total_lines: state === 'cut' ? 9 : 1 }) }))] : [];
   const stdout = output ?? (edited ? '✖ test_eval_parity failed\n    at /tasks/app/module.js:12:5)'
     : preview ?? '✖ test_eval_parity failed\n    at /tasks/app/smoke.test.cjs:167:18)');
@@ -340,6 +343,18 @@ test('a table of values that the test the acceptance command names is supplied w
   // The least related is read first, so that a short request gives it up first.
   assert.deepEqual(events.filter(event => event.kind === 'routing.takeover_support_scheduled').map(event => event.payload.path),
     ['later.txt', 'cases.json', 'smoke.test.cjs']);
+  assert.equal(result.outcome, 'verified');
+});
+
+test('a table of values takes the share as the host reads it, without the line numbers of the page the source model saw', async t => {
+  // The source model read the table with line numbers. By the length of that page the table was above
+  // half the share and was left out of the first request on the parser checkpoint. The host reads it
+  // again without line numbers, and that page fits.
+  const rows = Array.from({ length: 320 }, () => '{"a":1}').join('\n');
+  const { result, effects } = await opening(t, { edited: true, numbered: ['cases.json'],
+    support: [['cases.json', rows], ['smoke.test.cjs', 'const cases = require("./cases.json");\n']] });
+  assert.deepEqual(effects, ['run_command:' + command, 'read_workspace_file:module.js', 'read_workspace_file:cases.json',
+    'read_workspace_file:smoke.test.cjs', 'edit_workspace_file:module.js', 'run_command:' + command]);
   assert.equal(result.outcome, 'verified');
 });
 

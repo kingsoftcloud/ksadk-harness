@@ -390,7 +390,11 @@ function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, ex
       latest.delete(path);
       continue;
     }
-    latest.set(path, { chars: message.content.length, order: index, content: page.content as string });
+    // The host reads the file again without line numbers. The page the source model saw may show
+    // them: by its length the table of values of the parser checkpoint was above half the share and
+    // was left out of the first request, although the host's own page of it fits.
+    const plain = typeof page.size === 'number' && Number.isSafeInteger(page.size) && page.size > 0 ? page.size : page.content.length;
+    latest.set(path, { chars: message.content.length - page.content.length + plain, order: index, content: page.content as string });
   }
   // The pages the Run read: the opening shows the source of the failure, the later reads the other files.
   const pages = new Map<string, string>();

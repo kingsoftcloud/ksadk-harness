@@ -510,6 +510,22 @@ function editReceiptWithoutDiff(message: Message, call: Message | undefined): Me
     return { ...message, content: canonical(record) };
   } catch { return message; }
 }
+/** A page the host read for a bounded request, without the provenance the host keeps in its journal.
+ * The digest and the time of a file say nothing to the model about the repair, and over the six pages
+ * of the first request of the parser checkpoint they cost as much as a small file: with them the fifth
+ * file did not fit the estimate of the first request, and the takeover model spent its first request
+ * on reading it. The model sees the file, where the page starts and ends, and whether it is whole. */
+function hostPageWithoutProvenance(message: Message, call: Message | undefined): Message {
+  if (message.role !== 'tool' || message.name !== 'read_workspace_file' || message.toolOutcome && message.toolOutcome !== 'ok'
+    || !call?.toolCalls?.some(item => item.callId === message.callId && item.callId.startsWith('takeover-'))) return message;
+  try {
+    const receipt = JSON.parse(message.content), wrapped = receipt?.status === 'ok', page = wrapped ? receipt.content : receipt;
+    if (!page || typeof page !== 'object' || Array.isArray(page) || typeof page.content !== 'string') return message;
+    const shown = Object.fromEntries(Object.entries(page).filter(([key]) =>
+      ['ok', 'path', 'content', 'read_range', 'total_lines', 'partial', 'truncated', 'error', 'error_message'].includes(key)));
+    return { ...message, content: canonical(wrapped ? { ...receipt, content: shown } : shown) };
+  } catch { return message; }
+}
 /** What a bounded takeover gives up last when a request must shrink to its input limit. Whole
  * source files go after other observations, and only while the file still shows what was read:
  * a read older than a later edit or carried from another workspace revision counts only when the
@@ -1240,7 +1256,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     return withSummary(selected.map(index => { let message = copy(planningMessages[index]!);
       if (reasoningReleased && boundedView && replays(index, latest))
         message = { ...message, providerReplay: { ...message.providerReplay, reasoningContent: '' } };
-      return boundedView ? editReceiptWithoutDiff(message, index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined) : message; }),
+      const call = index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined;
+      return boundedView ? editReceiptWithoutDiff(hostPageWithoutProvenance(message, call), call) : message; }),
     summary, continuity, additions);
   };
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));

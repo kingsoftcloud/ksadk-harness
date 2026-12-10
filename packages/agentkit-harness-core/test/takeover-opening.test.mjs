@@ -14,7 +14,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
   refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false, inputTokens = 12_000,
-  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false }) {
+  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false, provenance = false }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -179,7 +179,9 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
           const content = pages[call.arguments.path] ?? source.module, lines = content.split('\n'), first = call.arguments.start_line ?? 1;
           const last = paged && call.arguments.path === 'module.js' ? Math.min(lines.length, first + 19) : lines.length;
           return { status: 'ok', content: { ok: true, path: call.arguments.path, content: lines.slice(first - 1, last).join('\n'),
-            partial: last < lines.length, truncated: false, read_range: { start: first, end: last }, total_lines: lines.length } }; }
+            partial: last < lines.length, truncated: false, read_range: { start: first, end: last }, total_lines: lines.length,
+            // The provenance the workspace tool states for a page, where the test has the tool state it.
+            ...(provenance ? { source_sha256: 'a'.repeat(64), mtime_ns: 1_796_868_024_238_486e3, size_bytes: 1234, next_start_line: 99 } : {}) } }; }
         if (call.name === 'edit_workspace_file') { edits++;
           return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
         assert.equal(call.arguments.command, command);
@@ -669,3 +671,33 @@ test('a later request of a takeover model that fits is not trimmed to leave room
   assert.deepEqual(planned[1].retirement?.newly ?? [], []);
   assert.equal(result.outcome, 'verified');
 });
+
+test('a page the host read for a bounded request shows the file and not the provenance the host keeps', async t => {
+  // Over the six pages of the first request of the parser checkpoint the provenance cost as much as a
+  // small file: with it the fifth file did not fit the estimate of the first request. A page the model
+  // reads itself is shown as the tool returned it.
+  const read = { name: 'read_workspace_file', arguments: { path: 'later.txt' } };
+  const { result, requests } = await opening(t, { edited: true, provenance: true, script: [[read]], support: [['later.txt', 'y'.repeat(300)]] });
+  const reads = request => request.messages.filter(message => message.role === 'tool' && message.name === 'read_workspace_file');
+  const host = reads(requests[0]).filter(message => String(message.callId).startsWith('takeover-'));
+  assert.ok(host.length >= 2, String(host.length));
+  for (const message of host) {
+    const page = JSON.parse(message.content);
+    assert.deepEqual(Object.keys(page).sort(), ['content', 'ok', 'partial', 'path', 'read_range', 'total_lines', 'truncated']);
+  }
+  assert.ok(host.some(message => JSON.parse(message.content).path === 'later.txt'));
+  // The page of the file the model read itself keeps what the tool stated.
+  const own = reads(requests[1]).filter(message => String(message.callId).startsWith('script-')).map(message => JSON.parse(message.content));
+  assert.equal(own.length, 1);
+  assert.equal(own[0].source_sha256, 'a'.repeat(64));
+  assert.equal(result.outcome, 'verified');
+});
+
+test('the note of a bounded takeover asks for a first change before long deliberation', () => {
+  // On the parser checkpoint GLM-5.4 reasoned for more than fifty seconds before its first change in
+  // three of four recorded rounds, and the host ended each of those responses.
+  const note = routingHandoffNote('verification-failure', { workspaceRevision: 'v1', modifiedPaths: [], returning: false, modelCalls: 4 });
+  assert.match(note.content, /the host ends a response that has not begun a change in its first part/);
+  assert.match(note.content, /Make one small edit that addresses the failing cases from what is in front of you/);
+});
+

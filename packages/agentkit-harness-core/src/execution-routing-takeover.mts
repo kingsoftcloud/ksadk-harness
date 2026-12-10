@@ -236,6 +236,11 @@ export function routingHandoffNote(blocker: string, handoff: { workspaceRevision
     instruction: returning
       ? 'Use retained observations as verified facts. Do not repeat completed reads or effects unless the workspace changed. Take one concrete action toward the first unmet requirement now.'
       : 'You continue this task on the stated workspace revision. Before your first request the host runs the declared check on that revision, or reuses its existing result, and reads the source the failure points to. Start from that failure: establish its cause from the check output and the source in front of you, then change the related source with the edit tools; the host checks the new revision. Read only what the cause requires. Do not repeat a completed read or effect unless the workspace changed.'
+        // On the parser checkpoint GLM-5.4 reasoned for more than fifty seconds before its first change in
+        // three of four recorded rounds, and the host ended each of those responses: a change has to
+        // begin within a short time of the start of a response.
+        + ' Act before you work the whole task out: the host ends a response that has not begun a change in its first part.'
+          + ' Make one small edit that addresses the failing cases from what is in front of you, and think through what remains after the check.'
         + (modelCalls === undefined ? '' : ' This takeover allows at most ' + modelCalls + ' model requests in all. A request spent on reading leaves fewer for changing the source and for repairing it after a failed check.'
           // On the parser checkpoint the takeover model read again, in its second request, a file the
           // host had read for its first request.

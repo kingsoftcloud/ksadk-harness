@@ -183,12 +183,25 @@ test('files the Host supplied for the first request give way after other history
   assert.deepEqual(second.messages.slice(0, first.messages.length), first.messages);
   assert.deepEqual(second.state.history.retiredGroups, first.state.history.retiredGroups);
 
-  // The turn after that outgrows the limit. Room is not taken from the supplied file: the older
-  // turn of the model goes, and that is enough. The file, the source and the failed check stay.
+  // The turn after that outgrows the limit. The file the host supplied has no relation to the failure
+  // here: it is the least sure guess of what the repair needs and goes with the older turn of the
+  // model, which leaves room to grow. The source and the failed check stay.
   const third = await planned(bounded([...journal, ...turn('more'), ...turn('later')], second.state));
-  assert.equal(third.admission.countedInputTokens, 1750);
-  assert.ok(!kept(third, 'more') && kept(third, 'takeover-support-fixture') && kept(third, 'takeover-source-fixture') && kept(third, 'check') && kept(third, 'later'));
-  assert.deepEqual(third.state.history.retiredGroups, [snapshot.messages.length, snapshot.messages.length + 8]);
+  assert.equal(third.admission.countedInputTokens, 1100);
+  assert.ok(!kept(third, 'more') && !kept(third, 'takeover-support-fixture') && kept(third, 'takeover-source-fixture') && kept(third, 'check') && kept(third, 'later'));
+  assert.deepEqual(third.state.history.retiredGroups, [snapshot.messages.length, snapshot.messages.length + 4, snapshot.messages.length + 8]);
+
+  // A file the failure reports is not a guess. In the same sequence the older turn of the model goes,
+  // and that is enough: the file, the source and the failed check stay.
+  const named = await retainedTakeover({ other: 600, 'takeover-support-fixture': 650, 'takeover-source-fixture': 200, check: 200,
+    more: 300, later: 300 }, 2000, { boundedRetirement: 'keep-until-overflow/v1' }, 3200);
+  const reporting = [...named.snapshot.messages, ...turn('other'), ...source, ...supplied, ...failedCheckNaming('check', 'evalbench/scoring.py')];
+  const namedFirst = await named.planned(named.bounded(reporting));
+  const namedThird = await named.planned(named.bounded([...reporting, ...turn('more'), ...turn('later')], namedFirst.state));
+  assert.equal(namedThird.admission.countedInputTokens, 1750);
+  assert.ok(!kept(namedThird, 'more') && kept(namedThird, 'takeover-support-fixture') && kept(namedThird, 'takeover-source-fixture')
+    && kept(namedThird, 'check') && kept(namedThird, 'later'));
+  assert.deepEqual(namedThird.state.history.retiredGroups, [named.snapshot.messages.length, named.snapshot.messages.length + 8]);
 
   // A file the takeover model read itself is kept longer than a file supplied because the Run had read it.
   const own = await retainedTakeover({ other: 100, 'takeover-support-fixture': 650, own: 600, 'takeover-source-fixture': 200, check: 200 }, 2000, {}, 3200);
@@ -338,6 +351,63 @@ test('the notes the host addresses to a bounded takeover model stay in each of i
   assert.ok(plan.messages.some(message => message.kind === 'routing_handoff') && !kept(plan, 'other') && kept(plan, 'own-source') && kept(plan, 'check'));
 });
 
+test('the output of the check the host read at the opening gives way once the check the model asked for has run', async () => {
+  // Each output of a check describes the revision it ran on. On the parser checkpoint the output the
+  // host read at the opening stayed in the request beside the output of the model's own check, and the
+  // two together pushed out the file the model had read for its repair.
+  const { snapshot, bounded, planned } = await retainedTakeover({ 'takeover-failure-output-opening': 600, 'own-read': 500, check: 600 }, 2000);
+  const plan = await planned(bounded([...snapshot.messages, ...outputRead('takeover-failure-output-opening'), ...read('own-read', 'evalbench/model.py'),
+    ...failedCheck('check'), ...turn('after')]));
+  assert.equal(plan.reason, 'context_retained_history_fitted');
+  assert.equal(plan.admission.countedInputTokens, 1500);
+  assert.ok(!kept(plan, 'takeover-failure-output-opening') && kept(plan, 'own-read') && kept(plan, 'check'));
+  // Until the model has run a check of its own, the output the host read is the evidence of the failure.
+  const opening = await planned(bounded([...snapshot.messages, ...outputRead('takeover-failure-output-opening'), ...read('own-read', 'evalbench/model.py'),
+    ...turn('after')]));
+  assert.ok(kept(opening, 'takeover-failure-output-opening') && kept(opening, 'own-read'));
+  // The receipt of the check that failed before the handover is an older output as well: it gives way
+  // to the one the host read at the opening, and not to the file the model read.
+  const older = await retainedTakeover({ 'old-check': 600, 'takeover-failure-output-opening': 600, 'own-read': 500 }, 2000);
+  const superseded = await older.planned(older.bounded([...older.snapshot.messages, ...failedCheck('old-check'),
+    ...outputRead('takeover-failure-output-opening'), ...read('own-read', 'evalbench/model.py'), ...turn('after')]));
+  assert.equal(superseded.admission.countedInputTokens, 1500);
+  assert.ok(!kept(superseded, 'old-check') && kept(superseded, 'takeover-failure-output-opening') && kept(superseded, 'own-read'));
+});
+
+test('a file the host supplied that the failure does not relate to gives way before a table the model read itself; a file the failure reports gives way after it', async () => {
+  // The files the host supplies are its guess of what the repair runs through. On the parser checkpoint
+  // the model never read one of them itself, and kept ahead of its own reads they stayed while the table
+  // it had read gave way. A file the failure reports is not a guess: it gives way after what the model
+  // read itself, as before.
+  const note = { role: 'user', kind: 'routing_handoff', content: canonical({ type: 'routing_handoff', blocker: 'reasoning_cutoff',
+    workspaceRevision: revision, modifiedPaths: [], instruction: 'Continue.' }) };
+  const guessed = await retainedTakeover({ 'takeover-support-guessed': 300, 'own-table': 500, 'own-source': 500, check: 400 }, 2000);
+  const first = await guessed.planned(guessed.bounded([...guessed.snapshot.messages, ...read('takeover-support-guessed', 'evalbench/scoring.py'),
+    note, ...read('own-table', 'data/public.json'), ...read('own-source', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(first.admission.countedInputTokens, 1800);
+  assert.ok(!kept(first, 'takeover-support-guessed') && kept(first, 'own-table') && kept(first, 'own-source') && kept(first, 'check'));
+
+  const reported = await retainedTakeover({ 'takeover-support-reported': 700, 'own-table': 300, 'own-source': 300, check: 400 }, 2000);
+  const second = await reported.planned(reported.bounded([...reported.snapshot.messages, ...read('takeover-support-reported', 'smoke.test.cjs'),
+    note, ...read('own-table', 'data/public.json'), ...read('own-source', 'evalbench/model.py'), ...failedCheck('check')]));
+  assert.equal(second.admission.countedInputTokens, 1800);
+  assert.ok(kept(second, 'takeover-support-reported') && !kept(second, 'own-table') && kept(second, 'own-source') && kept(second, 'check'));
+
+  // Room for the turns that follow comes from the history nothing needs first, and from such a file only after that.
+  const ordered = await retainedTakeover({ 'takeover-support-guessed': 650, other: 300, 'own-source': 700 }, 2000);
+  const third = await ordered.planned(ordered.bounded([...ordered.snapshot.messages, ...read('takeover-support-guessed', 'evalbench/scoring.py'),
+    ...turn('other'), ...read('own-source', 'evalbench/model.py')]));
+  assert.equal(third.admission.countedInputTokens, 1100);
+  assert.ok(!kept(third, 'takeover-support-guessed') && !kept(third, 'other') && kept(third, 'own-source'));
+
+  // The same when the file is the last complete read, which the working set would otherwise keep.
+  const last = await retainedTakeover({ 'own-source': 1200, 'takeover-support-guessed': 600 }, 2000, { readWorkingSetCount: 4, readWorkingSetMaxTokens: 2000, readWorkingSetTotalMaxTokens: 4000 }, 3200);
+  const fourth = await last.planned(last.bounded([...last.snapshot.messages, ...read('own-source', 'evalbench/model.py'),
+    ...read('takeover-support-guessed', 'evalbench/scoring.py')]));
+  assert.equal(fourth.admission.countedInputTokens, 1600);
+  assert.ok(kept(fourth, 'own-source') && !kept(fourth, 'takeover-support-guessed'));
+});
+
 // A bounded takeover has a small input ceiling. When a request must shrink, a whole source file the
 // model read goes after cut-off reads such as large data files, and the failed check and the source
 // the Host scheduled go after both.
@@ -359,6 +429,12 @@ const failedCheck = callId => [
     status: 'failed', exit_code: 1, evidence_incomplete: false, stdout: '1 failing',
     workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
 const kept = (plan, callId) => plan.messages.some(message => message.callId === callId);
+// A failed check whose output names a file of the workspace.
+const failedCheckNaming = (callId, path) => [
+  { role: 'assistant', content: '', toolCalls: [{ callId, name: 'run_command', arguments: { command } }] },
+  { role: 'tool', name: 'run_command', callId, toolOutcome: 'ok', content: canonical({ backend: 'sandbox/local_process', command,
+    status: 'failed', exit_code: 1, evidence_incomplete: false, stdout: '    at ' + path + ':12:5)',
+    workspace_observation: { contract: 'agentkit.workspace-change-observation/v1', status: 'captured', revision } }) }];
 
 async function retainedTakeover(weights, maxInputTokens, overrides = {}, contextWindow = 2400, unconfirmed = []) {
   const verifier = { verifierRef: 'engine.workspace-command-receipt', verifierVersion: '1' };

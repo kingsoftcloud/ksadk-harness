@@ -13,6 +13,7 @@ import { artifactProgressIdentity } from './artifact-runtime.mjs';
 import { sourceWorkingSetGroup } from './source-working-set-group.mjs';
 import { currentReturnedRepairSource, returnedToDefault, sourceReuseProjector } from './context-source-reuse.mjs';
 import { defaultToolPruningThreshold, projectOldToolResults, toolPruningIdleElapsed } from './context-microcompact.mjs';
+import { failureLocatedPaths, failureReportedPaths, supportRelation } from './verification.mjs';
 import { summaryContinuityInstructions, validSummaryContinuity } from './summary-continuity.mjs';
 import { recoveryViewPending, responseBoundaryRecovery, responseContinuationPairs } from './response-continuation.mjs';
 import { verificationModelView } from './model-surface.mjs';
@@ -519,14 +520,15 @@ function editReceiptWithoutDiff(message: Message, call: Message | undefined): Me
  * the output of the check, and the page of a file that was edited after an earlier page of it. */
 async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
   refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
-  Promise<{ source: number[][]; support: number[][]; evidence: number[][]; data: number[][]; ownData: number[][] }> {
+  Promise<{ source: number[][]; support: number[][]; generic: number[][]; evidence: number[][]; data: number[][]; ownData: number[][] }> {
   const route = snapshot.executionRoutingTakeover;
-  if (route?.active?.budgetRunId !== snapshot.runId) return { source: [], support: [], evidence: [], data: [], ownData: [] };
+  if (route?.active?.budgetRunId !== snapshot.runId)
+    return { source: [], support: [], generic: [], evidence: [], data: [], ownData: [] };
   const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
     typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
   const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
   const command = workspaceAcceptanceCommand(snapshot, config);
-  const source: number[][] = [], support: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  const source: number[][] = [], support: number[][] = [], generic: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
   const pathsOf = (group: number[]) => (group.length ? completeSourceReads(group, messages, definitions) ?? [] : [])
     .map(read => read.path.replace(/^\.\//, ''));
@@ -536,23 +538,32 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   const supplied: number[][] = [], shown = new Map<string, number>();
   const key = (reads: WorkspaceReadView[]) => reads.map(read => JSON.stringify([read.path, read.lineNumbers, read.content])).join();
   const isOutput = (group: number[]) => (messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-failure-output-'));
-  let newestOutput = -1;
+  // The receipt of a check that failed, on the revision it ran on.
+  const isReceipt = (group: number[]) => !!command && group.slice(1).some(index => {
+    const message = messages[index]!;
+    try {
+      return failedCheckReceipt(message, messages[group[0]!]!.toolCalls?.find(call => call.callId === message.callId), command,
+        (JSON.parse(message.content) as { workspace_observation?: { revision?: string } } | null)?.workspace_observation?.revision ?? null);
+    } catch { return false; }
+  });
+  // The output of a check describes the revision it ran on. Of several, read by the host or kept as
+  // the receipt of a call, only the newest is evidence: in a recorded parity round three older ones
+  // took a third of the request and pushed out the files the model had read for their repair. On the
+  // parser checkpoint the output the host read at the opening stayed beside the output of the check
+  // the model asked for after its edit, and the two together pushed out the table it had read.
+  let newestCheck = -1;
+  for (const group of groups) if (group.length && (isOutput(group) || isReceipt(group))) newestCheck = group[0]!;
   for (const group of groups) {
     const calls = messages[group[0]!]!.toolCalls;
     if (!calls?.length) continue;
     if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|failure-output|repair-source)-/.test(call.callId))) supplied.push(group);
-    if (isOutput(group)) newestOutput = group[0]!;
     for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
-    if (command && group.slice(1).some(index => failedCheckReceipt(messages[index]!,
-      calls.find(call => call.callId === messages[index]!.callId), command, snapshot.workspaceRevision))) evidence.push(group);
+    if (isReceipt(group) && group[0] === newestCheck) evidence.push(group);
   }
   for (const group of [...supplied].reverse()) {
     const reads = completeSourceReads(group, messages, definitions);
     if (reads && !shown.has(key(reads))) shown.set(key(reads), group[0]!);
   }
-  // The output of a check describes the revision it ran on. Of several, only the newest is evidence:
-  // in a recorded round three older ones took a third of the request and pushed out the files the
-  // model had read for its repair.
   // A page of a file that was edited after the Host read it shows a revision the workspace has left.
   // The page of the file the failure points at now stays: the model repairs that file from it.
   const pages = supplied.filter(group => !isOutput(group) && completeSourceReads(group, messages, definitions));
@@ -564,7 +575,7 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const stale = (group: number[]) => pathsOf(group).some(path => (mutated.get(path) ?? -1) > group[0]!);
   for (const group of supplied) {
-    if (isOutput(group)) { if (group[0] === newestOutput) evidence.push(group); continue; }
+    if (isOutput(group)) { if (group[0] === newestCheck) evidence.push(group); continue; }
     const reads = completeSourceReads(group, messages, definitions);
     // A page the Host read in parts is kept whole: its parts are shown together or not at all.
     if (!reads || shown.get(key(reads)) === group[0] && (reads.some(read => target.has(read.path)) || !stale(group))) evidence.push(group);
@@ -576,28 +587,40 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const carried = new Set(history && (snapshot.workspaceRevision === null || history.workspaceRevision == null
     || history.workspaceRevision !== snapshot.workspaceRevision) ? history.retainedRefs : []);
+  // How closely a file the host supplied for the first request relates to the failure. The files the
+  // failure reports, the test the acceptance command names, the modules those import and the data
+  // the check reads stay after what the model read itself. The other files the Run had read are the
+  // least sure guess of what the repair needs: on the parser checkpoint the model never read one of
+  // them itself, and kept ahead of its own reads they stayed while the table it had read gave way.
+  const read = new Map<string, string>();
+  for (const group of groups) for (const item of completeSourceReads(group, messages, definitions) ?? [])
+    read.set(item.path.replace(/^\.\//, ''), item.content);
+  const relation = supportRelation(failureLocatedPaths(snapshot, config), failureReportedPaths(snapshot, config), command, read);
   for (const group of groups) {
     const reads = completeSourceReads(group, messages, definitions);
     if (!reads) continue;
     const fresh = group[0]! > lastMutation && !group.some(index => carried.has(refs[index]!));
-    if (fresh || confirmReadViews && await confirmReadViews(reads))
-      (messages[group[0]!]!.toolCalls?.every(call => call.callId.startsWith('takeover-support-')) ? support : source).push(group);
+    if (fresh || confirmReadViews && await confirmReadViews(reads)) {
+      const host = (messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-support-'));
+      (host ? reads.some(item => relation(item.path) < 4) ? support : generic : source).push(group);
+    }
   }
   // A read is kept for the file it shows: an older copy gives way to the newest one, be that a
   // later read of the working set, a file the Host read again for the first request or the page of
   // the repair. Two copies of one file in a small request leave less room for the turns that follow.
   const newest = new Map<string, number>();
-  for (const group of [...evidence, ...source, ...support].sort((left, right) => left[0]! - right[0]!).reverse()) {
+  for (const group of [...evidence, ...source, ...support, ...generic].sort((left, right) => left[0]! - right[0]!).reverse()) {
     for (const path of pathsOf(group)) if (!newest.has(path)) newest.set(path, group[0]!);
   }
   const showsCurrent = (group: number[]) => pathsOf(group).some(path => newest.get(path) === group[0]);
   // A table of values takes as much room as several source files and tells less about a repair.
   // It gives way after the other history and before any source file. A table the takeover model read
-  // for itself goes after the files the host supplied and before the source the model read: kept like
-  // a source file, the tables a model reads on the parity checkpoint crowded out that source (in two
-  // recorded rounds the model read 39 and 45 times and changed nothing); given up with the other
-  // tables, it was retired by the next fit on the parser checkpoint as soon as the model had read it,
-  // and the model read the same table three times in a round.
+  // for itself goes after the files the host supplied that have no relation to the failure and before
+  // the source the model read: kept like a source file, the tables a model reads on the parity
+  // checkpoint crowded out that source (in two recorded rounds the model read 39 and 45 times and
+  // changed nothing); given up with the other tables, it was retired by the next fit on the parser
+  // checkpoint as soon as the model had read it, and the model read the same table three times in a
+  // round.
   const table = /\.(?:jsonl?|csv|tsv)$/i;
   const isTable = (group: number[]) => { const paths = pathsOf(group); return paths.length > 0 && paths.every(path => table.test(path)); };
   // The turns of the takeover model begin after the note that hands the task to it.
@@ -605,36 +628,40 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   for (const [index, message] of messages.entries()) if (message.kind === 'routing_handoff') handoff = index;
   const own = (group: number[]) => handoff >= 0 && group[0]! > handoff
     && !(messages[group[0]!]!.toolCalls ?? []).every(call => call.callId.startsWith('takeover-'));
-  const current = source.filter(showsCurrent), related = support.filter(showsCurrent);
-  const data = [...related, ...current].filter(isTable), ownData = current.filter(group => isTable(group) && own(group));
+  const current = source.filter(showsCurrent), related = support.filter(showsCurrent), other = generic.filter(showsCurrent);
+  const data = [...other, ...current].filter(isTable), ownData = current.filter(group => isTable(group) && own(group));
   for (const start of latestEdited.values()) {
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
-  return { source: current.filter(group => !isTable(group)), support: related.filter(group => !isTable(group)), evidence, data, ownData };
+  // A table the host supplied because the check reads it is as related as the file that names it.
+  return { source: current.filter(group => !isTable(group)), support: related,
+    generic: other.filter(group => !isTable(group)), evidence, data, ownData };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
-  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; evidence: number[][]; data?: number[][]; ownData?: number[][] },
-  historyOnly = false): Promise<number[] | null> {
+  workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; generic?: number[][]; evidence: number[][];
+    data?: number[][]; ownData?: number[][] }, historyOnly = false): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
     return kind === 'verification_feedback' || kind === 'verification_observation';
   });
   const useful = new Set(workingSet.map(group => group[0]));
-  // The files the Host supplied because the Run had read them go after other observations, the least
-  // related of them first; tables of values before those. The working set and the complete source
-  // reads go after both, the evidence of a takeover's repair after all. A stable sort keeps each
-  // class in journal order.
+  // The files the host supplied for the first request give way by how closely they relate to the
+  // failure: the other files the Run had read go with the history nothing needs, a table of values the
+  // model read itself after those, and the files the failure reports, the check names or those import
+  // after what the model read itself. The working set and the complete source reads go after both, the
+  // evidence of a takeover's repair after all. A stable sort keeps each class in journal order.
   const tables = new Set((tiers?.data ?? []).map(group => group[0])), ownTables = new Set((tiers?.ownData ?? []).map(group => group[0]));
-  const kept = new Set([...(tiers?.source ?? []), ...workingSet.filter(group => !tables.has(group[0]))].map(group => group[0]));
-  const supplied = new Set((tiers?.support ?? []).map(group => group[0]));
+  const generic = new Set((tiers?.generic ?? []).map(group => group[0])), related = new Set((tiers?.support ?? []).map(group => group[0]));
+  const kept = new Set([...(tiers?.source ?? []), ...workingSet.filter(group => !tables.has(group[0]) && !generic.has(group[0]) && !related.has(group[0]))]
+    .map(group => group[0]));
   const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
-  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : ownTables.has(start!) ? 1.5
-    : supplied.has(start!) ? 1 : tables.has(start!) ? .5 : 0;
+  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : related.has(start!) ? 2.5 : ownTables.has(start!) ? 1
+    : generic.has(start!) || tables.has(start!) ? .5 : 0;
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
   // Room is taken from the history nothing needs any more. A file the model may still use is given
@@ -1263,7 +1290,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     // of the bounded fit, not to the pruning of old tool results.
     const protectedTiers = await takeoverRetirementTiers(snapshot, config, groups, indexes, refs, state.history, confirmReadViews);
     const protectedIndexes = new Set([...mandatoryIndexes(snapshot, groups, config), ...workingSet.flat(),
-      ...protectedTiers.evidence.flat(), ...protectedTiers.support.flat()]);
+      ...protectedTiers.evidence.flat(), ...protectedTiers.support.flat(), ...protectedTiers.generic.flat()]);
     const projected = projectOldToolResults(snapshot.messages, refs, groups, config.tools, protectedIndexes,
       policy.pruneKeepRecentBatches ?? 5, digest);
     if (projected.clearedIndexes.length) {

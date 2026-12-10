@@ -14,7 +14,7 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
   refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false, inputTokens = 12_000,
-  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false, provenance = false }) {
+  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false, provenance = false, handed = false, unseen = [] }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -45,6 +45,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   // Files the source model read whole before the handover; the workspace holds their current text.
   const pages = { 'smoke.test.cjs': source.smoke, 'module.js': module ?? source.module };
   for (const [path, content] of support) pages[path] = content;
+  // Files the workspace holds that the Run never read: the model can read them itself.
+  for (const [path, content] of unseen) pages[path] = content;
   const earlier = support.length ? [{ role: 'assistant', content: '', toolCalls: support.map(([path], index) =>
     ({ callId: 'earlier-read-' + index, name: 'read_workspace_file', arguments: { path } })) },
   ...support.map(([path, , state], index) => ({ role: 'tool', callId: 'earlier-read-' + index, name: 'read_workspace_file', toolOutcome: 'ok',
@@ -95,7 +97,10 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       ...(earlierEdit ? [{ role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-edit', name: 'edit_workspace_file',
         arguments: { path: 'module.js', old_text: 'return 4;', new_text: 'return 5;' } }] },
       { role: 'tool', callId: 'earlier-edit', name: 'edit_workspace_file', toolOutcome: 'ok', content: '{"ok":true,"path":"module.js"}' }] : []),
-      ...earlier] } : {}),
+      ...earlier,
+      // The note that hands the task to the takeover model, which the kernel adds when it activates one.
+      ...(handed ? [{ role: 'user', kind: 'routing_handoff', content: JSON.stringify({ type: 'routing_handoff', blocker: 'verification-failure',
+        instruction: 'You continue this task on the stated workspace revision.' }) }] : [])] } : {}),
     executionRoutingTakeover: { evaluated: 'earlier-failure', active },
     ...(checkedBefore ? {
       messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [{ callId: 'earlier-check', name: 'run_command', arguments: { command } }] },
@@ -657,6 +662,41 @@ test('the module the file under repair imports stays after the first change of t
   assert.ok(!fitted.retirement.newly.some(item => item.path === 'helper.js'));
   assert.ok(fitted.admission.countedInputTokens <= 7200);
   assert.equal(result.outcome, 'verified');
+});
+
+test('what the takeover model read in its two latest turns stays when a later request needs room, after the history of the Run and its older reads', async t => {
+  // On the parser checkpoint a takeover model read the table of cases and then a module, one in each
+  // of two requests. The fit for the request after that gave both reads up while pages the host had
+  // supplied stayed, and the model spent that request on reading the table a second time.
+  const read = path => ({ name: 'read_workspace_file', arguments: { path } });
+  // Files the Run never read: the model reads them itself, a table among them.
+  const files = [['first.txt', 'f'.repeat(6000)], ['cases.json', 'c'.repeat(4000)], ['big.txt', 'b'.repeat(10_000)]];
+  // The Run read a helper file whole before the handover: the host supplies its page.
+  const options = { edited: true, history: true, handed: true, unseen: files, support: [['helper.js', 'h'.repeat(4000)]],
+    script: [[read('first.txt')], [read('cases.json')], [read('big.txt')]] };
+  const roomy = await opening(t, { ...options, inputTokens: 12_000 });
+  assert.equal(roomy.result.outcome, 'verified');
+  const fourth = roomy.events.filter(event => event.kind === 'context.planned').map(event => event.payload)[3];
+  assert.equal(fourth.retirement ?? null, null);
+  // Two thousand tokens less than the fourth request counts: more than the table takes, more than the
+  // first read takes, less than both together.
+  const tight = await opening(t, { ...options, inputTokens: fourth.admission.countedInputTokens - 2000 });
+  assert.equal(tight.result.outcome, 'verified');
+  const planned = tight.events.filter(event => event.kind === 'context.planned').map(event => event.payload);
+  assert.equal(planned[3].reason, 'context_retained_history_fitted');
+  const givenUp = planned[3].retirement.newly.map(item => (item.host ? 'host:' : '') + item.path);
+  // What the Run read before the handover and the first read of the model give way; the table the model
+  // read in its second turn and its latest read stay.
+  assert.ok(givenUp.includes('helper.js'), 'given up ' + JSON.stringify(givenUp));
+  assert.ok(givenUp.includes('first.txt'), 'given up ' + JSON.stringify(givenUp));
+  assert.ok(!givenUp.includes('cases.json'), 'given up ' + JSON.stringify(givenUp));
+  assert.ok(!givenUp.includes('big.txt'), 'given up ' + JSON.stringify(givenUp));
+  assert.ok(planned[3].admission.countedInputTokens <= fourth.admission.countedInputTokens - 2000);
+  const shown = request => request.messages.filter(message => message.role === 'tool').map(message => message.callId);
+  // The table the model read in its second turn is in the fourth request; the first read is not.
+  assert.ok(shown(tight.requests[3]).includes('script-2-0'), 'shown ' + JSON.stringify(shown(tight.requests[3])));
+  assert.ok(shown(tight.requests[3]).includes('script-3-0'), 'shown ' + JSON.stringify(shown(tight.requests[3])));
+  assert.ok(!shown(tight.requests[3]).includes('script-1-0'), 'shown ' + JSON.stringify(shown(tight.requests[3])));
 });
 
 test('a later request of a takeover model that fits is not trimmed to leave room', async t => {

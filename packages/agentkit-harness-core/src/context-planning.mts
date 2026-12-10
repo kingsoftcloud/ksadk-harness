@@ -536,15 +536,18 @@ function hostPageWithoutProvenance(message: Message, call: Message | undefined):
  * the output of the check, and the page of a file that was edited after an earlier page of it. */
 async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfiguration, groups: number[][], indexes: number[],
   refs: string[], history: ContextPlanningState['history'], confirmReadViews: ContextCounters['confirmReadViews']):
-  Promise<{ source: number[][]; support: number[][]; generic: number[][]; evidence: number[][]; data: number[][]; ownData: number[][] }> {
+  Promise<{ source: number[][]; support: number[][]; generic: number[][]; evidence: number[][]; data: number[][]; ownData: number[][];
+    recent: number[][]; critical: number[][] }> {
   const route = snapshot.executionRoutingTakeover;
   if (route?.active?.budgetRunId !== snapshot.runId)
-    return { source: [], support: [], generic: [], evidence: [], data: [], ownData: [] };
+    return { source: [], support: [], generic: [], evidence: [], data: [], ownData: [], recent: [], critical: [] };
   const messages = snapshot.messages, pathOf = (call: { arguments?: { path?: unknown } }) =>
     typeof call.arguments?.path === 'string' ? call.arguments.path.replace(/^\.\//, '') : '';
   const edited = new Set(snapshot.workspaceModifiedPaths.map(path => path.replace(/^\.\//, '')));
   const command = workspaceAcceptanceCommand(snapshot, config);
   const source: number[][] = [], support: number[][] = [], generic: number[][] = [], evidence: number[][] = [], latestEdited = new Map<string, number>();
+  // The newest output of the check: what the model repairs from. It gives way after everything else.
+  const critical: number[][] = [];
   const definitions = new Map(config.tools.map(tool => [tool.name, tool]));
   const pathsOf = (group: number[]) => (group.length ? completeSourceReads(group, messages, definitions) ?? [] : [])
     .map(read => read.path.replace(/^\.\//, ''));
@@ -574,7 +577,7 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     if (!calls?.length) continue;
     if (calls.some(call => /^takeover-(?:source|source-tail|failure-source|failure-output|repair-source)-/.test(call.callId))) supplied.push(group);
     for (const call of calls) if (edited.has(pathOf(call))) latestEdited.set(pathOf(call), group[0]!);
-    if (isReceipt(group) && group[0] === newestCheck) evidence.push(group);
+    if (isReceipt(group) && group[0] === newestCheck) { evidence.push(group); critical.push(group); }
   }
   for (const group of [...supplied].reverse()) {
     const reads = completeSourceReads(group, messages, definitions);
@@ -594,7 +597,7 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   }
   const stale = (group: number[]) => pathsOf(group).some(path => (mutated.get(path) ?? -1) > group[0]!);
   for (const group of supplied) {
-    if (isOutput(group)) { if (group[0] === newestCheck) evidence.push(group); continue; }
+    if (isOutput(group)) { if (group[0] === newestCheck) { evidence.push(group); critical.push(group); } continue; }
     const reads = completeSourceReads(group, messages, definitions);
     // A page the Host read in parts is kept whole: its parts are shown together or not at all.
     if (!reads || shown.get(key(reads)) === group[0] && (reads.some(read => target.has(read.path)) || !stale(group))) evidence.push(group);
@@ -674,16 +677,23 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
     const group = groups.find(item => item[0] === start);
     if (group && !evidence.includes(group)) evidence.push(group);
   }
+  // What the model read itself in its two latest turns stays for the request that follows, after the
+  // pages the host supplied and before everything but the newest output of the check. The latest turn
+  // is never retired for room; before this, the turn before it gave way with the other history of the
+  // model while pages the host had supplied stayed. On the parser checkpoint a takeover model read the
+  // table of cases and then a module in two requests, the next fit gave both reads up, and the model
+  // spent the request after that on reading the table a second time.
+  const recent = groups.filter(own).slice(-2);
   // A table the host supplied because the check reads it is as related as the file that names it.
   return { source: current.filter(group => !isTable(group)), support: related,
-    generic: other.filter(group => !isTable(group)), evidence, data, ownData };
+    generic: other.filter(group => !isTable(group)), evidence, data, ownData, recent, critical };
 }
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
   groups: number[][], fits: (selected: number[]) => Promise<boolean>, prefixCount = snapshot.messages.length,
   workingSet: number[][] = [], tiers?: { source: number[][]; support?: number[][]; generic?: number[][]; evidence: number[][];
-    data?: number[][]; ownData?: number[][] }, historyOnly = false): Promise<number[] | null> {
+    data?: number[][]; ownData?: number[][]; recent?: number[][]; critical?: number[][] }, historyOnly = false): Promise<number[] | null> {
   const mandatory = mandatoryIndexes(snapshot, groups, config);
   const feedback = [...indexes].reverse().find(index => {
     const kind = snapshot.messages[index]!.kind;
@@ -700,8 +710,10 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   const kept = new Set([...(tiers?.source ?? []), ...workingSet.filter(group => !tables.has(group[0]) && !generic.has(group[0]) && !related.has(group[0]))]
     .map(group => group[0]));
   const last = new Set((tiers?.evidence ?? []).map(group => group[0]));
-  const rank = (start: number | undefined) => last.has(start!) ? 3 : kept.has(start!) ? 2 : related.has(start!) ? 2.5 : ownTables.has(start!) ? 1
-    : generic.has(start!) || tables.has(start!) ? .5 : 0;
+  // What the model read in its two latest turns follows the other evidence; the newest output of the check is last.
+  const recent = new Set((tiers?.recent ?? []).map(group => group[0])), critical = new Set((tiers?.critical ?? []).map(group => group[0]));
+  const rank = (start: number | undefined) => critical.has(start!) ? 3.5 : recent.has(start!) ? 3.25 : last.has(start!) ? 3 : kept.has(start!) ? 2
+    : related.has(start!) ? 2.5 : ownTables.has(start!) ? 1 : generic.has(start!) || tables.has(start!) ? .5 : 0;
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
   // Room is taken from the history nothing needs any more. A file the model may still use is given

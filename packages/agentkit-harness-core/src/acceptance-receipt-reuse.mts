@@ -16,9 +16,11 @@ function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration
 /** The declared check that the model runs itself is given the time the host allows its own run of it, and
  * no more. The port ends the process at that time and the Run goes on to the model and to the next check.
  * On the parser checkpoint a takeover model asked for fifteen minutes for a check that hung on its own
- * change: the command ran up to the wall limit of the Run, which then ended without a result of the check. */
+ * change: the command ran up to the wall limit of the Run, which then ended without a result of the check.
+ * Only a bounded takeover is given that time. A Run that goes on without one keeps the time the model asked for. */
 export function boundedAcceptanceRun(snapshot: RunSnapshot, config: RunConfiguration, tool: ToolDefinition, call: ToolCall,
   digest: (value: unknown) => string): { call: ToolCall; timeout: number | null } {
+  if (snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId) return { call, timeout: null };
   const command = workspaceAcceptanceCommand(snapshot, config);
   const args = command ? rootAcceptanceArguments(call, config, command) : null;
   const timeout = command && args ? acceptanceCommandTimeout(snapshot, config, command, digest) : null;

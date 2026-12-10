@@ -290,9 +290,11 @@ export function acceptanceCommandTimeout(snapshot: RunSnapshot, config: RunConfi
  * again for the same content. On the parser checkpoint a change of the takeover model kept the check
  * from ending: the host ran the check on the same content again at the final answer, waited as long as
  * before, and the Run ended with the time of a repair spent on waiting. The mark leaves with the next
- * change of the workspace or with a run of the check that ends. */
+ * change of the workspace or with a run of the check that ends. Only a bounded takeover is marked: a Run
+ * that goes on without one runs the check on that content again, as it did before. */
 export function observeAcceptanceTimeout(snapshot: RunSnapshot, config: RunConfiguration, changes: Partial<RunSnapshot>,
   calls: ToolCall[], results: ToolResult[]): void {
+  if (snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId) return;
   const command = workspaceAcceptanceCommand(snapshot, config);
   if (!command || !workspaceReceiptDeliveryRequested(snapshot, config)) return;
   const call = calls[0], result = results[0], observation = result?.workspaceChangeObservation;
@@ -515,7 +517,10 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
   if (verified) delete context.reasoningRepairGoalRevision;
   if (verified && reasoningPhasePassed(snapshot)) delete context.reasoningOffGoalRevision;
   const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
-  const timedOut = config ? acceptanceTimedOut(checkpoint, config) : undefined;
+  // What the instruction says of the host holds for a bounded takeover only: outside one the host runs
+  // the check on that content again, and the model keeps the instruction it had.
+  const timedOut = config && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
+    ? acceptanceTimedOut(checkpoint, config) : undefined;
   const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
     ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
     : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';

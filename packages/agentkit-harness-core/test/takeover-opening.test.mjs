@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonical, contextMessageRef, emptyUsage, MemoryRunStore, NativeKernel, transition } from '../dist/index.mjs';
 import { routingHandoffNote } from '../dist/execution-routing-takeover.mjs';
+import { boundedRetirementRank } from '../dist/context-planning.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 const verifierRef = 'engine.workspace-command-receipt';
@@ -14,7 +15,8 @@ const source = { smoke: 'test("eval parity", () => {\n  assert.equal(score(), 5)
 // Run over: the bounded takeover is active and its model has not been called yet.
 async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, output, passAfter = 1, cut, omitted, modelReads = 0, calls = 18,
   refusedTool, support = [], module, numbered = [], earlierEdit = false, paged = false, inputTokens = 12_000,
-  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false, provenance = false, handed = false, unseen = [] }) {
+  countReplay = false, script = [], reasoning = [], reported = false, share = .8, history = false, provenance = false, handed = false, unseen = [],
+  cutFirst = false, cutThinking = '' }) {
   const { config, snapshot } = fixture({
     hostVerification: { verifierRef, verifierVersion: '1', bindingDigest: 'sha256:' + 'a'.repeat(64),
       evidenceTools: ['run_command'], contextSourceId: null, workspaceReceiptDelivery: true, acceptanceCommand: command,
@@ -120,7 +122,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
   const store = new MemoryRunStore();
   t.after(() => store.close?.());
   const kernel = new NativeKernel({ store, digest, owner: 'takeover-opening', monotonicNow: () => clock,
-    routingTakeover: { enabled: () => true, returnsToDefault: () => false, async select() { return null; } },
+    routingTakeover: { enabled: () => true, returnsToDefault: () => false, ...(cutFirst ? { returnsAfterCutoff: () => true } : {}),
+      async select() { return null; } },
     ports: {
       context: { tokens: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1',
         async countText({ text }) { return Math.ceil(text.length / 4); },
@@ -132,7 +135,7 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
       workspace: { async observe() { return { status: 'ok', revision: 'v' + (1 + edits), changedPaths: [] }; },
         // The workspace confirms a page that still shows the file, as the workspace of the runtime does.
         async confirmReadViews({ views }) { return views.every(view => pages[view.path] === view.content); } },
-      model: { async generate(request) {
+      model: { async generate(request, emit) {
         if (request.purpose === 'compaction')
           return { kind: 'final_candidate', text: 'The bound check failed. Repair and recheck.', toolCalls: [], usage: emptyUsage() };
         clock += 5_000;
@@ -140,6 +143,15 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
         // The takeover model repairs from the opening material without a read of its own.
         requests.push({ tools: request.tools.map(item => item.name), messages: request.messages, toolChoice: request.toolChoice });
         routingCalls++;
+        // The first response reasons past the time for a first action: the host ends it, keeps nothing
+        // of its action, and asks again with the reasoning the response wrote.
+        if (cutFirst && routingCalls === 1) {
+          emit({ kind: 'thinking', text: cutThinking });
+          clock += 30_000;
+          emit({ kind: 'activity', text: '' });
+          return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'edit_workspace_file',
+            callId: 'must-not-execute', arguments: { path: 'must-not-execute.js', old_text: 'a', new_text: 'b' } }] };
+        }
         // A call of a tool the bounded request does not offer is refused and changes nothing.
         if (refusedTool && routingCalls === 2) return { kind: 'tool_calls', text: '', usage: emptyUsage(),
           toolCalls: [{ name: 'format_files', callId: 'takeover-format', arguments: {} }] };
@@ -169,7 +181,8 @@ async function opening(t, { checkedBefore, receipt, exhausted, preview, edited, 
           edits++; return { status: 'ok', content: 'Changed', workspaceChangedPaths: [call.arguments.path] }; }
         if (call.name === 'read_command_output') {
           // A quarter of the 12000 input tokens in bytes.
-          assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes === 3_000);
+          // The read takes at most a quarter of the input limit in bytes.
+          assert.ok((cut || omitted) && call.arguments.task_id === taskId && call.arguments.max_bytes > 0 && call.arguments.max_bytes <= 3_000);
           // The read starts at the first character the preview leaves out.
           // The first character of that preview takes three bytes.
           assert.equal(call.arguments.stdout_cursor, omitted ? locatedPreview.indexOf('\n…\n') + 2 : 128);
@@ -616,6 +629,57 @@ test('a request of a takeover model that fits keeps the reasoning of its earlier
   const turns = requests[2].messages.filter(message => message.role === 'assistant' && message.providerReplay);
   assert.deepEqual(turns.map(message => message.providerReplay.reasoningContent.length), [14_000, 14_000]);
   assert.equal(result.outcome, 'verified');
+});
+
+test('on the request repeated after an ended first response the output of the check gives way to the reasoning before the files the failure relates to', () => {
+  // In six recorded rounds of the parser checkpoint the first response of the takeover model was ended at
+  // the time for a first action. The request repeated with the reasoning that response wrote did not hold
+  // the reasoning beside what the host had supplied, and three files the failure related to gave way to
+  // it. The model then spent two to four of its requests on reading them again.
+  const output = 10, related = 20, handedBack = 30, page = 40, own = 50, table = 60;
+  const sets = { critical: new Set([output]), handedBack: new Set([handedBack]), recent: new Set(), last: new Set([page]),
+    kept: new Set([own]), related: new Set([related]), ownTables: new Set([table]), generic: new Set(), tables: new Set(),
+    checkOutput: new Set() };
+  const order = tiers => [own, table, related, page, handedBack, output].map(start => [boundedRetirementRank(start, tiers), start])
+    .sort((left, right) => left[0] - right[0]).map(item => item[1]);
+  // In any other request the newest output of the check gives way last, after the reasoning.
+  assert.deepEqual(order(sets), [table, own, related, page, handedBack, output]);
+  // On the repeated request it gives way before the files the failure relates to, and still after what
+  // the model read itself.
+  assert.deepEqual(order({ ...sets, checkOutput: new Set([output]) }), [table, own, output, related, page, handedBack]);
+  assert.equal(boundedRetirementRank(undefined, { ...sets, checkOutput: new Set([output]) }), 0);
+});
+
+test('the request repeated after an ended first response carries the reasoning, its note and what the host supplied', async t => {
+  // The first response of the takeover model reasons past the time for a first action. Nothing of its
+  // action is executed, and the request repeated holds the reasoning the response wrote, as the message
+  // before the note that asks for the action, beside the pages the host supplied.
+  const longModule = 'import { score } from "./helper.js";\n' + Array.from({ length: 400 }, () => 'module.exports = { score: ' + 'm'.repeat(30) + ' };\n').join('');
+  const { result, events, effects, requests } = await opening(t, { edited: true, earlierEdit: true, paged: true, history: true, handed: true, cut: true,
+    cutFirst: true, cutThinking: 'x'.repeat(2000), module: longModule,
+    support: [['helper.js', 'h'.repeat(2300) + '\n'], ['a.txt', 'a'.repeat(2200)], ['b.txt', 'b'.repeat(2200)], ['c.txt', 'c'.repeat(2200)]] });
+  const page = (request, path) => request.messages.filter(message => message.role === 'tool' && String(message.callId).startsWith('takeover-support-')
+    && String(message.content).includes('"path":"' + path + '"'));
+  const output = request => request.messages.filter(message => message.role === 'tool' && String(message.callId).startsWith('takeover-failure-output-'));
+  assert.equal(result.outcome, 'verified');
+  // Nothing of the action of the ended response was executed.
+  assert.equal(effects.includes('edit_workspace_file:must-not-execute.js'), false);
+  assert.equal(events.filter(event => event.kind === 'routing.action_window_retry').length, 1);
+  assert.ok(requests.length >= 2);
+  // The first request holds what the host supplied, and has no reasoning of the model.
+  assert.equal(page(requests[0], 'helper.js').length, 1);
+  assert.equal(output(requests[0]).length, 1);
+  assert.equal(requests[0].messages.some(message => message.kind === 'routing_cut_reasoning'), false);
+  // The repeated request holds all of it beside the reasoning and the note.
+  assert.equal(page(requests[1], 'helper.js').length, 1);
+  assert.equal(output(requests[1]).length, 1);
+  const carried = requests[1].messages.filter(message => message.kind === 'routing_cut_reasoning');
+  assert.equal(carried.length, 1);
+  assert.equal(carried[0].role, 'assistant');
+  assert.equal(carried[0].content, 'x'.repeat(2000));
+  assert.equal(requests[1].messages.at(-2), carried[0]);
+  assert.equal(requests[1].messages.at(-1).kind, 'routing_handoff');
+  assert.match(JSON.parse(requests[1].messages.at(-1).content).instruction, /The reasoning you had written is kept in your preceding message/);
 });
 
 test('a later request of a takeover model counts as the provider counted the one before it, and the estimate of what it adds', async t => {

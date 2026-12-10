@@ -692,6 +692,20 @@ async function takeoverRetirementTiers(snapshot: RunSnapshot, config: RunConfigu
   return { source: current.filter(group => !isTable(group)), support: related,
     generic: other.filter(group => !isTable(group)), evidence, data, ownData, recent, critical };
 }
+/** Where a group of messages stands in the order in which a bounded request gives up its groups, the
+ * lowest first. What nothing needs any more goes first, then a table of values the model read itself,
+ * the source the model read, the output of a check on the request repeated after an ended first
+ * response, the files the host supplied because the failure relates to them, the pages the host
+ * supplied, what the model read in its latest turns, the reasoning the host handed back, and last the
+ * newest output of a check. */
+type RetirementGroup = ReadonlySet<number | undefined>;
+export function boundedRetirementRank(start: number | undefined, tiers: { critical: RetirementGroup; handedBack: RetirementGroup;
+  recent: RetirementGroup; last: RetirementGroup; kept: RetirementGroup; related: RetirementGroup; ownTables: RetirementGroup;
+  generic: RetirementGroup; tables: RetirementGroup; checkOutput: RetirementGroup }): number {
+  return tiers.checkOutput.has(start!) ? 2.4 : tiers.critical.has(start!) ? 3.5 : tiers.handedBack.has(start!) ? 3.4 : tiers.recent.has(start!) ? 3.25 : tiers.last.has(start!) ? 3 : tiers.kept.has(start!) ? 2
+    : tiers.related.has(start!) ? 2.5 : tiers.ownTables.has(start!) ? 1 : tiers.generic.has(start!) || tiers.tables.has(start!) ? .5 : 0;
+}
+
 // A bounded request can retire old optional groups. The original ledger and
 // provider replay data remain intact, and any retained tool group stays whole.
 async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration, indexes: number[],
@@ -723,8 +737,17 @@ async function fitRetainedGroups(snapshot: RunSnapshot, config: RunConfiguration
   let windowPending = false;
   if (closing?.kind === 'routing_handoff') try { windowPending = (JSON.parse(closing.content) as Record<string, unknown>)?.blocker === 'action_window_exhausted'; } catch { /* Not a note. */ }
   const handedBack = new Set(groups.filter(group => windowPending && snapshot.messages[group[0]!]?.kind === 'routing_cut_reasoning').map(group => group[0]!));
-  const rank = (start: number | undefined) => critical.has(start!) ? 3.5 : handedBack.has(start!) ? 3.4 : recent.has(start!) ? 3.25 : last.has(start!) ? 3 : kept.has(start!) ? 2
-    : related.has(start!) ? 2.5 : ownTables.has(start!) ? 1 : generic.has(start!) || tables.has(start!) ? .5 : 0;
+  // On the request repeated after that window the output of the check gives way to the reasoning before
+  // the files the failure relates to. In six recorded rounds of the parser checkpoint the reasoning took
+  // the place of three files the host had supplied, and the model spent two to four of its requests on
+  // reading them again. The reasoning is the model's own reading of that output, and the output of the
+  // next check stands in its place.
+  const checkOutput = new Set(groups.filter(group => windowPending && handedBack.size
+    && (snapshot.messages[group[0]!]?.toolCalls ?? []).some(call => call.callId.startsWith('takeover-failure-output-'))
+    && (snapshot.messages[group[0]!]?.toolCalls ?? []).every(call => call.callId.startsWith('takeover-failure-output-')))
+    .map(group => group[0]!));
+  const rank = (start: number | undefined) => boundedRetirementRank(start, { critical, handedBack, recent, last, kept, related,
+    ownTables, generic, tables, checkOutput });
   const optional = groups.filter(group => group.every(index =>
     index < prefixCount && !mandatory.has(index) && index !== feedback));
   // Room is taken from the history nothing needs any more. A file the model may still use is given

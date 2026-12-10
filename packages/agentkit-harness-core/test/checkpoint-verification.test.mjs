@@ -221,7 +221,8 @@ test('the declared check run by the model itself gets the time the host allows i
   const { config, snapshot } = fixture(options({ maxWallMs: 240_000, finalizationReserveWallMs: 30_000 }));
   const timing = { goalRevision: snapshot.goalRevision, commandDigest: digest(command), comparableRevisions: 2,
     lastWorkspaceRevision: 'v1', maxElapsedMs: 402 };
-  const compared = { ...snapshot, context: { ...snapshot.context, workspaceAcceptanceTiming: timing } };
+  const compared = { ...snapshot, context: { ...snapshot.context, workspaceAcceptanceTiming: timing },
+    executionRoutingTakeover: { active: { budgetRunId: snapshot.runId } } };
   const own = (arguments_, state = compared, definition = config.tools[0]) => boundedAcceptanceRun(state, config, definition,
     { callId: 'own', name: 'run_command', arguments: arguments_ }, digest);
   const bounded = timeout => ({ call: { callId: 'own', name: 'run_command', arguments: { command, timeout } }, timeout });
@@ -232,12 +233,17 @@ test('the declared check run by the model itself gets the time the host allows i
   // A shorter time is the model's own, and the call is then the one the model made.
   assert.deepEqual(own({ command, timeout: 5 }), { call: { callId: 'own', name: 'run_command', arguments: { command, timeout: 5 } }, timeout: null });
   assert.deepEqual(own({ command, timeout: 30 }), { call: { callId: 'own', name: 'run_command', arguments: { command, timeout: 30 } }, timeout: null });
-  // Another command, another argument, a check of one revision only or a Run without a wall limit is not bounded.
+  // Another command, another argument, a check of one revision only, a Run without a wall limit or a Run
+  // without a bounded takeover is not bounded: the model keeps the time it asked for.
   assert.equal(own({ command: 'npm run build', timeout: 900 }).timeout, null);
   assert.equal(own({ command, env: {}, timeout: 900 }).timeout, null);
   assert.equal(own({ command, timeout: 900 }, { ...snapshot, context: { ...snapshot.context,
     workspaceAcceptanceTiming: { ...timing, comparableRevisions: 1 } } }).timeout, null);
   assert.equal(own({ command, timeout: 900 }, snapshot).timeout, null);
+  assert.deepEqual(own({ command, timeout: 900 }, { ...compared, executionRoutingTakeover: undefined }),
+    { call: { callId: 'own', name: 'run_command', arguments: { command, timeout: 900 } }, timeout: null });
+  assert.deepEqual(own({ command }, { ...compared, executionRoutingTakeover: { active: { budgetRunId: 'another-run' } } }),
+    { call: { callId: 'own', name: 'run_command', arguments: { command } }, timeout: null });
   assert.equal(own({ command, timeout: 900 }, compared, { ...config.tools[0], workspaceChangePolicy: undefined }).timeout, null);
   const withoutWall = fixture(options({ maxWallMs: null, finalizationReserveWallMs: 30_000 }));
   assert.equal(boundedAcceptanceRun({ ...withoutWall.snapshot, context: { ...withoutWall.snapshot.context, workspaceAcceptanceTiming:
@@ -250,7 +256,8 @@ test('the declared check run by the model itself gets the time the host allows i
   assert.deepEqual(boundedAcceptanceRun(compared, config, plain, made, digest), { call: made, timeout: null });
 });
 
-test('a declared check that hangs when the model runs it is ended at the time of the host and the Run goes on', async t => {
+for (const [takeover, time] of [['a bounded takeover', 30], ['no takeover', 900]]) {
+test('a declared check that hangs when the model runs it is ended at the time of the host in a Run with ' + takeover + ' and the Run goes on', async t => {
   const verifierRef = 'engine.workspace-command-receipt', command = 'npm test', workspace = '/workspace';
   const { config, snapshot } = fixture({
     outputRecoveryPolicy: 'response-boundary/v9',
@@ -266,18 +273,20 @@ test('a declared check that hangs when the model runs it is ended at the time of
       parameters: { type: 'object', properties: { command: { type: 'string' }, cwd: { type: 'string' }, timeout: { type: 'integer' } },
         required: ['command'], additionalProperties: false } })],
   });
-  // The host has timed the check on two revisions of this Run.
+  // The host has timed the check on two revisions of this Run. The bound is the host's for the Run of a
+  // bounded takeover only: a Run without one keeps the time the model asked for.
   const started = { ...snapshot, context: { ...snapshot.context, workspaceAcceptanceTiming: { goalRevision: snapshot.goalRevision,
-    commandDigest: digest(command), comparableRevisions: 2, lastWorkspaceRevision: 'v0', maxElapsedMs: 400 } } };
+    commandDigest: digest(command), comparableRevisions: 2, lastWorkspaceRevision: 'v0', maxElapsedMs: 400 } },
+    ...(takeover === 'a bounded takeover' ? { executionRoutingTakeover: { active: { budgetRunId: snapshot.runId } } } : {}) };
   const dispatched = [];
   let modelCalls = 0;
   const ports = {
     workspace: { async observe() { return { status: 'ok', revision: 'v0', changedPaths: [], reason: null }; } },
     tools: { async execute({ call }) {
       dispatched.push(call.arguments);
+      // The check hangs: it ends when the time given to it is over.
       return { status: 'ok', content: { ok: true, task_id: 'task-own', command, backend: 'sandbox/local_process',
-        status: call.arguments.timeout === 30 ? 'timed_out' : 'completed', exit_code: call.arguments.timeout === 30 ? 124 : 0,
-        evidence_incomplete: false, process_timeout_seconds: call.arguments.timeout,
+        status: 'timed_out', exit_code: 124, evidence_incomplete: false, process_timeout_seconds: call.arguments.timeout,
         instruction: 'The command is terminal and there is no more retained output at these cursors.' },
         workspaceChangedPaths: [], workspaceChangeObservation: { contract: 'agentkit.workspace-change-observation/v1',
           status: 'captured', reason: null, revision: 'v0' } };
@@ -287,7 +296,9 @@ test('a declared check that hangs when the model runs it is ended at the time of
       if (modelCalls > 1) {
         const receipt = JSON.parse(request.messages.find(message => message.role === 'tool' && message.callId === 'own').content);
         assert.equal(receipt.exit_code, 124);
-        assert.match(receipt.instruction, /at most 30 seconds/);
+        // The receipt of a run the host ended says how long the host allows the command.
+        if (takeover === 'a bounded takeover') assert.match(receipt.instruction, /at most 30 seconds/);
+        else assert.doesNotMatch(receipt.instruction, /at most 30 seconds/);
         return { ...finish(), kind: 'provider_terminal_error', failureKind: 'policy' };
       }
       return { kind: 'tool_calls', text: '', usage: emptyUsage(), toolCalls: [{ name: 'run_command', callId: 'own',
@@ -309,9 +320,10 @@ test('a declared check that hangs when the model runs it is ended at the time of
   const kernel = new NativeKernel({ store, owner: 'host', digest, ports });
   kernel.start(snapshot, config);
   await kernel.runUntilIdle(scope, 'run');
-  assert.deepEqual(dispatched, [{ command, cwd: '.', timeout: 30 }]);
+  assert.deepEqual(dispatched, [{ command, cwd: '.', timeout: time }]);
   assert.equal(modelCalls, 2);
 });
+}
 
 test('a declared check that did not end in the time the host allows is not run again on the same content by a bounded takeover', () => {
   // On the parser checkpoint a change of the takeover model kept the check from ending. The verifier
@@ -349,8 +361,14 @@ test('a declared check that did not end in the time the host allows is not run a
   assert.deepEqual(acceptanceTimedOut(marked, config), { callId: 'acceptance-1', seconds: 30 });
   // The same content is not given that time again.
   assert.equal(pending(marked), null);
-  // Outside a bounded takeover the check is scheduled as before.
+  // Outside a bounded takeover the check is scheduled as before, no mark is made for a run that did not
+  // end, and the model keeps the instruction it had.
   assert.deepEqual(pending({ ...marked, executionRoutingTakeover: undefined }).arguments, { command });
+  const outside = {};
+  observeAcceptanceTimeout({ ...state, executionRoutingTakeover: undefined }, config, outside, [action], [timedOut('v2')]);
+  assert.equal(outside.context, undefined);
+  assert.doesNotMatch(JSON.parse(finishCheckpoint({ ...marked, executionRoutingTakeover: undefined,
+    candidate: { purpose: 'checkpoint' } }, config).messages.at(-1).content).instruction, /did not end within/);
   // Another command, or another goal, ends the mark.
   assert.equal(acceptanceTimedOut({ ...marked, context: { ...marked.context, workspaceAcceptanceTimeout: { ...marked.context.workspaceAcceptanceTimeout,
     goalRevision: marked.goalRevision + 1 } } }, config), undefined);

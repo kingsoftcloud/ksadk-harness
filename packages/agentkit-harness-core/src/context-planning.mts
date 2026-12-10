@@ -515,13 +515,11 @@ function editReceiptWithoutDiff(message: Message, call: Message | undefined): Me
  * of the first request of the parser checkpoint they cost as much as a small file: with them the fifth
  * file did not fit the estimate of the first request, and the takeover model spent its first request
  * on reading it. The model sees the file, where the page starts and ends, and whether it is whole.
- * The page of the file under repair is a read the model can edit from while it has neither read nor
- * changed that file: it keeps the line numbers and the digest that an edit by line_range takes from a
- * read. Before its first change on the parser checkpoint GLM-5.4 wrote that it needed line numbers and
- * read the file again, which cost it one of its six requests and the room of the files the host had
- * supplied. The numbers and the digest leave with the first read or change of the file by the model:
- * they would count lines that may no longer be there. */
-function hostPageWithoutProvenance(message: Message, call: Message | undefined, editable = false): Message {
+ * The page of the file under repair keeps no line numbers and no digest either. With them an edit by
+ * line_range would need no read of the model's own, but over the lines of the parser checkpoint they
+ * cost as much as two of the files the host supplies beside it, and the takeover model spent its first
+ * two requests on reading those two files again. */
+function hostPageWithoutProvenance(message: Message, call: Message | undefined): Message {
   if (message.role !== 'tool' || message.name !== 'read_workspace_file' || message.toolOutcome && message.toolOutcome !== 'ok'
     || !call?.toolCalls?.some(item => item.callId === message.callId && item.callId.startsWith('takeover-'))) return message;
   try {
@@ -529,12 +527,6 @@ function hostPageWithoutProvenance(message: Message, call: Message | undefined, 
     if (!page || typeof page !== 'object' || Array.isArray(page) || typeof page.content !== 'string') return message;
     const shown = Object.fromEntries(Object.entries(page).filter(([key]) =>
       ['ok', 'path', 'content', 'read_range', 'total_lines', 'partial', 'truncated', 'error', 'error_message'].includes(key)));
-    const opened = call.toolCalls.find(item => item.callId === message.callId), start = page.read_range?.start;
-    if (editable && opened?.callId.startsWith('takeover-source-') && typeof page.source_sha256 === 'string'
-      && Number.isSafeInteger(start) && start >= 1) {
-      shown.source_sha256 = page.source_sha256;
-      shown.content = page.content.split('\n').map((line: string, index: number) => `${start + index} | ${line}`).join('\n');
-    }
     return { ...message, content: canonical(wrapped ? { ...receipt, content: shown } : shown) };
   } catch { return message; }
 }
@@ -1282,27 +1274,13 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
     return index > handoffAt && index < latest && message.role === 'assistant'
       && typeof message.providerReplay?.reasoningContent === 'string' && message.providerReplay.reasoningContent !== '';
   };
-  // The page of the file under repair is a read the model can edit from until the model reads or changes that file.
-  const untouchedSince = (index: number, path: unknown) => {
-    for (let later = index + 1; later < snapshot.messages.length; later++) {
-      const message = snapshot.messages[later]!;
-      // The host schedules reads of its own; a change of a file is always the model's.
-      if (message.role === 'assistant' && (message.toolCalls ?? []).some(call => call.arguments?.path === path
-        && (call.name === 'edit_workspace_file' || call.name === 'write_workspace_file'
-          || call.name === 'read_workspace_file' && !hostScheduled(call)))) return false;
-    }
-    return true;
-  };
   const view = (selected: number[], summary = state.history?.summary ?? '', additions = contributions) => {
     const chosen = new Set(selected), latest = latestTurn(selected);
     return withSummary(selected.map(index => { let message = copy(planningMessages[index]!);
       if (reasoningReleased && boundedView && replays(index, latest))
         message = { ...message, providerReplay: { ...message.providerReplay, reasoningContent: '' } };
       const call = index > 0 && chosen.has(index - 1) ? planningMessages[index - 1] : undefined;
-      if (!boundedView) return message;
-      const opened = call?.toolCalls?.find(item => item.callId === message.callId);
-      const editable = opened?.callId.startsWith('takeover-source-') && untouchedSince(index, opened.arguments?.path);
-      return editReceiptWithoutDiff(hostPageWithoutProvenance(message, call, editable), call); }),
+      return boundedView ? editReceiptWithoutDiff(hostPageWithoutProvenance(message, call), call) : message; }),
     summary, continuity, additions);
   };
   let messages = view(indexes), counted = checkedCount(await counters.countRequest(copy(messages), copy(tools), 'task', config.profile.maxOutputTokens));

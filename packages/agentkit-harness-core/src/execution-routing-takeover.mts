@@ -157,18 +157,16 @@ export function routingActionWindowNote(continued = false): Message {
 /** The end of the reasoning a takeover model had written when the host ended its response at the time
  * for a first action, handed back to it as its own preceding message. Asked again from nothing,
  * GLM-5.4 on the parser checkpoint reasoned at length again and the host ended the second response as
- * well. Replaying the ended request with the last 6000 characters of its reasoning, the model began a
- * change within the window in 7 of 10 tries (4 of them under 5 seconds); asking again from nothing did
- * so in 1 of 5. The message carries the reasoning the way the provider gives it back between tool
- * calls, bound to the profile of the takeover model as every replay is. Only the end is kept: it is
- * what fits beside the opening of a request limited to 20000 input tokens. */
-export function routingCutReasoning(reasoning: string, profile: RunConfiguration['profile']): Message | undefined {
+ * well. Replaying the ended request with the last 6000 characters of its reasoning as an assistant
+ * message before the note, the model began a change within the window in 7 of 10 tries (4 of them
+ * under 5 seconds); asking again from nothing did so in 1 of 5. The reasoning is ordinary text of
+ * that message: the private replay of a model is not shown past a handoff, and this message lies
+ * before the note that is the handoff of the repeated request. Only the end is kept: it is what fits
+ * beside the opening of a request limited to 20000 input tokens. */
+export function routingCutReasoning(reasoning: string): Message | undefined {
   const kept = reasoning.slice(-cutReasoningChars);
-  if (!kept.trim() || profile.providerReplayMode !== 'reasoning_content') return undefined;
-  return { role: 'assistant', kind: 'routing_cut_reasoning', content: '',
-    providerReplay: { version: 'model-replay/v1',
-      profileFingerprint: [profile.profileId, profile.profileVersion, profile.compatibilityDigest].map(part => String(part ?? '')).join('\0'),
-      compatibilityDigest: String(profile.compatibilityDigest ?? ''), reasoningContent: kept } };
+  if (!kept.trim()) return undefined;
+  return { role: 'assistant', kind: 'routing_cut_reasoning', content: kept };
 }
 /** How much of the reasoning of an ended response is handed back, from its end. */
 export const cutReasoningChars = 6_000;
@@ -272,7 +270,7 @@ export function routingHandoffNote(blocker: string, handoff: { workspaceRevision
           + ' The read_workspace_file results at the end of your first request are files the host read for you at this revision: the source the failure points to, the files the check names or imports, and the data the check reads. Use them as they are; read one again only when it is no longer in front of you.'
           // Before its first change on the parser checkpoint GLM-5.4 wrote that it needed line numbers and
           // read the file under repair again, although its page was in front of the model.
-          + ' Until you read or change the source the failure points to, its page shows line numbers and its source_sha256: they are what an edit by line_range takes, so change it from the page without reading it again.') }) };
+          + ' To change the source the failure points to, replace its exact text with old_text taken from its page. An edit by line_range needs line numbers from a read of your own, and that read costs one of your requests.') }) };
 }
 
 export function routingTakeoverIncident(evidence: ExecutionRoutingEvidence): string {

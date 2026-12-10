@@ -1589,7 +1589,7 @@ export class NativeKernel {
         const again = retryAfterActionWindow(snapshot, configuration, remainingMs);
         if (again) {
           // The reasoning the ended response wrote is the model's own head start on the change it is asked for.
-          const kept = routingCutReasoning(cutReasoning, configuration.profile);
+          const kept = routingCutReasoning(cutReasoning);
           changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
             diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
             executionRoutingTakeover: again,

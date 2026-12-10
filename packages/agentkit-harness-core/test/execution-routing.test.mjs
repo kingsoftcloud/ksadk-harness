@@ -7,7 +7,7 @@ import { advertisedTools, emptyUsage, MemoryRunStore, NativeKernel, observeAccep
 import { SqliteRunStore } from '@kingsoftcloud/agentkit-harness-node/native/sqlite-store';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from '../dist/execution-routing-evidence.mjs';
 import { routingAdvisorChecks, routingAdvisorHasStalled, routingConsultationEvidence } from '../dist/execution-routing-advisor.mjs';
-import { grantRoutingRepair, requestCutoffReturn, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
+import { grantRoutingRepair, requestCutoffReturn, routingCutReasoning, takeoverFirstActionMs } from '../dist/execution-routing-takeover.mjs';
 import { acceptance, digest, fixture, scope, tool, verificationReport } from './fixtures.mjs';
 
 test('only current scoped advice narrows the next repair request', () => {
@@ -101,7 +101,7 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
   const { config, snapshot } = fixture({ hostVerification: verifier,
     outputRecoveryPolicy: 'response-boundary/v9', outputRestartPolicy: 'per-response/v2',
     profile: { profileId: 'test', profileVersion: '1', providerFamily: 'fixture', compatibilityDigest: 'fixture/v1',
-      streaming: true, streamTimeoutPolicy: 'idle/v1', ...(windowRetry ? { providerReplayMode: 'reasoning_content' } : {}) },
+      streaming: true, streamTimeoutPolicy: 'idle/v1' },
     contract: { objective: 'Fix module.js.\nDelivery: workspace and acceptance receipt\nAcceptance command: `npm test`',
       acceptance: [acceptance({ verifierRef })] },
     contextPolicy: { tokenizerId: 'fixture', tokenizerDigest: 'counter/v1', enabled: true,
@@ -213,10 +213,8 @@ for (const [stream, title] of Object.entries(takeoverStreams)) test(title, async
               const carried = request.messages.filter(message => message.kind === 'routing_cut_reasoning');
               assert.equal(carried.length, 1);
               assert.equal(carried[0].role, 'assistant');
-              assert.equal(carried[0].content, '');
               assert.equal(carried[0].toolCalls, undefined);
-              assert.deepEqual(carried[0].providerReplay, { version: 'model-replay/v1', profileFingerprint: 'test\x001\x00fixture/v1',
-                compatibilityDigest: 'fixture/v1', reasoningContent: 'Considering the failed check' });
+              assert.equal(carried[0].content, 'Considering the failed check');
               assert.equal(request.messages.at(-2), carried[0]);
               assert.equal(request.messages.at(-1).kind, 'routing_handoff');
               assert.match(JSON.parse(request.messages.at(-1).content).instruction, /The reasoning you had written is kept in your preceding message/);
@@ -856,4 +854,15 @@ test('a bounded takeover keeps its repair requests after a check that did not en
   assert.equal(grantRoutingRepair(marked, config, 150_000).active.repairModelCalls, 2);
   // The time a repair needs is still required.
   assert.equal(grantRoutingRepair(marked, config, 40_000), undefined);
+});
+
+test('only the end of the reasoning of an ended response is handed back, as text', () => {
+  const kept = routingCutReasoning('a'.repeat(7000) + 'b'.repeat(1000));
+  assert.equal(kept.kind, 'routing_cut_reasoning');
+  assert.equal(kept.role, 'assistant');
+  // The end of the reasoning, within the limit of a request that holds the opening of the takeover.
+  assert.equal(kept.content.length, 6000);
+  assert.equal(kept.content, 'a'.repeat(5000) + 'b'.repeat(1000));
+  assert.equal(kept.providerReplay, undefined);
+  assert.equal(routingCutReasoning(' \n '), undefined);
 });

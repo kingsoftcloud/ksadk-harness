@@ -52,17 +52,22 @@ export function routingConfiguration(snapshot: RunSnapshot, config: RunConfigura
       maxOutputTokens: selected.maxOutputTokens, maxContinuations: Math.min(1, config.profile.maxContinuations) } };
 }
 
-/** Room a later request of a bounded takeover may plan with. Until the provider has counted a request of
- * this budget the estimate stands as it is. From then on the estimate is read with the largest share of
- * it the provider has counted so far, and a margin for content a later request adds: in the recorded
- * rounds of the parser checkpoint the provider counted 0.786 of the estimate of each first request and
- * at most 0.870 of a later one, and no request of the three models exceeded its estimate. Never more
- * room than the estimate allows. */
-export function boundedInputFactor(snapshot: RunSnapshot): number {
-  const active = snapshot.executionRoutingTakeover?.active, measured = active?.measuredInput;
-  if (!active?.limits || active.budgetRunId !== snapshot.runId || !measured || !(measured.counted > 0)
-    || !(measured.measured > 0)) return 1;
-  return Math.min(1, measured.measured / measured.counted * 1.15);
+/** What the input of a request of a bounded takeover counts as for its limit. Until the provider has
+ * counted a request of this budget the estimate stands as it is. From then on two bounds are used and
+ * the smaller one holds. What the request adds to the one before it is estimated as before and added to
+ * the count the provider gave that request: in a recorded round the estimate of the first request was
+ * 19463 and the provider counted 15538, and a second request that added the reasoning of one turn and a
+ * file was fitted to the estimate, which cost three of the files the host had supplied. What the
+ * request keeps of earlier ones is read with the largest share of its estimate the provider has counted
+ * so far and a margin for content a later request adds: in the recorded rounds of the parser checkpoint
+ * the provider counted 0.786 of the estimate of each first request and at most 0.870 of a later one,
+ * and no request of the three models exceeded its estimate. Never less than the provider's own count. */
+export function boundedInputCount(snapshot: RunSnapshot, counted: number): number {
+  const active = snapshot.executionRoutingTakeover?.active, measured = active?.measuredInput, last = active?.lastInput;
+  if (!active?.limits || active.budgetRunId !== snapshot.runId || !measured || !(measured.counted > 0) || !(measured.measured > 0)) return counted;
+  let bound = counted * Math.min(1, measured.measured / measured.counted * 1.15);
+  if (last && last.measured > 0 && counted > last.counted) bound = Math.min(bound, last.measured + (counted - last.counted) + 256);
+  return Math.max(Math.min(counted, bound), Math.floor(counted * .5));
 }
 
 /** Rejected physical requests are still journaled and count against the
@@ -210,8 +215,11 @@ export interface RoutingTakeoverState {
   active?: RoutingTakeoverSelection & {
     compactionDigest: string; receiptKeys: string[]; budgetRunId?: string; startedModelCalls?: number; rateLimitedAttempts?: number; repairModelCalls?: number;
     startingWorkspaceRevision?: string; actionWindowRetries?: number;
-    /** The request of this budget for which the provider counted the largest share of its estimate. */
+    /** The request of this budget for which the provider counted the largest share of its estimate, and
+     * the one it answered last: both as the estimate the request was admitted with and the count the
+     * provider gave. */
     measuredInput?: { counted: number; measured: number };
+    lastInput?: { counted: number; measured: number };
   };
 }
 

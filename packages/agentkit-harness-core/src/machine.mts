@@ -1264,8 +1264,10 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     ? activeRoute.measuredInput && counted > 0
       && activeRoute.measuredInput.measured / activeRoute.measuredInput.counted >= result.usage.inputTokens / counted
       ? activeRoute.measuredInput : { counted, measured: result.usage.inputTokens } : undefined;
+  const lastInput = measuredInput && counted > 0 ? { counted, measured: result.usage.inputTokens } : undefined;
   const base: Partial<RunSnapshot> = { pendingIntent: null, preparedContext: null, usage,
-    ...(measuredInput && activeRoute ? { executionRoutingTakeover: { ...route!, active: { ...activeRoute, measuredInput } } } : {}),
+    ...(lastInput && activeRoute ? { executionRoutingTakeover: { ...route!, active: { ...activeRoute,
+      ...(measuredInput ? { measuredInput } : {}), lastInput } } } : {}),
     // provider-recovery/v2: any provider response ends the consecutive-failure streak.
     ...(['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '') && result.kind !== 'provider_retryable_error'
       && snapshot.providerErrors ? { providerErrors: 0, ...(snapshot.rateLimitErrors ? { rateLimitErrors: 0 } : {}) } : {}),

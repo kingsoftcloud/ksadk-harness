@@ -308,8 +308,8 @@ export interface ContextPlanningResult {
 export interface ContextRetirement {
   held: number; before: number; newly: { tool: string; path?: string; host?: string }[];
   /** The request leaves out the reasoning the provider would get back for the earlier turns of the
-   * takeover model, and plans with this share of its estimate of the input, which the provider counted. */
-  reasoningReleased?: true; inputFactor?: number;
+   * takeover model, and counts its input as this, from what the provider counted for the request before. */
+  reasoningReleased?: true; plannedInput?: number;
 }
 export interface ToolResultPruning {
   sourceMessageRefs: string[]; toolCallIds: string[];

@@ -23,7 +23,7 @@ import { projectTodoWriteReceipt } from './todos.mjs';
 import { wallDeliveryOnly } from './deadline-delivery.mjs';
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptRepairPending } from './verification.mjs';
 import { currentRoutingAdvisorObservation } from './execution-routing-advisor.mjs';
-import { boundedInputFactor, returningWithinRun } from './execution-routing-takeover.mjs';
+import { boundedInputCount, returningWithinRun } from './execution-routing-takeover.mjs';
 
 export interface ContextCounters {
   /** Clock observation for this journaled context effect; never recomputed during counting. */
@@ -1041,11 +1041,10 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
   const minimumOutput = adaptiveOutput ? Math.min(outputReserve, 1024) : outputReserve;
   const routing = snapshot.executionRoutingTakeover;
   const inputCeiling = inputBudget.request ?? (returningWithinRun(snapshot) ? undefined : routing?.active?.limits?.maxInputTokens) ?? Infinity;
-  // A later request of a bounded takeover is planned with the share of its estimate the provider has
-  // counted so far; the first request of a model, and a budget set for one request, keep the estimate.
-  const inputFactor = routing?.active?.limits && routing.active.budgetRunId === snapshot.runId && inputBudget.request === undefined
-    ? boundedInputFactor(snapshot) : 1;
-  const canSend = (counted: number) => counted * inputFactor <= inputCeiling && (adaptiveOutput
+  // A later request of a bounded takeover is planned with what the provider counted for the one before
+  // it; the first request of a model, and a budget set for one request, keep the estimate.
+  const countedInput = inputBudget.request === undefined ? (counted: number) => boundedInputCount(snapshot, counted) : (counted: number) => counted;
+  const canSend = (counted: number) => countedInput(counted) <= inputCeiling && (adaptiveOutput
     ? fitContextOutputTokens(config, counted) >= minimumOutput : counted + outputReserve <= contextWindow);
   const reuseSources = sourceReuseProjector(snapshot, config, digest);
   const projectRepair = scopedRepairContext(snapshot, config, digest);
@@ -1409,7 +1408,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       // The latest group is never retired for room alone: its result is what the model acts on next.
       const withRoom = () => fitRetainedGroups(snapshot, config, kept, keptGroups.length > 1 ? keptGroups.slice(0, -1) : keptGroups,
         async selected => { const count = await countView(selected); return canSend(count)
-          && count * inputFactor <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
+          && countedInput(count) <= inputCeiling - boundedHistoryHeadroom(inputCeiling); },
         snapshot.messages.length, useful, tiers, true);
       // The first request of a takeover model. With a large limit the history of the model before it
       // fills the request by itself: in a recorded round of the parity checkpoint the first request held
@@ -1418,7 +1417,7 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       // time. What nothing needs gives way while that leaves a quarter of the limit to the turns that
       // follow; the files the host read for the first request stay.
       let keptCount = await countView(kept);
-      if (openingRequest && keptCount * inputFactor > inputCeiling - boundedHistoryHeadroom(inputCeiling)) {
+      if (openingRequest && countedInput(keptCount) > inputCeiling - boundedHistoryHeadroom(inputCeiling)) {
         const room = await withRoom();
         if (room && room.length < kept.length) return settle(room);
       }
@@ -1447,7 +1446,8 @@ export async function planNativeContext(snapshot: RunSnapshot, config: RunConfig
       // fit retired and whether the model read them again.
       acceptedRetirement = { held: (history.retiredGroups ?? []).length, before: counted,
         ...(reasoningReleased ? { reasoningReleased: true } : {}),
-        ...(inputFactor !== 1 ? { inputFactor: Math.round(inputFactor * 1000) / 1000 } : {}),
+        ...(countedInput(fitted.counted) !== fitted.counted
+          ? { plannedInput: Math.round(countedInput(fitted.counted) * 10) / 10 } : {}),
         newly: fitted.newlyRetired.flatMap(start => (planningMessages[start]!.toolCalls ?? []).map(call => ({ tool: call.name,
           ...(typeof call.arguments?.path === 'string' ? { path: call.arguments.path } : {}),
           ...(call.callId.startsWith('takeover-') ? { host: call.callId.split('-').slice(0, 2).join('-') } : {}) }))) };

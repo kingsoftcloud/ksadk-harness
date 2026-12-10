@@ -29,7 +29,7 @@ import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvide
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
 import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn,
-  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, boundedInputFactor, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, boundedInputCount, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1995,7 +1995,7 @@ export class NativeKernel {
           invariant(admission && admission.toolsDigest === this.digest(modelToolCatalog(beforeCall, configuration, this.policies))
             && admission.tokenizerDigest === configuration.contextPolicy.tokenizerDigest
             && admission.maxOutputTokens > 0
-            && admission.countedInputTokens * boundedInputFactor(snapshot) <= (snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity)
+            && boundedInputCount(snapshot, admission.countedInputTokens) <= (snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity)
             && admission.maxOutputTokens === fitContextOutputTokens(configuration, admission.countedInputTokens)
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }

@@ -611,23 +611,27 @@ test('a request of a takeover model that fits keeps the reasoning of its earlier
   assert.equal(result.outcome, 'verified');
 });
 
-test('a later request of a takeover model is planned with the share of its estimate the provider counted', async t => {
+test('a later request of a takeover model counts as the provider counted the one before it, and the estimate of what it adds', async t => {
   // In the recorded rounds of the parser checkpoint the provider counted 0.786 of the estimate of each
-  // first request. A second request above the limit by estimate and below it by that share, with a
-  // margin, is sent whole; the first request of a model keeps the estimate.
-  const options = { edited: true, history: true, inputTokens: 5900, support: [['big.txt', 'b'.repeat(20_000)]],
+  // first request. A second request that adds little is sent whole: the count the provider gave the
+  // first request, and the estimate of the addition. Read by the share of the estimate alone, with its
+  // margin, the request would be above the limit. The first request of a model keeps the estimate.
+  // The file under repair fills most of the first request. The model then reads a file the host left to
+  // it, since the Run had seen only part of that file.
+  const options = { edited: true, history: true, inputTokens: 5900, share: .8, module: 'x'.repeat(18_000),
+    support: [['big.txt', 'b'.repeat(3600), 'cut']],
     script: [[{ name: 'read_workspace_file', arguments: { path: 'big.txt' } }]] };
   const measured = await opening(t, { ...options, reported: true });
   assert.equal(measured.result.outcome, 'verified');
   const planned = measured.events.filter(event => event.kind === 'context.planned').map(event => event.payload);
-  assert.ok(planned[1].admission.countedInputTokens > 5900, String(planned[1].admission.countedInputTokens));
-  assert.equal(planned[1].retirement.inputFactor, 0.92);
-  assert.deepEqual(planned[1].retirement.newly, []);
-  // The page the model read itself is whole in the second request.
-  assert.ok(measured.requests[1].messages.some(message => message.role === 'tool' && message.content.length > 20_000));
+  // The page the model read itself is whole in the second request, and nothing gave way to make room.
+  assert.deepEqual(planned[1].retirement?.newly ?? [], []);
+  assert.ok(measured.requests[1].messages.some(message => message.role === 'tool' && message.content.length > 3600));
+  assert.ok(planned[1].retirement.plannedInput <= 5900 && planned[1].retirement.plannedInput > 5300, String(planned[1].retirement.plannedInput));
   // Without a count from the provider the same request is fitted to the estimate.
   const unmeasured = await opening(t, options);
-  assert.equal(unmeasured.events.filter(event => event.kind === 'context.planned').map(event => event.payload.reason)[1], 'context_retained_history_fitted');
+  const fitted = unmeasured.events.filter(event => event.kind === 'context.planned').map(event => event.payload)[1];
+  assert.ok(fitted.retirement?.newly.length > 0);
 });
 
 test('the module the file under repair imports stays after the first change of the takeover model, and files the Run merely read give way', async t => {

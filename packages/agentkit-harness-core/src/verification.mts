@@ -93,6 +93,130 @@ export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunCon
   return declared.single ? declared.command : null;
 }
 
+/** The names a source file imports its modules by: the last part of a Python module path, or the
+ * name of a relative file a JavaScript source requires or imports. */
+export function importedStems(content: string): string[] {
+  const stems = new Set<string>();
+  for (const match of content.matchAll(/^\s*(?:from\s+[\w.]+\s+import\s+[\w.,\s*]+|import\s+[\w.,\s]+)/gm))
+    for (const name of match[0].match(/[\w.]+/g) ?? []) { const last = name.split('.').filter(Boolean).at(-1); if (last && last !== 'import' && last !== 'from') stems.add(last); }
+  for (const match of content.matchAll(/(?:require\(\s*|from\s+)['"](\.[./][^'"]+)['"]/g)) {
+    const last = match[1]!.split('/').filter(Boolean).at(-1); if (last) stems.add(last.replace(/\.[A-Za-z0-9]{1,6}$/, ''));
+  }
+  return [...stems];
+}
+
+/** Workspace files that the output of the failed check locates. A JavaScript stack names them as
+ * `path:line`, a Python traceback as `File "<path>", line <n>`. The frames of a traceback come
+ * first, the failing line before its callers. A path below the task directory is reduced to its
+ * workspace-relative part. Frames of libraries elsewhere are left out when the traceback also
+ * names a file of the task. */
+export function positionLocator(config: RunConfiguration) {
+  const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
+  const paths: string[] = [];
+  const locate = (text: string) => {
+    for (const match of text.matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
+      const parts = match[1]!.split('/');
+      let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
+      // The longest run of segments that ends the task directory leaves the exact workspace path. A
+      // receipt preview may cut the start of an absolute path, so the run need not start the path.
+      let longest = 0;
+      for (let size = parts.length - 1; size > 0 && !longest; size--) for (let start = 0; start + size < parts.length; start++) {
+        const head = parts.slice(start, start + size).join('/');
+        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(start + size).join('/'); longest = size; break; }
+      }
+      if (path && !paths.includes(path)) paths.push(path);
+    }
+  };
+  return { root, paths, locate };
+}
+
+export function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    // Each failing test reports its own traceback. The first one that names a frame is the one located.
+    const sections = text.slice(0, 60_000).split(/\n(?=test at |Traceback \(most recent call last\):)/);
+    const reported = sections.find(section => /File\s+"[^"\n]+",\s+line\s+\d{1,7}/.test(section)) ?? '';
+    const frames = [...reported.matchAll(/File\s+"([^"\n]+)",\s+line\s+(\d{1,7})/g)];
+    // A frame of a library outside the task directory is not a file of this workspace.
+    const task = root.replace(/\/$/, '') + '/';
+    const inTask = frames.filter(frame => !root || !frame[1]!.startsWith('/') || frame[1]!.startsWith(task));
+    for (const frame of (inTask.length ? inTask : frames).reverse()) locate(frame[1] + ':' + frame[2]);
+    locate(text.slice(0, 30_000));
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
+/** Every file of the workspace the failed check reports, in the order its output names them: a frame
+ * of the traceback of any failing test, not only of the first, and every position a test runner
+ * reports. The repair of one failing test runs through the files the others name. */
+export function failureReportedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    const task = root.replace(/\/$/, '') + '/';
+    // A frame of a library outside the task directory is not a file of this workspace.
+    for (const [, file] of text.slice(0, 60_000).matchAll(/File\s+"([^"\n]+)",\s+line\s+\d{1,7}/g))
+      if (!root || !file!.startsWith('/') || file!.startsWith(task)) locate(file + ':0');
+    locate(text.slice(0, 30_000));
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
+/** How closely a file relates to a failed check: 0 the source it locates, 1 a file it reports, 2 a file
+ * the acceptance command names, 3 a module those import, 3.5 the data of the check, 4 other code, 5 other
+ * tables of values. A table that a file of the first four kinds refers to by name is the data of the
+ * check. The pages are what the Run has read of each file, by path. */
+export function supportRelation(located: string[], reported: string[], command: string | null, pages: Map<string, string>): (path: string) => number {
+  const bare = (path: string) => path.replace(/^\.\//, '');
+  located = located.map(bare); reported = reported.map(bare);
+  // The words of the acceptance command that are file names, such as the test it runs.
+  const named = (command ?? '').split(/[\s'"`;&|<>()$]+/).map(bare).filter(token => token.includes('.'));
+  // The modules the files the failure points at import are what a repair of them runs through.
+  const stems = new Set<string>();
+  for (const path of reported.length ? reported : located) for (const stem of importedStems(pages.get(path) ?? '')) stems.add(stem);
+  const table = /\.(?:jsonl?|csv|tsv)$/i, base = (path: string) => bare(path).split('/').pop()!.toLowerCase();
+  const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  const code = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2
+    : stems.has(stem(path)) ? 3 : table.test(path) ? 5 : 4;
+  const data = new Set<string>();
+  for (const [path, content] of pages) if (code(path) < 4)
+    for (const match of content.matchAll(/[A-Za-z0-9_./-]+\.(?:jsonl?|csv|tsv)\b/gi)) data.add(match[0].split('/').pop()!.toLowerCase());
+  return path => code(path) === 5 && data.has(base(path)) ? 3.5 : code(path);
+}
+
 export function deadlineAcceptanceReason(snapshot: RunSnapshot): string | null {
   const handoff = snapshot.context.deadlineAcceptance;
   return handoff && typeof handoff === 'object' && !Array.isArray(handoff)

@@ -22,13 +22,14 @@ import { browserTaskMessages } from './task-policy.mjs';
 import { normalizeToolIdentities, projectSessionHistory } from './history.mjs';
 import { prepareSourceReadQuote, sourceReadBudgetFor, SOURCE_READ_POLICY } from './source-read-budget.mjs';
 import { quoteArtifactRequestCapacity, quoteSingleArtifactReadAdmission, selectArtifactRequestResults } from './artifact-request-capacity.mjs';
-import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, workspaceRepairTarget } from './verification.mjs';
-import { acceptanceReceiptToReuse, acceptanceReuseCommand, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
+import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, workspaceAcceptanceCommand, shouldReviewReasoningRepair, reduceVerification, sealCandidate, candidateWorkspaceContinuity, deadlineAcceptanceReason, handoffToDeadlineAcceptance, observeAcceptanceTiming, observeAcceptanceTimeout, workspaceRepairTarget } from './verification.mjs';
+import { acceptanceReceiptToReuse, acceptanceReuseCommand, boundedAcceptanceRun, sameAcceptanceWorkspace } from './acceptance-receipt-reuse.mjs';
 import { redactDiagnosticText } from './error-presentation.mjs';
 import { modelRoutingEvidence, routingTakeoverEvidence, verificationRoutingEvidence } from './execution-routing-evidence.mjs';
 import { currentPendingRepairAdvice, MAX_ADVISOR_FIRST_ADVICE_MS, routingAdvisorChecks, routingAdvisorHasStalled, routingAdvisorInferenceStalled, routingAdvisorSubject, routingConsultationEvidence } from './execution-routing-advisor.mjs';
 import type { RoutingAdvisorEvidence, RoutingAdvisorPort } from './execution-routing-advisor.mjs';
-import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
+import { abortRoutingCompaction, admitRoutingLimits, canRouteTakeover, completedRoutingHandoff, grantRoutingRepair, hasRoutingDeliveryTime, requestCutoffReturn,
+  actionWindowNotePending, retryAfterActionWindow, routingActionWindowNote, routingCutReasoning, boundedInputCount, returningWithinRun, routingConfiguration, routingHandoffNote, routingRateLimit, routingTakeoverIncident, takeoverFirstActionMs, takeoverReceiptKeys } from './execution-routing-takeover.mjs';
 import type { RoutingTakeoverPort } from './execution-routing-takeover.mjs';
 import { returnToolErrorRecovery } from './tool-error-recovery.mjs';
 import { workspaceObservationSubject } from './workspace-subject.mjs';
@@ -1029,6 +1030,8 @@ export class NativeKernel {
     const key = runKey(snapshot.scope, snapshot.runId);
     const interruptibleModel = guidanceCanInterruptModel(snapshot, configuration, intent);
     let modelStreaming = false, immediateGuidanceAccepted = false;
+    // The reasoning of a response the host may end at the time for a first action, to hand back to the model.
+    let cutReasoning = '';
     const interruptForGuidance = () => {
       if (modelStreaming && immediateGuidanceAccepted && !effectSignal.aborted)
         abort.abort(new NativeError('model_interrupted_for_guidance'));
@@ -1044,6 +1047,7 @@ export class NativeKernel {
       const operation = this.dispatch(context, snapshot, configuration, intent, event => {
         if (!receiving || effectSignal.aborted) return;
         renewActivity(event);
+        if (firstActionMs !== undefined && event.kind === 'thinking' && typeof event.text === 'string') cutReasoning += event.text;
         // Liveness has no transcript, display, or execution authority.
         if (!effectSignal.aborted && event.kind !== 'activity') {
           capture?.emit(event);
@@ -1267,6 +1271,7 @@ export class NativeKernel {
             changes.context = context;
           }
           observeAcceptanceTiming(snapshot, configuration, changes, calls, results, this.monotonicNow() - started, this.digest);
+          observeAcceptanceTimeout(snapshot, configuration, changes, calls, results);
           for (const [index, result] of results.entries()) if (result.browserIsolation
             && configuration.tools.find(tool => tool.name === calls[index]!.name)?.recoveryPolicy === 'ephemeral-browser/v1') {
             facts.push({ kind: 'browser.isolated', payload: { operationKey: intent.operationKey, callId: calls[index]!.callId,
@@ -1402,6 +1407,7 @@ export class NativeKernel {
             }
             facts.push({ kind: 'context.planned', payload: { action: result.action, reason: result.reason,
               admission: result.admission as unknown as ObjectValue | null, compactions: result.state.compactions,
+              ...(result.retirement ? { retirement: objectValue(result.retirement) } : {}),
               ...(raw.contributions ? { contributions: objectValue(raw.contributions) } : {}) } });
             if (snapshot.executionRoutingTakeover?.pending && result.action !== 'compact') {
               const admitted = completedRoutingHandoff(snapshot, result, this.digest);
@@ -1418,7 +1424,10 @@ export class NativeKernel {
                 // handoff note at the tail. Existing effects remain in this Run.
                 changes.messages = [...snapshot.messages, routingHandoffNote(snapshot.executionRoutingEvidence?.boundary ?? 'new turn',
                   { workspaceRevision: snapshot.workspaceRevision, modifiedPaths: snapshot.workspaceModifiedPaths,
-                    returning: pending.returnToDefault === true })];
+                    returning: pending.returnToDefault === true,
+                    // The allowance of the takeover model, so that it keeps requests to repair after a failed check.
+                    ...(pending.returnToDefault === true || !admitted.active?.limits ? {} : {
+                      modelCalls: admitted.active.limits.maxModelCalls + (admitted.active.limits.maxRepairModelCalls ?? 0) }) })];
                 changes.preparedContext = null;
                 const path = configuration.hostVerification?.workspaceScopePath;
                 const retainedSource = path && retainedTakeoverSource(snapshot, result.messages, path, this.digest);
@@ -1573,12 +1582,26 @@ export class NativeKernel {
       } else if (code === 'routing_first_action_unavailable' && firstActionMs !== undefined && takeover && routing
         && abort.signal.aborted && error === abort.signal.reason && !signal.aborted) {
         raw = { code }; status = 'failed';
-        changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
-          continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
-          executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
-        facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
-          remainingMs: Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started))),
-          previousModelId: routing.modelId } });
+        // Nothing of the response was kept. While a request of the takeover remains and the time
+        // left holds a second window beside the time the original model needs after a return, the
+        // takeover model is asked once more for the action itself.
+        const remainingMs = Math.floor(Math.max(0, wallRemaining - (this.monotonicNow() - started)));
+        const again = retryAfterActionWindow(snapshot, configuration, remainingMs);
+        if (again) {
+          // The reasoning the ended response wrote is the model's own head start on the change it is asked for.
+          const kept = routingCutReasoning(cutReasoning);
+          changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+            diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+            executionRoutingTakeover: again,
+            messages: [...snapshot.messages, ...(kept ? [kept] : []), routingActionWindowNote(!!kept)] };
+          facts.push({ kind: 'routing.action_window_retry', payload: { remainingMs, previousModelId: routing.modelId } });
+        } else {
+          changes = { pendingIntent: null, preparedContext: null, phase: 'preparing_context',
+            continuations: 1, reasoningStallRetry: true, diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true },
+            executionRoutingTakeover: { ...takeover, returnRequested: true, cutoffReturnAttempted: true } };
+          facts.push({ kind: 'routing.return_requested', payload: { reason: 'first_action_window_exhausted',
+            remainingMs, previousModelId: routing.modelId } });
+        }
       } else if (code === 'routing_summary_time_unavailable' && intent.kind === 'model') {
         raw = { code }; status = 'failed';
         changes = { ...abortRoutingCompaction(snapshot), diagnostics: { ...snapshot.diagnostics, providerUsageIncomplete: true } };
@@ -1901,16 +1924,20 @@ export class NativeKernel {
       && !review && !intent.payload.finalizationOnly
       && beforeCall.context.reasoningOffGoalRevision === beforeCall.goalRevision
       && !beforeCall.planMode?.active && workspaceAcceptanceCommand(beforeCall, configuration) !== null;
-    const toolChoice = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined
+    const taskRequest = !review && !intent.payload.finalizationOnly && intent.payload.purpose === undefined;
+    const toolChoice = taskRequest
       ? balancedRepairToolChoice(beforeCall, configuration, tools) ?? verifiedCutoffRepairToolChoice(beforeCall, configuration, tools)
       : undefined;
+    // The request that follows the note of an exhausted action window is the model's last chance to
+    // act before a handback: on an endpoint that honours the choice, it ends in a tool call.
+    const windowAction = taskRequest && actionWindowNotePending(beforeCall);
     const automaticRepair = !review && !intent.payload.finalizationOnly
       && beforeCall.context.automaticRepairToolChoiceAt === beforeCall.usage.modelCalls;
     return { ...context, profile, ...(reasoningActionRecovery ? { reasoningActionRecovery: true as const } : {}),
       ...(reasoningActionRecovery && firstCutoffRetry || cutoffPhase ? { reasoningCutoffRetry: true as const } : {}),
       ...(reasoningActionRecovery && firstAdvisedRepair ? { advisedRepairRetry: true as const } : {}),
       ...(!review && !intent.payload.finalizationOnly && scopedActionRetry(beforeCall, configuration, tools) ? { scopedActionRetry: true as const } : {}),
-      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired ? { toolChoice: 'required' as const } : {}),
+      ...(automaticRepair ? {} : toolChoice ? { toolChoice } : actionRequired || windowAction ? { toolChoice: 'required' as const } : {}),
       ...(review ? { purpose: 'delivery_review' as const } : {}),
       ...(!review && snapshot.usage.toolCalls === 0 ? { beforeFirstTool: true as const } : {}),
       messages: intent.payload.purpose === 'initial_plan' ? initialPlanMessages(snapshot, configuration, messages) : messages,
@@ -1975,7 +2002,7 @@ export class NativeKernel {
           invariant(admission && admission.toolsDigest === this.digest(modelToolCatalog(beforeCall, configuration, this.policies))
             && admission.tokenizerDigest === configuration.contextPolicy.tokenizerDigest
             && admission.maxOutputTokens > 0
-            && admission.countedInputTokens <= (snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity)
+            && boundedInputCount(snapshot, admission.countedInputTokens) <= (snapshot.executionRoutingTakeover?.active?.limits?.maxInputTokens ?? Infinity)
             && admission.maxOutputTokens === fitContextOutputTokens(configuration, admission.countedInputTokens)
             && admission.countedInputTokens + admission.maxOutputTokens <= configuration.profile.contextWindow, 'context_admission_invalid');
         }
@@ -2054,6 +2081,9 @@ export class NativeKernel {
               if (current && sameAcceptanceWorkspace(current, reuse)) return reuse;
             }
           }
+          // A run of the declared check by the model itself lasts no longer than the host's own run of it.
+          const bounded = calls.length === 1 ? boundedAcceptanceRun(snapshot, configuration, definition, call, this.digest)
+            : { call, timeout: null as number | null };
           const sourceReadBudget = sourceReadBudgetFor(snapshot, configuration, call, this.digest);
           if (configuration.sourceReadPolicy === SOURCE_READ_POLICY && (definition.sourceObservationPolicy || call.name === 'ArtifactRead')
             && !sourceReadBudget) return { status: 'error' as const, content: { code: call.name === 'ArtifactRead'
@@ -2087,7 +2117,7 @@ export class NativeKernel {
               ...(configuration.artifactPolicy === RUNTIME_ARTIFACT_POLICY ? { resultGovernance: RUNTIME_ARTIFACT_POLICY } : {}),
               ...(sourceReadBudget ? { sourceReadBudget } : {}),
               operationKey: calls.length > 1 ? `${context.operationKey}:call:${calls.indexOf(call) + 1}` : context.operationKey,
-              call: copy(call), definition: copy(definition), budget: admittedToolBudget(snapshot, configuration, calls.length),
+              call: copy(bounded.call), definition: copy(definition), budget: admittedToolBudget(snapshot, configuration, calls.length),
               interaction: intent.payload.interaction as ObjectValue | null };
             const execute = async (): Promise<ToolResult> => {
               if (this.policies.forRun(configuration).planning.activePlanMode(snapshot, configuration) && this.policies.forRun(configuration).planning.isPlanChildCall(configuration, call, definition)
@@ -2112,7 +2142,13 @@ export class NativeKernel {
             };
             const result = await execute();
             toolSignal.throwIfAborted();
-            return ownerExecution ? result : await governArtifactResult(request, definition, result, configuration, this.ports.artifacts);
+            // The model is told when the host shortened the time it asked for.
+            const shown: ToolResult = bounded.timeout !== null && result.status === 'ok' && result.content
+              && typeof result.content === 'object' && !Array.isArray(result.content)
+              ? { ...result, content: { ...result.content, instruction: String((result.content as Record<string, unknown>).instruction ?? '')
+                + ` The host ran this declared check with at most ${bounded.timeout} seconds, the time it allows its own run of it.` } }
+              : result;
+            return ownerExecution ? shown : await governArtifactResult(request, definition, shown, configuration, this.ports.artifacts);
           } });
           // Projection/archiving is outside the tool's I/O deadline. The
           // enclosing effect still enforces cancellation, wall budget and

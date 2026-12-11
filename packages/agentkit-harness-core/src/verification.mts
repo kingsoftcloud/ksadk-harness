@@ -93,6 +93,139 @@ export function workspaceAcceptanceCommand(snapshot: RunSnapshot, config: RunCon
   return declared.single ? declared.command : null;
 }
 
+/** The names a source file imports its modules by: the last part of a Python module path, or the
+ * name of a relative file a JavaScript source requires or imports. */
+export function importedStems(content: string): string[] {
+  const stems = new Set<string>();
+  for (const match of content.matchAll(/^\s*(?:from\s+[\w.]+\s+import\s+[\w.,\s*]+|import\s+[\w.,\s]+)/gm))
+    for (const name of match[0].match(/[\w.]+/g) ?? []) { const last = name.split('.').filter(Boolean).at(-1); if (last && last !== 'import' && last !== 'from') stems.add(last); }
+  for (const match of content.matchAll(/(?:require\(\s*|from\s+)['"](\.[./][^'"]+)['"]/g)) {
+    const last = match[1]!.split('/').filter(Boolean).at(-1); if (last) stems.add(last.replace(/\.[A-Za-z0-9]{1,6}$/, ''));
+  }
+  return [...stems];
+}
+
+/** Workspace files that the output of the failed check locates. A JavaScript stack names them as
+ * `path:line`, a Python traceback as `File "<path>", line <n>`. The frames of a traceback come
+ * first, the failing line before its callers. A path below the task directory is reduced to its
+ * workspace-relative part. Frames of libraries elsewhere are left out when the traceback also
+ * names a file of the task. */
+export function positionLocator(config: RunConfiguration) {
+  const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
+  const paths: string[] = [];
+  const locate = (text: string) => {
+    for (const match of text.matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
+      const parts = match[1]!.split('/');
+      let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
+      // The longest run of segments that ends the task directory leaves the exact workspace path. A
+      // receipt preview may cut the start of an absolute path, so the run need not start the path.
+      let longest = 0;
+      for (let size = parts.length - 1; size > 0 && !longest; size--) for (let start = 0; start + size < parts.length; start++) {
+        const head = parts.slice(start, start + size).join('/');
+        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(start + size).join('/'); longest = size; break; }
+      }
+      if (path && !paths.includes(path)) paths.push(path);
+    }
+  };
+  return { root, paths, locate };
+}
+
+export function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    // Each failing test reports its own traceback. The first one that names a frame is the one located.
+    const sections = text.slice(0, 60_000).split(/\n(?=test at |Traceback \(most recent call last\):)/);
+    const reported = sections.find(section => /File\s+"[^"\n]+",\s+line\s+\d{1,7}/.test(section)) ?? '';
+    const frames = [...reported.matchAll(/File\s+"([^"\n]+)",\s+line\s+(\d{1,7})/g)];
+    // A frame of a library outside the task directory is not a file of this workspace.
+    const task = root.replace(/\/$/, '') + '/';
+    const inTask = frames.filter(frame => !root || !frame[1]!.startsWith('/') || frame[1]!.startsWith(task));
+    for (const frame of (inTask.length ? inTask : frames).reverse()) locate(frame[1] + ':' + frame[2]);
+    locate(text.slice(0, 30_000));
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
+/** Every file of the workspace the failed check reports, in the order its output names them: a frame
+ * of the traceback of any failing test, not only of the first, and every position a test runner
+ * reports. The repair of one failing test runs through the files the others name. */
+export function failureReportedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const { root, paths, locate } = positionLocator(config);
+  const add = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    const task = root.replace(/\/$/, '') + '/';
+    // A frame of a library outside the task directory is not a file of this workspace.
+    for (const [, file] of text.slice(0, 60_000).matchAll(/File\s+"([^"\n]+)",\s+line\s+\d{1,7}/g))
+      if (!root || !file!.startsWith('/') || file!.startsWith(task)) locate(file + ':0');
+    locate(text.slice(0, 30_000));
+  };
+  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
+  // The output the host read past the end of a receipt preview.
+  for (const message of snapshot.messages) {
+    if (message.role !== 'tool' || message.history || message.toolOutcome && message.toolOutcome !== 'ok'
+      || !String(message.callId).startsWith('takeover-failure-output-')) continue;
+    try { const raw = JSON.parse(message.content); add(raw?.status === 'ok' ? raw.content?.stdout : raw?.stdout); } catch { /* Not a command output. */ }
+  }
+  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    try {
+      const receipt = JSON.parse(message.content);
+      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
+    } catch { /* A receipt that is not JSON carries no location. */ }
+  }
+  return paths;
+}
+
+/** How closely a file relates to a failed check: 0 the source it locates, 1 a file it reports, 2 a file
+ * the acceptance command names, 2.5 a module that imports one of those, 3 a module those import, 3.5 the
+ * data of the check, 4 other code, 5 other tables of values. A table that a file of the first four kinds refers to by name is the data of the
+ * check. The pages are what the Run has read of each file, by path. The modules come from the files the
+ * failure names, or from the files named for it: the file under repair is one of them when the output
+ * of the check names only its test. */
+export function supportRelation(located: string[], reported: string[], command: string | null, pages: Map<string, string>,
+  importers: string[] = reported.length ? reported : located): (path: string) => number {
+  const bare = (path: string) => path.replace(/^\.\//, '');
+  located = located.map(bare); reported = reported.map(bare);
+  // The words of the acceptance command that are file names, such as the test it runs.
+  const named = (command ?? '').split(/[\s'"`;&|<>()$]+/).map(bare).filter(token => token.includes('.'));
+  // The modules the files the failure points at import are what a repair of them runs through.
+  const stems = new Set<string>();
+  for (const path of importers) for (const stem of importedStems(pages.get(bare(path)) ?? '')) stems.add(stem);
+  const table = /\.(?:jsonl?|csv|tsv)$/i, base = (path: string) => bare(path).split('/').pop()!.toLowerCase();
+  const stem = (path: string) => path.split('/').at(-1)!.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  // The modules through which a check reaches those files: the entry point of the task imports the file
+  // under repair, as the bridge of the parser checkpoint imports its solution. Ranked with the other
+  // code the Run had read, it was left out of the first request, and the takeover models read it in
+  // their first request in ten of twelve recorded rounds.
+  const under = new Set(importers.map(path => stem(bare(path)))), entry = new Set<string>();
+  for (const [path, content] of pages) if (importedStems(content).some(item => under.has(item))) entry.add(bare(path));
+  const code = (path: string) => located.includes(bare(path)) ? 0 : reported.includes(bare(path)) ? 1 : named.includes(bare(path)) ? 2
+    : stems.has(stem(path)) ? 3 : entry.has(bare(path)) ? 2.5 : table.test(path) ? 5 : 4;
+  const data = new Set<string>();
+  for (const [path, content] of pages) if (code(path) < 4)
+    for (const match of content.matchAll(/[A-Za-z0-9_./-]+\.(?:jsonl?|csv|tsv)\b/gi)) data.add(match[0].split('/').pop()!.toLowerCase());
+  return path => code(path) === 5 && data.has(base(path)) ? 3.5 : code(path);
+}
+
 export function deadlineAcceptanceReason(snapshot: RunSnapshot): string | null {
   const handoff = snapshot.context.deadlineAcceptance;
   return handoff && typeof handoff === 'object' && !Array.isArray(handoff)
@@ -141,6 +274,51 @@ export function observeAcceptanceTiming(snapshot: RunSnapshot, config: RunConfig
     maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs) } };
 }
 
+/** The seconds a run of the declared check is allowed: twice the longest settled run beside the time kept
+ * for delivery, once two revisions of the Run have been compared. */
+export function acceptanceCommandTimeout(snapshot: RunSnapshot, config: RunConfiguration, command: string,
+  digest: (value: unknown) => string): number | null {
+  const reserve = config.limits.finalizationReserveWallMs;
+  if (config.limits.maxWallMs === null || reserve <= 0) return null;
+  const timing = acceptanceTiming(snapshot, digest(command));
+  if (!timing || timing.comparableRevisions < 2) return null;
+  return Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
+}
+
+/** A run of the declared check that did not end in the time the host allows for it. The content it ran
+ * on keeps that result while the workspace stays as it is: a bounded takeover is not given that time
+ * again for the same content. On the parser checkpoint a change of the takeover model kept the check
+ * from ending: the host ran the check on the same content again at the final answer, waited as long as
+ * before, and the Run ended with the time of a repair spent on waiting. The mark leaves with the next
+ * change of the workspace or with a run of the check that ends. Only a bounded takeover is marked: a Run
+ * that goes on without one runs the check on that content again, as it did before. */
+export function observeAcceptanceTimeout(snapshot: RunSnapshot, config: RunConfiguration, changes: Partial<RunSnapshot>,
+  calls: ToolCall[], results: ToolResult[]): void {
+  if (snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId) return;
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || !workspaceReceiptDeliveryRequested(snapshot, config)) return;
+  const call = calls[0], result = results[0], observation = result?.workspaceChangeObservation;
+  const content = result?.content && typeof result.content === 'object' && !Array.isArray(result.content) ? result.content : null;
+  const acceptance = calls.length === 1 && !!call && call.name === 'run_command' && call.arguments.command === command && result?.status === 'ok'
+    && !!content && content.command === command && observation?.status === 'captured';
+  const timedOut = acceptance && !!call && content.status === 'timed_out' && typeof observation.revision === 'string';
+  if (results.some(item => item.workspaceChangedPaths?.length) || acceptance && !timedOut) {
+    if (snapshot.context.workspaceAcceptanceTimeout === undefined) return;
+    const { workspaceAcceptanceTimeout: _mark, ...context } = changes.context ?? snapshot.context;
+    changes.context = context;
+  } else if (timedOut && call) {
+    changes.context = { ...(changes.context ?? snapshot.context), workspaceAcceptanceTimeout: { goalRevision: snapshot.goalRevision,
+      command, callId: call.callId, revision: observation.revision as string, seconds: content.process_timeout_seconds ?? null } };
+  }
+}
+
+export function acceptanceTimedOut(snapshot: RunSnapshot, config: RunConfiguration): { callId: string; seconds: unknown } | undefined {
+  const mark = snapshot.context.workspaceAcceptanceTimeout, command = workspaceAcceptanceCommand(snapshot, config);
+  if (!command || !mark || typeof mark !== 'object' || Array.isArray(mark) || mark.goalRevision !== snapshot.goalRevision
+    || mark.command !== command || typeof mark.callId !== 'string') return undefined;
+  return { callId: mark.callId, seconds: mark.seconds };
+}
+
 /** The declared command to run for a revision whose required check has no receipt. A report
  * left by a repeated final answer already names the current revision, so that command can
  * be run before any checkpoint of the revision exists. */
@@ -151,6 +329,9 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
   if (!command || !report || report.contractRevision !== config.contract.revision || report.workspaceDependency !== 'required'
     || !snapshot.workspaceRevision || report.workspaceRevision !== snapshot.workspaceRevision
     || !repeatedFinalAnswer && snapshot.workspaceDirtySinceCheckpoint
+    // The check did not end on this content in the time the host allows for a run of it. A bounded
+    // takeover repairs instead of waiting for the same result once more.
+    || snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId && !!acceptanceTimedOut(snapshot, config)
     || !report.checks.some(check => check.status === 'not_run' && check.repairable && check.verifierId === workspaceCommandVerifier
       && check.evidenceRefs?.length)
     || !tool
@@ -159,12 +340,10 @@ export function pendingAcceptanceTool(snapshot: RunSnapshot, config: RunConfigur
   if (snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
   const acceptance = { callId, name: 'run_command', arguments: { command } };
   const reserve = config.limits.finalizationReserveWallMs;
-  if (config.limits.maxWallMs === null || reserve <= 0 || tool.workspaceChangePolicy !== 'observed-command/v1') return acceptance;
-  const timing = acceptanceTiming(snapshot, digest(command));
-  if (!timing || timing.comparableRevisions < 2) return acceptance;
+  const timeout = acceptanceCommandTimeout(snapshot, config, command, digest);
   // Keep room for the supervisor to settle the process and for the model to use the failed receipt.
-  const timeout = Math.ceil(Math.max(2 * timing.maxElapsedMs, reserve) / 1000);
-  if (config.limits.maxWallMs - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
+  if (timeout === null || tool.workspaceChangePolicy !== 'observed-command/v1'
+    || config.limits.maxWallMs! - snapshot.activeElapsedMs <= timeout * 1000 + reserve) return acceptance;
   const bounded = { ...acceptance, arguments: { command, timeout } };
   return toolInputRejection(tool, bounded) ? acceptance : bounded;
 }
@@ -338,9 +517,18 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
   if (verified) delete context.reasoningRepairGoalRevision;
   if (verified && reasoningPhasePassed(snapshot)) delete context.reasoningOffGoalRevision;
   const checkpoint = { ...snapshot, checkpointWorkspaceRevision: snapshot.workspaceRevision };
+  // What the instruction says of the host holds for a bounded takeover only: outside one the host runs
+  // the check on that content again, and the model keeps the instruction it had.
+  const timedOut = config && snapshot.executionRoutingTakeover?.active?.budgetRunId === snapshot.runId
+    ? acceptanceTimedOut(checkpoint, config) : undefined;
   const repairInstruction = config && shouldReviewReasoningRepair(checkpoint, config, config.tools)
     ? 'Two successive repairs still failed the required check. Use the recorded failure and source to reconsider the implementation, then make one focused correction. Keep the declared edit scope. Do not rerun the failing command against the same revision. The host verifies the next workspace revision.'
     : 'The required check failed on the current workspace. Take one concrete action to repair the reported failure in the next tool call. Reuse exact source already read; read again only if necessary. Do not rerun the failing command against the same revision. The host verifies the next workspace revision before delivery.';
+  // A check that did not end may be reported by the verifier as not observed, which reads to a model
+  // like a missing record. The cause is the content of the revision, and the repair is the model's to
+  // make. Where the verifier reports the check as failed, its own repair instruction stands.
+  const timedOutInstruction = 'The declared check did not end within the ' + String(timedOut?.seconds)
+    + ' seconds the host allows for a run of it on the current workspace revision. A revision on which the check does not end cannot be delivered, and the host does not run the check again on the same content. Change the source so that the check ends, in the next tool call; the host checks the next workspace revision.';
   return { phase: 'preparing_context', candidate: null, preparedContext: null, outcome: null, reason: null,
     ...(verified && (snapshot.context.reasoningRepairGoalRevision !== undefined
       || snapshot.context.reasoningOffGoalRevision !== undefined) ? { context } : {}),
@@ -350,7 +538,9 @@ export function finishCheckpoint(snapshot: RunSnapshot, config?: RunConfiguratio
     messages: checks.length ? [...snapshot.messages, { role: 'user', kind: 'verification_observation', content: canonical({
       instruction: verified
         ? 'The host has verified all required acceptance checks for the current workspace revision. Reuse this evidence. If the requested work is complete, deliver the final answer now. Only use tools for work or checks the user still needs.'
-        : config && workspaceReceiptRepairPending(checkpoint, config)
+        : timedOut && snapshot.verification.status === 'unverified' && !config?.childOwnerBinding
+          ? timedOutInstruction
+          : config && workspaceReceiptRepairPending(checkpoint, config)
           ? repairInstruction
           : 'Repair observed failures and complete remaining acceptance checks before final delivery. Blocked checks were not verified; inspect their reported cause before treating them as passed.',
       ...(verified ? { passed: required.map(item => item.id) } : {}),

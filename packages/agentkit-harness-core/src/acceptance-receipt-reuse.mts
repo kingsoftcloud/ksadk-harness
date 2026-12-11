@@ -1,5 +1,6 @@
-import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolResult, WorkspaceObservation } from './contracts.mjs';
-import { workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import type { RunConfiguration, RunSnapshot, StoredRun, ToolCall, ToolDefinition, ToolResult, WorkspaceObservation } from './contracts.mjs';
+import { acceptanceCommandTimeout, workspaceAcceptanceCallId, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested } from './verification.mjs';
+import { toolInputRejection } from './tool-input.mjs';
 import { WORKSPACE_CHANGE_CONTRACT } from './workspace-change.mjs';
 
 function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration, command: string) {
@@ -10,6 +11,23 @@ function rootAcceptanceArguments(call: ToolCall, configuration: RunConfiguration
   if (cwd !== undefined && cwd !== '.' && !(typeof cwd === 'string' && cwd === environment?.workspaceRoot
     && cwd === environment.commandCwd && environment.commandBackend === 'local_process')) return null;
   return { timeout: call.arguments.timeout };
+}
+
+/** The declared check that the model runs itself is given the time the host allows its own run of it, and
+ * no more. The port ends the process at that time and the Run goes on to the model and to the next check.
+ * On the parser checkpoint a takeover model asked for fifteen minutes for a check that hung on its own
+ * change: the command ran up to the wall limit of the Run, which then ended without a result of the check.
+ * Only a bounded takeover is given that time. A Run that goes on without one keeps the time the model asked for. */
+export function boundedAcceptanceRun(snapshot: RunSnapshot, config: RunConfiguration, tool: ToolDefinition, call: ToolCall,
+  digest: (value: unknown) => string): { call: ToolCall; timeout: number | null } {
+  if (snapshot.executionRoutingTakeover?.active?.budgetRunId !== snapshot.runId) return { call, timeout: null };
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const args = command ? rootAcceptanceArguments(call, config, command) : null;
+  const timeout = command && args ? acceptanceCommandTimeout(snapshot, config, command, digest) : null;
+  if (!args || timeout === null || tool.workspaceChangePolicy !== 'observed-command/v1'
+    || typeof args.timeout === 'number' && args.timeout <= timeout) return { call, timeout: null };
+  const bounded = { ...call, arguments: { ...call.arguments, timeout } };
+  return toolInputRejection(tool, bounded) ? { call, timeout: null } : { call: bounded, timeout };
 }
 
 function acceptanceReceiptStatus(config: RunConfiguration, report: RunSnapshot['verification']) {
@@ -54,11 +72,20 @@ function precedingAcceptanceIds(snapshot: RunSnapshot, config: RunConfiguration,
   }
 }
 
+/** The workspace is on a revision this Run may have checked before. A file changed back to an
+ * earlier content puts it there; whether a receipt of that revision exists is read from the record. */
+function earlierRevisionPossible(snapshot: RunSnapshot, config: RunConfiguration): boolean {
+  return config.outputRecoveryPolicy === 'response-boundary/v9' && !snapshot.planMode?.active
+    && snapshot.workspaceObservationStatus === 'captured' && !!snapshot.workspaceRevision
+    && !snapshot.pendingGuidanceIds?.length && !snapshot.queuedGuidance.length
+    && workspaceReceiptDeliveryRequested(snapshot, config);
+}
+
 export function acceptanceReuseCommand(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall): string | null {
   const command = workspaceAcceptanceCommand(snapshot, config);
   if (!command || !rootAcceptanceArguments(call, config, command)) return null;
   return verifierConfirmsAcceptance(snapshot, config) || precedingAcceptanceIds(snapshot, config, call, command)
-    ? command : null;
+    || earlierRevisionPossible(snapshot, config) ? command : null;
 }
 
 /** Resolve committed evidence from the current verifier or preceding identical calls
@@ -70,14 +97,17 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
   if (!args || workspaceAcceptanceCommand(snapshot, configuration) !== command) return;
   const previousInBatch = precedingAcceptanceIds(snapshot, configuration, call, command);
   const verifierAllowsReuse = verifierConfirmsAcceptance(snapshot, configuration);
-  if (!previousInBatch && !verifierAllowsReuse) return;
+  // A receipt of the revision the workspace is on now, from whatever came before: the same command
+  // on the same content has the same result.
+  const earlierRevision = earlierRevisionPossible(snapshot, configuration);
+  if (!previousInBatch && !verifierAllowsReuse && !earlierRevision) return;
   const required = configuration.contract.acceptance.find(item => item.required);
   const report = snapshot.verification;
   const status = acceptanceReceiptStatus(configuration, report);
   const check = verifierAllowsReuse ? report?.checks.find(item => item.id === required?.id && item.verifierId === required?.verifierRef
     && item.verifierVersion === required?.verifierVersion && item.verificationMethod === 'deterministic'
     && item.status === status) : undefined;
-  if (!check && !previousInBatch) return;
+  if (!check && !previousInBatch && !earlierRevision) return;
   const cited = new Set(check?.evidenceRefs);
   const initialCommandId = configuration.hostVerification?.executorInitialEvidence === 'declared-scope/v1'
     && snapshot.context.executorInitialRead === snapshot.workspaceRevision && args.timeout == null
@@ -88,18 +118,24 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
     if (intent.kind === 'tool' && calls?.length === 1 && calls[0] && previousInBatch.has(calls[0].callId))
       batchOperations.add(intent.operationKey);
   }
+  // A failure that settled on the content the workspace is on now is the same result whatever time
+  // that run was given. On the parser checkpoint the original model, back at its task, undid its last
+  // change; the host ran the declared check again on content that had a settled result because the
+  // recorded run and its own run were not given the same time.
+  const settledFailure = earlierRevision && !verifierAllowsReuse;
   for (const event of record.events) {
-    if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId) continue;
+    if (event.kind !== 'effect.settled' || event.turnId !== snapshot.turnId && !earlierRevision) continue;
     const operationKey = event.payload.operationKey;
     const citedByVerifier = cited.has(event.eventId);
     const batchEvidence = typeof operationKey === 'string' && batchOperations.has(operationKey);
-    if (!citedByVerifier && !batchEvidence) continue;
+    if (!citedByVerifier && !batchEvidence && !earlierRevision) continue;
     const original = record.intents.find(intent => intent.operationKey === operationKey && intent.kind === 'tool');
     const calls = original?.payload.calls as ToolCall[] | undefined;
     const previous = calls?.length === 1 ? calls[0] : undefined;
     const previousArgs = previous && rootAcceptanceArguments(previous, configuration, command);
+    const sameTime = previousArgs?.timeout === args.timeout;
     if (!previous || !previousArgs || previous.callId === call.callId
-      || previousArgs.timeout !== args.timeout && (!citedByVerifier || previous.callId !== initialCommandId)) continue;
+      || !sameTime && !settledFailure && (!citedByVerifier || previous.callId !== initialCommandId)) continue;
     const receipt = record.receipts.find(item => item.operationKey === operationKey && item.status === 'committed');
     const results = receipt?.result.results as ToolResult[] | undefined;
     const result = results?.length === 1 ? results[0] : undefined;
@@ -110,13 +146,14 @@ export function acceptanceReceiptToReuse(record: StoredRun, call: ToolCall, comm
       || content.ok !== true || content.backend !== 'sandbox/local_process' || content.command !== command
       || content.evidence_incomplete !== false || !Number.isSafeInteger(content.exit_code)
       || (content.exit_code === 0 ? content.status !== 'completed' : content.status !== 'failed')
+      || !sameTime && content.status !== 'failed'
       || citedByVerifier && (status === 'failed') !== (content.exit_code !== 0)
       || typeof content.task_id !== 'string' || !content.task_id) continue;
     return { status: 'ok', workspaceChangedPaths: [], workspaceChangeObservation: observation,
       content: { code: 'workspace_acceptance_receipt_reused', status: 'reused', executed: false, command,
         exit_code: content.exit_code!, original_task_id: content.task_id, original_call_id: previous.callId,
         evidence_event_id: event.eventId, verification_summary: citedByVerifier ? check?.safeSummary ?? '' : '',
-        instruction: !citedByVerifier
+        instruction: batchEvidence
           ? 'This exact check already ran in the current tool batch. Use the recorded result. Required verification still applies.'
           : status === 'blocked'
             ? 'The command succeeded on this revision. Resolve the scope issue in the verification summary before delivering.'

@@ -14,6 +14,7 @@ import { advanceInteractionObservation, browserTaskMessages, browserTaskTools, i
 import { boundWorkspaceReceiptDelivery, canRequestReasoningRepair, checkpointCandidate, commandOnlyFinalText, currentWorkspaceCheckNeedsRepair, deadlineAcceptanceReason, endReasoningPhase, finishCheckpoint, pendingAcceptanceTool, reasoningPhasePassed, routedLeadCommand, verifiedWorkspaceFinalText, workspaceAcceptanceCommand, workspaceReceiptDeliveryRequested, workspaceReceiptRepairPending, workspaceRepairTarget } from './verification.mjs';
 import { effectiveGuidanceResponse } from './guidance.mjs';
 import { rememberCommand } from './background-runtime.mjs';
+import { failureLocatedPaths, failureReportedPaths, supportRelation } from './verification.mjs';
 import { admittedToolBudget, outstandingChildCalls, reduceChildBudget } from './child-budget.mjs';
 import { prepareChildLifecycle, unsettledChildren } from './child-runtime.mjs';
 import { toolResourceUsage, toolUsageIncomplete } from './tool-resource-usage.mjs';
@@ -118,6 +119,14 @@ function recoveryEditPaths(snapshot: RunSnapshot, requiresRejectedRecipient = fa
     || read.workspaceRevision !== snapshot.workspaceRevision || read.modelCalls !== snapshot.usage.modelCalls
     || !Array.isArray(read.callIds) || !read.callIds.length || snapshot.queuedGuidance.length
     || requiresRejectedRecipient && read.afterRejectedRecipient !== true) return [];
+  // A page the host showed at the opening and that still shows the file binds the last request
+  // without being read once more.
+  if (typeof read.shownSource === 'string') {
+    const receipt = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === read.shownSource);
+    const target = toolCallOf(snapshot, read.shownSource)?.arguments?.path;
+    return receipt && (receipt.toolOutcome ?? 'ok') === 'ok' && typeof target === 'string' && namedRepairTarget(snapshot, target)
+      && completeWorkspaceSource(receipt, target) ? [target] : [];
+  }
   const ids = read.callIds;
   // Host reminders, continuity and route handoff frames leave the read bound.
   let end = snapshot.messages.length;
@@ -277,7 +286,24 @@ function planTakeoverSource(snapshot: RunSnapshot, config: RunConfiguration, pol
   const subject = firstRequest ? [snapshot.runId, active.compactionDigest, path]
     : [snapshot.runId, active.compactionDigest, snapshot.goalRevision, snapshot.workspaceRevision, path];
   const callId = (firstRequest ? 'takeover-source-' : 'takeover-repair-source-') + digest(subject).slice(0, 24);
-  if (!firstRequest && (snapshot.context.takeoverRepairSource === callId || recoveryEditPaths(snapshot).includes(path))) return null;
+  if (!firstRequest) {
+    if (snapshot.context.takeoverRepairSource === callId || recoveryEditPaths(snapshot).includes(path)) return null;
+    // The page of the opening still shows an unchanged file. Reading it once more at the last call
+    // would only push what the model read itself out of the bounded request. The page binds the
+    // last request the way that read would.
+    if (openingSourceShows(snapshot, path, digest, config)) {
+      const shown = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+      const page = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === shown);
+      const read = snapshot.context.recoveryRepairRead;
+      // One attempt at each request: a page that does not bind gives way to the read below.
+      const attempted = !!read && typeof read === 'object' && !Array.isArray(read) && typeof read.shownSource === 'string'
+        && read.modelCalls === snapshot.usage.modelCalls;
+      if (page && completeWorkspaceSource(page, path) && !attempted) return transition(snapshot, { preparedContext: null,
+        context: { ...snapshot.context, recoveryRepairRead: { goalRevision: snapshot.goalRevision,
+          workspaceRevision: snapshot.workspaceRevision, modelCalls: snapshot.usage.modelCalls,
+          callIds: [shown], completeSource: true, shownSource: shown } } }, []);
+    }
+  }
   const call = focusedSourceCall(reader, callId, path, firstRequest ? active.limits?.maxInputTokens : 24_000);
   return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
     context: { ...snapshot.context, ...(firstRequest ? { takeoverSourceRead: active.compactionDigest,
@@ -331,6 +357,130 @@ function planTakeoverSourceTail(snapshot: RunSnapshot, config: RunConfiguration,
   [{ kind: 'routing.takeover_source_tail_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
 }
 
+/** Files this Run read whole before the handover, the most related last: the one the failure points at,
+ * the other files its output reports, the ones the acceptance command names, the modules those import,
+ * then the most recently read; a table of values after all of them. The file the takeover repairs is
+ * left out; its page comes from the opening read. */
+function earlierSupportReads(snapshot: RunSnapshot, config: RunConfiguration, exclude: string): { path: string; chars: number }[] {
+  const calls = new Map<string, ToolCall>();
+  for (const message of snapshot.messages) if (message.role === 'assistant')
+    for (const call of message.toolCalls ?? []) calls.set(call.callId, call);
+  const latest = new Map<string, { chars: number; order: number; content?: string }>(), opened = new Map<string, string>();
+  const bare = (path: string) => path.replace(/^\.\//, '');
+  for (const [index, message] of snapshot.messages.entries()) {
+    const call = message.callId ? calls.get(message.callId) : undefined;
+    const path = call?.arguments?.path;
+    if (message.role !== 'tool' || call?.name !== 'read_workspace_file' || typeof path !== 'string') continue;
+    // The source of the failure and the file of the opening are in the journal at the current
+    // revision already; what they import is all the ranking takes from them.
+    if (openingRead(call.callId)) {
+      try { const page: unknown = JSON.parse(message.content); const result = page && typeof page === 'object' && (page as Record<string, unknown>).status === 'ok'
+        ? (page as Record<string, unknown>).content as Record<string, unknown> : page as Record<string, unknown>;
+        // A file the host reads in parts is shown from its first line: the parts follow each other in the
+        // journal, and only their sum says what the file imports.
+        if (result?.ok === true && typeof result.content === 'string') opened.set(bare(path), (opened.get(bare(path)) ?? '') + result.content); } catch { /* Not a page. */ }
+      continue;
+    }
+    if (bare(path) === bare(exclude)) continue;
+    let page: Record<string, unknown> | null = null;
+    try { const raw: unknown = JSON.parse(message.content); page = raw && typeof raw === 'object' && (raw as Record<string, unknown>).status === 'ok'
+      ? (raw as Record<string, unknown>).content as Record<string, unknown> : raw as Record<string, unknown>; } catch { page = null; }
+    const range = page?.read_range as { start?: unknown; end?: unknown } | undefined;
+    // A file last seen cut off, unread or not found is not material the Run verified.
+    if (!page || typeof page !== 'object' || page.ok !== true || typeof page.content !== 'string' || page.partial !== false
+      || page.truncated !== false || range?.start !== 1 || range.end !== page.total_lines || (message.toolOutcome ?? 'ok') !== 'ok') {
+      latest.delete(path);
+      continue;
+    }
+    // The host reads the file again without line numbers. The page the source model saw may show
+    // them: by its length the table of values of the parser checkpoint was above half the share and
+    // was left out of the first request, although the host's own page of it fits.
+    const plain = typeof page.size === 'number' && Number.isSafeInteger(page.size) && page.size > 0 ? page.size : page.content.length;
+    latest.set(path, { chars: message.content.length - page.content.length + plain, order: index, content: page.content as string });
+  }
+  // The pages the Run read: the opening shows the source of the failure, the later reads the other files.
+  const pages = new Map<string, string>();
+  for (const [path, content] of opened) pages.set(bare(path), content);
+  for (const [path, read] of latest) if (read.content) pages.set(bare(path), read.content);
+  // On the parser checkpoint the public test reads its cases from a table of values. Ranked with the
+  // other tables it came last and did not fit the share, and the takeover model spent its first request
+  // on reading it in every recorded round.
+  // On the parser checkpoint the output of the check names the test alone. The file under repair imports
+  // a module of its own, the takeover model read that module first in both recorded rounds of fix16, and
+  // it was ranked with the files the Run had merely read.
+  const repair = failureReportedPaths(snapshot, config);
+  const order = supportRelation(failureLocatedPaths(snapshot, config), repair, workspaceAcceptanceCommand(snapshot, config), pages,
+    [...(repair.length ? repair : failureLocatedPaths(snapshot, config)), bare(exclude)]);
+  return [...latest].sort((left, right) => order(left[0]) - order(right[0]) || right[1].order - left[1].order)
+    .map(([path, read]) => ({ path, chars: read.chars }));
+}
+
+/** Whether a read is one the host made to open a takeover: the file to repair, or the source of the
+ * failure when the output of the check located it. */
+function openingRead(callId: string): boolean {
+  return callId.startsWith('takeover-source-') || callId.startsWith('takeover-failure-source-');
+}
+
+
+/** Before the first request of a takeover model, the files the Run read whole before the handover are
+ * read once more at the current revision, the least related first, so that a request short of room
+ * gives up the earliest of them first, and the files the failure reports that the Run never read whole
+ * are read once. In the recorded rounds the model spent its first requests on reading the test, its
+ * fixtures and the traceback's own files one at a time before its first change. */
+function planTakeoverSupport(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const route = snapshot.executionRoutingTakeover, active = route?.active;
+  if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
+    || route.pending || !active.compactionDigest
+    || active.startedModelCalls !== snapshot.usage.modelCalls) return null;
+  // The opening has shown the file to repair: read for the first request, or read as the source of
+  // the failure when the output of the check located it only afterwards.
+  const opened = snapshot.context.takeoverSourceRead === active.compactionDigest
+    || typeof snapshot.context.takeoverFailureSource === 'string';
+  // The files were read by this Run already: a streak of refused commands before the handover does
+  // not make reading them again fail.
+  if (!opened || toolRoom(snapshot, config) <= 0 || policies.forRun(config).review.reviewPending(snapshot)) return null;
+  const path = failedRepairSourcePath(snapshot, config) ?? currentScopedRepairPath(snapshot, config);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_workspace_file' && tool.readOnly && tool.contextRole === 'workspace_read');
+  const ceiling = active.limits?.maxInputTokens;
+  if (!path || !reader || typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || !(ceiling > 0)) return null;
+  // Three characters for every two of the input limit, counted at under four characters per token; no
+  // single file above a third of the limit. The first request of a takeover model gives up what nothing
+  // needs before a file the host read for it, the least related of those first, so the share may hold
+  // every file the Run read whole: with two thirds of the limit the modules of the parity checkpoint did
+  // not fit it and the model spent seven to nine requests on reading them, and on the parser checkpoint
+  // the bridge of the task was left out and both takeover models read it in their first request.
+  const budget = Math.floor(ceiling * 3 / 2), cap = Math.floor(ceiling / 3), prefix = 'takeover-support-';
+  const scheduled = new Set(snapshot.messages.flatMap(message => message.role === 'assistant' ? (message.toolCalls ?? [])
+    .filter(call => call.callId.startsWith(prefix)).map(call => String(call.arguments?.path)) : []));
+  // The reads come most related first, so the share goes to them before the others; they are read last,
+  // so that a request short of room retires the least related of them first.
+  const reads = earlierSupportReads(snapshot, config, path), known = new Set(reads.map(read => read.path));
+  for (const message of snapshot.messages) for (const call of message.role === 'assistant' ? message.toolCalls ?? [] : [])
+    if (openingRead(call.callId)) known.add(String(call.arguments?.path).replace(/^\.\//, ''));
+  const selected: { path: string; chars: number }[] = [];
+  let used = 0;
+  for (const read of reads) {
+    if (scheduled.has(read.path)) used += read.chars;
+    else if (read.chars <= cap && used + read.chars <= budget) { used += read.chars; selected.push(read); }
+  }
+  // A file the failure reports that the Run never read whole is read for the first request as the
+  // source of the failure is: on the parity checkpoint the model spent its first request on the
+  // traceback's own files in every recorded round. At most six, each read once whether or not it exists.
+  const unread = failureReportedPaths(snapshot, config).map(path => path.replace(/^\.\//, ''))
+    .filter((reported, index, all) => reported !== path.replace(/^\.\//, '') && !known.has(reported)
+      && !scheduled.has(reported) && all.indexOf(reported) === index).slice(0, 6);
+  selected.push(...unread.map(reported => ({ path: reported, chars: 0 })));
+  const read = selected.at(-1);
+  if (!read) return null;
+  const call = focusedSourceCall(reader, prefix + digest([snapshot.runId, active.compactionDigest, read.path]).slice(0, 24), read.path);
+  if (toolInputRejection(reader, call)) return null;
+  return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+    messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+  [{ kind: 'routing.takeover_support_scheduled', payload: { callId: call.callId, path: read.path, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
 /** The first request of a bounded takeover model has not been made yet. */
 function takeoverOpening(snapshot: RunSnapshot, config: RunConfiguration): boolean {
   const active = snapshot.executionRoutingTakeover?.active;
@@ -338,42 +488,15 @@ function takeoverOpening(snapshot: RunSnapshot, config: RunConfiguration): boole
     && workspaceAcceptanceCommand(snapshot, config) !== null;
 }
 
-/** Workspace files that the output of the failed check locates as `path:line`. A path below the
- * command directory of the task is reduced to its workspace-relative part. */
-function failureLocatedPaths(snapshot: RunSnapshot, config: RunConfiguration): string[] {
-  const command = workspaceAcceptanceCommand(snapshot, config);
-  const root = config.modelSurface?.environment?.workspaceRoot ?? config.modelSurface?.environment?.commandCwd ?? '';
-  const paths: string[] = [];
-  const add = (text: unknown) => {
-    if (typeof text !== 'string') return;
-    for (const match of text.slice(0, 30_000).matchAll(/([A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]{1,8}):\d{1,7}/g)) {
-      const parts = match[1]!.split('/');
-      let path = parts.every(part => part !== '.' && part !== '..') ? parts.join('/') : null;
-      // The longest run of segments that ends the task directory leaves the exact workspace path. A
-      // receipt preview may cut the start of an absolute path, so the run need not start the path.
-      let longest = 0;
-      for (let size = parts.length - 1; size > 0 && !longest; size--) for (let start = 0; start + size < parts.length; start++) {
-        const head = parts.slice(start, start + size).join('/');
-        if (root === '/' + head || root.endsWith('/' + head)) { path = parts.slice(start + size).join('/'); longest = size; break; }
-      }
-      if (path && !paths.includes(path)) paths.push(path);
-    }
-  };
-  for (const check of snapshot.verification?.checks ?? []) if (check.status === 'failed') add(check.safeSummary);
-  for (let index = snapshot.messages.length - 1; index >= 0 && !paths.length; index--) {
-    const message = snapshot.messages[index]!;
-    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
-    try {
-      const receipt = JSON.parse(message.content);
-      if (receipt?.command === command && Number.isSafeInteger(receipt.exit_code)) { add(receipt.stdout); add(receipt.stderr); }
-    } catch { /* A receipt that is not JSON carries no location. */ }
-  }
-  return paths;
+/** A file that states or checks the expected behaviour of the task, as a test does. */
+function testSourcePath(path: string): boolean {
+  return /(?:^|\/)(?:test_[^/]*|[^/]*\.(?:test|spec)\.[A-Za-z0-9]+|[^/]*[-_.]test\.[A-Za-z0-9]+|smoke[^/]*)$/i.test(path);
 }
 
 /** The source a repair of the current revision needs: a file this Run edited that the failed
  * check locates, else the file of its latest committed edit. A Run that has not edited yet is
- * pointed at the file its failed check locates. Evidence alone never widens the choice. */
+ * pointed at the implementation the failed check names, before the test that reports it.
+ * Evidence alone never widens the choice. */
 function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration): string | undefined {
   for (const check of snapshot.verification?.checks ?? []) {
     if (check.status !== 'failed' || typeof check.safeSummary !== 'string') continue;
@@ -387,7 +510,80 @@ function failedRepairSourcePath(snapshot: RunSnapshot, config: RunConfiguration)
     const call = snapshot.messages[index - 1]!.toolCalls?.find(item => item.callId === receipt.callId);
     if (call && workspaceFileMutation(call.name) && namedRepairTarget(snapshot, call.arguments?.path)) return call.arguments.path;
   }
-  return failureLocatedPaths(snapshot, config)[0];
+  const located = failureLocatedPaths(snapshot, config);
+  return located.find(path => !testSourcePath(path)) ?? located[0];
+}
+
+/** The opening read of the active takeover shows this file, and nothing has changed the file
+ * since. Reading it a second time would only take room from the bounded request. */
+function toolCallOf(snapshot: RunSnapshot, callId: string | undefined): ToolCall | undefined {
+  if (!callId) return undefined;
+  for (const message of snapshot.messages) if (message.role === 'assistant' && !message.history)
+    for (const call of message.toolCalls ?? []) if (call.callId === callId) return call;
+  return undefined;
+}
+
+/** Whether a tool call of the log ran. One refused before it ran has an error for its result, or none. */
+function toolCallRan(snapshot: RunSnapshot, callId: string): boolean {
+  const result = snapshot.messages.find(message => message.role === 'tool' && !message.history && message.callId === callId);
+  if (!result || result.toolOutcome === 'error') return false;
+  try { const content: unknown = JSON.parse(result.content);
+    return !(content && typeof content === 'object' && ((content as Record<string, unknown>).status === 'error'
+      || (content as Record<string, unknown>).executed === false)); } catch { return true; }
+}
+
+/** What a tool call that ran may have changed. A read and the declared check change nothing; an edit
+ * or a write names its file; any other tool that is not a read may change any file. */
+function callEffect(snapshot: RunSnapshot, config: RunConfiguration, call: ToolCall, path: string): 'none' | 'file' | 'other' | 'any' {
+  if (!toolCallRan(snapshot, call.callId)) return 'none';
+  if (workspaceFileMutation(call.name)) return call.arguments?.path === path ? 'file' : 'other';
+  if (call.name === 'run_command' && call.arguments?.command === workspaceAcceptanceCommand(snapshot, config)) return 'none';
+  const definition = config.tools.find(tool => tool.name === call.name);
+  return definition?.readOnly || definition?.contextRole === 'task_planning' ? 'none' : 'any';
+}
+
+/** Whether the workspace may have changed a file since the message at `from` showed it: an edit or a
+ * write of that file, a command other than the declared check, or any other tool that can change the
+ * workspace. Reads and the declared check itself do not. */
+function sourcePageStaleSince(snapshot: RunSnapshot, config: RunConfiguration, path: string, from: number): boolean {
+  for (const message of snapshot.messages.slice(from + 1)) {
+    if (message.role !== 'assistant' || message.history) continue;
+    for (const call of message.toolCalls ?? []) {
+      const effect = callEffect(snapshot, config, call, path);
+      if (effect === 'file' || effect === 'any') return true;
+    }
+  }
+  return false;
+}
+
+/** The takeover model changed this file itself after the host showed it, and nothing else may have
+ * changed it since. Its own edit and the page it edited from are in the log, so the file need not be
+ * read whole again for the next repair. */
+function modelEditedShownSource(snapshot: RunSnapshot, config: RunConfiguration, path: string): boolean {
+  let page = -1, edited = false;
+  for (const [index, message] of snapshot.messages.entries()) {
+    if (message.history) continue;
+    if (message.role === 'tool' && /^takeover-(?:source|failure-source)-/.test(message.callId ?? '')
+      && !(message.toolOutcome && message.toolOutcome !== 'ok')
+      && toolCallOf(snapshot, message.callId)?.arguments?.path === path) { page = index; edited = false; continue; }
+    if (index < page || message.role !== 'assistant') continue;
+    for (const call of message.toolCalls ?? []) {
+      const effect = callEffect(snapshot, config, call, path);
+      if (effect === 'file') edited = true;
+      else if (effect === 'any') return false;
+    }
+  }
+  return page >= 0 && edited;
+}
+
+function openingSourceShows(snapshot: RunSnapshot, path: string, digest: (value: unknown) => string,
+  config: RunConfiguration): boolean {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (!active?.compactionDigest || snapshot.context.takeoverSourceRead !== active.compactionDigest) return false;
+  const callId = 'takeover-source-' + digest([snapshot.runId, active.compactionDigest, path]).slice(0, 24);
+  const index = snapshot.messages.findIndex(message => message.role === 'tool' && !message.history && message.callId === callId);
+  if (index < 0 || snapshot.messages[index]!.toolOutcome && snapshot.messages[index]!.toolOutcome !== 'ok') return false;
+  return !sourcePageStaleSince(snapshot, config, path, index);
 }
 
 /** Once per failed revision, read the related source for the takeover model before it repairs. */
@@ -403,6 +599,7 @@ function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfigurati
   // A streak of failed commands keeps the model's calls refused. It does not stop the host from
   // reading, once, the source of the failure those commands reported.
   if (!path || !reader || toolErrorStreakExhausted(snapshot) && snapshot.toolErrorStreak?.action?.name === reader.name) return null;
+  if (openingSourceShows(snapshot, path, digest, config) || modelEditedShownSource(snapshot, config, path)) return null;
   const callId = 'takeover-failure-source-' + digest([snapshot.runId, snapshot.goalRevision, snapshot.workspaceRevision, path]).slice(0, 24);
   if (snapshot.context.takeoverFailureSource === callId
     || snapshot.messages.some(message => message.toolCalls?.some(call => call.callId === callId))) return null;
@@ -412,6 +609,58 @@ function planTakeoverFailureSource(snapshot: RunSnapshot, config: RunConfigurati
     context: { ...snapshot.context, takeoverFailureSource: callId },
     messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
   [{ kind: 'routing.takeover_failure_source_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+}
+
+/** Bytes of a text, as the cursors of a command's retained output count them. */
+function outputBytes(text: string): number {
+  let bytes = 0;
+  for (const character of text) { const code = character.codePointAt(0)!; bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4; }
+  return bytes;
+}
+
+/** The preview of a long output keeps its first characters and its last ones. The failures of a
+ * check, with the traceback that names the failing line and what the assertion expected, lie between
+ * them. That part of the output is read once from what the command retained, so that the failure is
+ * repaired from what the command wrote and not from a page of its saved receipt. */
+function planTakeoverFailureOutput(snapshot: RunSnapshot, config: RunConfiguration, policies: NativePolicyRegistry,
+  digest: (value: unknown) => string): CommitBatch | null {
+  const active = snapshot.executionRoutingTakeover?.active;
+  if (snapshot.phase !== 'preparing_context' || !active || active.budgetRunId !== snapshot.runId
+    || policies.forRun(config).review.reviewPending(snapshot) || toolRoom(snapshot, config) <= 0
+    || !workspaceReceiptRepairPending(snapshot, config)) return null;
+  // The omitted part holds what the failing checks expected and what they got. A takeover model
+  // that is not shown it spends its requests on reading the saved receipt a page at a time.
+  const command = workspaceAcceptanceCommand(snapshot, config);
+  const reader = advertisedTools(snapshot, config, policies)
+    .find(tool => tool.name === 'read_command_output' && tool.readOnly);
+  if (!command || !reader) return null;
+  for (let index = snapshot.messages.length - 1; index >= 0; index--) {
+    const message = snapshot.messages[index]!;
+    if (message.role !== 'tool' || message.history || message.name !== 'run_command') continue;
+    let receipt: { command?: unknown; stdout?: unknown; task_id?: unknown } | null = null;
+    try { const raw = JSON.parse(message.content); receipt = raw?.status === 'ok' ? raw.content : raw; } catch { return null; }
+    // A preview that leaves text out marks the place: its first characters, a line with an ellipsis, its last ones.
+    const preview = typeof receipt?.stdout === 'string' ? receipt.stdout : '';
+    const cut = preview.indexOf('\n…\n');
+    if (receipt?.command !== command || cut < 0 || typeof receipt.task_id !== 'string') return null;
+    const callId = 'takeover-failure-output-' + digest([snapshot.runId, snapshot.workspaceRevision, command]).slice(0, 24);
+    if (snapshot.messages.some(item => item.toolCalls?.some(call => call.callId === callId))) return null;
+    const properties = reader.parameters.properties;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Object.hasOwn(properties, 'max_bytes')) return null;
+    // The read starts at the first character the preview leaves out, where the first failure begins. The
+    // output is evidence a short request never gives up, so it takes at most a quarter of the input
+    // limit in bytes: on the parser checkpoint the whole omitted part left no room for the files the
+    // host had supplied, and the model read them again.
+    const from = outputBytes(preview.slice(0, cut)), ceiling = active.limits?.maxInputTokens;
+    const maxBytes = typeof ceiling === 'number' && Number.isSafeInteger(ceiling) && ceiling > 0 ? Math.min(24_000, Math.floor(ceiling / 4)) : 24_000;
+    const call: ToolCall = { callId, name: reader.name, arguments: { task_id: receipt.task_id, stdout_cursor: from, max_bytes: maxBytes,
+      ...(Object.hasOwn(properties, 'stderr_cursor') ? { stderr_cursor: 0 } : {}) } };
+    if (toolInputRejection(reader, call)) return null;
+    return transition(snapshot, { phase: 'executing_tools', pendingTools: [call], preparedContext: null,
+      messages: [...snapshot.messages, { role: 'assistant', content: '', toolCalls: [call] }] },
+      [{ kind: 'routing.takeover_failure_output_scheduled', payload: { callId, workspaceRevision: snapshot.workspaceRevision } }]);
+  }
+  return null;
 }
 
 function focusedSourceCall(reader: ToolDefinition, callId: string, path: string, readLimitChars?: number): ToolCall {
@@ -840,6 +1089,8 @@ export function plan(snapshot: RunSnapshot, config: RunConfiguration, capabiliti
     }
     const recoverySource = planTakeoverSource(snapshot, config, policies, digest)
       ?? planTakeoverSourceTail(snapshot, config, policies, digest)
+      ?? planTakeoverSupport(snapshot, config, policies, digest)
+      ?? planTakeoverFailureOutput(snapshot, config, policies, digest)
       ?? planTakeoverFailureSource(snapshot, config, policies, digest)
       ?? planBalancedRecoverySource(snapshot, config, policies);
     if (recoverySource) return recoverySource;
@@ -1002,7 +1253,21 @@ export function reduceModel(snapshot: RunSnapshot, input: ModelResult, config: R
     ? { ...validated, toolCalls: resolveDiscoveredCalls(snapshot, config, validated.toolCalls) } : validated;
   const replay = boundReplay(result, config);
   const usage = addUsage(snapshot.usage, { ...result.usage, modelCalls: 0, toolCalls: 0 });
+  // What the provider counted for the request a bounded takeover model just answered, next to the
+  // estimate it was admitted with. The request of the budget with the largest share of its estimate is
+  // the one kept: a later request is planned with that share, never with a smaller one.
+  const route = snapshot.executionRoutingTakeover, activeRoute = route?.active, admission = snapshot.preparedContext?.admission;
+  const counted = admission?.countedInputTokens ?? 0;
+  const measuredInput = activeRoute?.limits && activeRoute.budgetRunId === snapshot.runId
+    && ['tool_calls', 'final_candidate', 'output_limit'].includes(result.kind) && result.usageReported === true
+    && !result.failureDiagnostic && counted > 0 && result.usage.inputTokens > 0
+    ? activeRoute.measuredInput && counted > 0
+      && activeRoute.measuredInput.measured / activeRoute.measuredInput.counted >= result.usage.inputTokens / counted
+      ? activeRoute.measuredInput : { counted, measured: result.usage.inputTokens } : undefined;
+  const lastInput = measuredInput && counted > 0 ? { counted, measured: result.usage.inputTokens } : undefined;
   const base: Partial<RunSnapshot> = { pendingIntent: null, preparedContext: null, usage,
+    ...(lastInput && activeRoute ? { executionRoutingTakeover: { ...route!, active: { ...activeRoute,
+      ...(measuredInput ? { measuredInput } : {}), lastInput } } } : {}),
     // provider-recovery/v2: any provider response ends the consecutive-failure streak.
     ...(['provider-recovery/v2', 'provider-recovery/v3'].includes(config.providerRecoveryPolicy ?? '') && result.kind !== 'provider_retryable_error'
       && snapshot.providerErrors ? { providerErrors: 0, ...(snapshot.rateLimitErrors ? { rateLimitErrors: 0 } : {}) } : {}),
